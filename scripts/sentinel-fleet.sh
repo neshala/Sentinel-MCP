@@ -1,0 +1,479 @@
+#!/usr/bin/env bash
+# Sentinel-Monitor Fleet Control Helper (Non-Root, Zero Secrets in Repo)
+#
+# Manages a multi-server Sentinel-Monitor Fleet Hub and agents over SSH:
+#   sentinel-fleet.sh status               # Live table of all nodes from Hub /api/v1/nodes
+#   sentinel-fleet.sh web                  # Live auto-refreshing browser dashboard via local auth proxy
+#   sentinel-fleet.sh open [file.html]     # Save static Fleet HTML snapshot and open in browser
+#   sentinel-fleet.sh tunnel               # Keep local SSH tunnel open for Fleet MCP (/mcp)
+#   sentinel-fleet.sh hub-status|hub-start|hub-stop|hub-restart
+#   sentinel-fleet.sh start [host ...]     # Start agent(s) on all configured or listed hosts
+#   sentinel-fleet.sh stop [host ...]      # Stop agent(s) on all configured or listed hosts
+#   sentinel-fleet.sh restart [host ...]   # Restart agent(s)
+#   sentinel-fleet.sh all-start|all-stop   # Start or stop Hub + all agents together
+#   sentinel-fleet.sh upgrade [host ...]   # Upgrade binary via install.sh and restart agent(s)
+#   sentinel-fleet.sh onboard <host>       # Install latest release, configure Fleet push, and start
+#
+# Configuration (loaded from ~/.config/sentinel-fleet.env or environment variables):
+#   HUB_SSH="my-hub-host"                  # SSH alias of the Hub server
+#   HUB_BIND="10.0.0.10:8790"              # Hub bind IP:port on the Hub server
+#   LOCAL_PORT="8790"                      # Local forwarded port for tunnel/proxy upstream
+#   WEB_PORT="8791"                        # Local loopback port for `web` browser proxy
+#   FLEET_HOSTS="web01 web02 db01"         # Space-separated SSH aliases of agent hosts
+
+set -euo pipefail
+
+ENV_FILE="${SENTINEL_FLEET_ENV:-$HOME/.config/sentinel-fleet.env}"
+if [ -f "$ENV_FILE" ]; then
+    # shellcheck disable=SC1090
+    . "$ENV_FILE"
+fi
+
+HUB_SSH="${HUB_SSH:-}"
+HUB_BIND="${HUB_BIND:-127.0.0.1:8790}"
+LOCAL_PORT="${LOCAL_PORT:-8790}"
+WEB_PORT="${WEB_PORT:-8791}"
+FLEET_HOSTS="${FLEET_HOSTS:-}"
+SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=8 -o LogLevel=ERROR)
+
+die() {
+    echo "Error: $*" >&2
+    exit 1
+}
+
+require_hub() {
+    [ -n "$HUB_SSH" ] || die "HUB_SSH is not set. Create $ENV_FILE or export HUB_SSH=<ssh-alias>."
+}
+
+resolve_targets() {
+    if [ "$#" -gt 0 ]; then
+        printf '%s\n' "$@"
+    elif [ -n "$FLEET_HOSTS" ]; then
+        for h in $FLEET_HOSTS; do
+            printf '%s\n' "$h"
+        done
+    else
+        die "No hosts provided and FLEET_HOSTS is empty in $ENV_FILE."
+    fi
+}
+
+read_hub_token() {
+    local key="$1"
+    ssh "${SSH_OPTS[@]}" "$HUB_SSH" \
+        "awk -F'\"' '/^${key}[[:space:]]*=/ {print \$2; exit}' \"\$HOME/.config/sentinel-monitor/hub.toml\""
+}
+
+open_browser() {
+    local target="$1"
+    if command -v open >/dev/null 2>&1; then
+        open "$target"
+    elif command -v xdg-open >/dev/null 2>&1; then
+        xdg-open "$target" >/dev/null 2>&1 &
+    fi
+}
+
+cmd_status() {
+    require_hub
+    local token
+    token="$(read_hub_token hub_bearer_token)"
+    [ -n "$token" ] || die "Could not read hub_bearer_token from $HUB_SSH:~/.config/sentinel-monitor/hub.toml"
+
+    ssh "${SSH_OPTS[@]}" "$HUB_SSH" \
+        "curl -fsS -H 'Authorization: Bearer ${token}' 'http://${HUB_BIND}/api/v1/nodes'" \
+        | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+nodes = data.get("nodes", [])
+online = sum(1 for n in nodes if n.get("status") == "online")
+gen = data.get("generated_at", "")
+print(f"Sentinel-Monitor Fleet ({online}/{len(nodes)} online) - {gen}")
+print("-" * 108)
+print("%-8s %-30s %6s %6s %6s %5s %5s %4s %4s %-7s" % ("STATUS", "HOSTNAME", "CPU", "RAM", "DISK", "CRIT", "HIGH", "KEV", "EOL", "VER"))
+print("-" * 108)
+for n in nodes:
+    st = str(n.get("status", "?"))
+    host = str(n.get("hostname", "?"))[:30]
+    cpu = float(n.get("cpu_usage_percent", 0))
+    ram = float(n.get("ram_usage_percent", 0))
+    disk = float(n.get("disk_max_used_percent", 0))
+    crit = int(n.get("critical_cves", 0))
+    high = int(n.get("high_cves", 0))
+    kev = int(n.get("kev_cves", 0))
+    eol = int(n.get("eol_issues", 0))
+    ver = str(n.get("sentinel_version", "?"))
+    print(f"{st:<8} {host:<30} {cpu:5.1f}% {ram:5.1f}% {disk:5.1f}% {crit:5d} {high:5d} {kev:4d} {eol:4d} {ver:<7}")
+'
+}
+
+cmd_open() {
+    require_hub
+    local token out_file
+    token="$(read_hub_token hub_bearer_token)"
+    [ -n "$token" ] || die "Could not read hub_bearer_token from $HUB_SSH"
+    out_file="${1:-/tmp/sentinel-fleet-report.html}"
+
+    ssh "${SSH_OPTS[@]}" "$HUB_SSH" \
+        "curl -fsS -H 'Authorization: Bearer ${token}' 'http://${HUB_BIND}/report'" > "$out_file"
+    chmod 600 "$out_file"
+    echo "Saved static Fleet HTML snapshot to $out_file"
+    open_browser "$out_file"
+}
+
+cmd_web() {
+    require_hub
+    command -v python3 >/dev/null 2>&1 || die "python3 is required for the local loopback dashboard proxy."
+
+    local token
+    token="$(read_hub_token hub_bearer_token)"
+    [ -n "$token" ] || die "Could not read hub_bearer_token from $HUB_SSH"
+
+    ssh "${SSH_OPTS[@]}" -o ExitOnForwardFailure=yes -N -L "127.0.0.1:${LOCAL_PORT}:${HUB_BIND}" "$HUB_SSH" &
+    local tunnel_pid=$!
+
+    cleanup_web() {
+        kill "$tunnel_pid" 2>/dev/null || true
+    }
+    trap cleanup_web EXIT INT TERM
+
+    local i
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        if curl -fsS --max-time 1 "http://127.0.0.1:${LOCAL_PORT}/healthz" >/dev/null 2>&1; then
+            break
+        fi
+        if ! kill -0 "$tunnel_pid" 2>/dev/null; then
+            die "SSH tunnel to ${HUB_SSH} (${HUB_BIND}) failed to start."
+        fi
+        sleep 0.5
+    done
+
+    local url="http://127.0.0.1:${WEB_PORT}/report"
+    echo "Live Fleet Dashboard: ${url} (auto-refreshes every 30s while tab is visible)"
+    echo "Local loopback only (127.0.0.1:${WEB_PORT} -> SSH tunnel -> ${HUB_SSH} ${HUB_BIND})."
+    echo "Press Ctrl+C to stop."
+
+    (
+        sleep 0.6
+        open_browser "$url"
+    ) &
+
+    SENTINEL_HUB_TOKEN="$token" \
+    SENTINEL_UPSTREAM="http://127.0.0.1:${LOCAL_PORT}" \
+    SENTINEL_WEB_PORT="$WEB_PORT" \
+    python3 - <<'PY'
+import http.server
+import os
+import socketserver
+import urllib.error
+import urllib.request
+
+TOKEN = os.environ["SENTINEL_HUB_TOKEN"]
+UPSTREAM = os.environ["SENTINEL_UPSTREAM"]
+PORT = int(os.environ["SENTINEL_WEB_PORT"])
+ALLOWED_PATHS = {"/", "/report", "/api/v1/nodes", "/healthz"}
+
+FALLBACK_AUTOREFRESH = """
+<script>
+(() => {
+  if (document.getElementById('fleet-refresh-now')) return;
+  let paused = false;
+  let timer = null;
+  const bar = document.createElement('div');
+  bar.style.cssText = 'display:flex;gap:8px;align-items:center;margin:0 0 12px;font-size:0.85rem;';
+  const btnNow = document.createElement('button');
+  btnNow.type = 'button';
+  btnNow.textContent = 'Refresh now';
+  btnNow.style.cssText = 'padding:5px 10px;border-radius:8px;border:1px solid #767676;cursor:pointer;';
+  btnNow.onclick = () => window.location.reload();
+  const btnToggle = document.createElement('button');
+  btnToggle.type = 'button';
+  btnToggle.textContent = 'Auto-refresh: ON (30s)';
+  btnToggle.style.cssText = 'padding:5px 10px;border-radius:8px;border:1px solid #0969da;background:#0969da;color:#fff;cursor:pointer;';
+  const schedule = () => {
+    if (timer) clearTimeout(timer);
+    if (!paused && !document.hidden) timer = setTimeout(() => window.location.reload(), 30000);
+  };
+  btnToggle.onclick = () => {
+    paused = !paused;
+    btnToggle.textContent = paused ? 'Auto-refresh: PAUSED' : 'Auto-refresh: ON (30s)';
+    schedule();
+  };
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden && timer) { clearTimeout(timer); timer = null; }
+    else schedule();
+  });
+  bar.append(btnNow, btnToggle);
+  const main = document.querySelector('main');
+  if (main) main.prepend(bar);
+  schedule();
+})();
+</script></body>"""
+
+
+class LoopbackProxy(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        return
+
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        if path not in ALLOWED_PATHS:
+            self.send_error(404, "Not Found")
+            return
+        if path == "/":
+            self.send_response(302)
+            self.send_header("Location", "/report")
+            self.end_headers()
+            return
+
+        req = urllib.request.Request(
+            f"{UPSTREAM}{path}",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                body = resp.read()
+                ctype = resp.headers.get("Content-Type", "application/octet-stream")
+                if path == "/report" and b"fleet-refresh-now" not in body and b"</body>" in body:
+                    body = body.replace(b"</body>", FALLBACK_AUTOREFRESH.encode("utf-8"), 1)
+                self.send_response(resp.status)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+        except urllib.error.HTTPError as err:
+            self.send_error(err.code, str(err.reason))
+        except Exception:
+            self.send_error(502, "Bad Gateway")
+
+
+class ReusableTCPServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+
+
+with ReusableTCPServer(("127.0.0.1", PORT), LoopbackProxy) as httpd:
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+PY
+}
+
+cmd_tunnel() {
+    require_hub
+    echo "Opening SSH tunnel: http://127.0.0.1:${LOCAL_PORT} -> ${HUB_SSH} (${HUB_BIND})"
+    echo "  Fleet Dashboard: http://127.0.0.1:${LOCAL_PORT}/report"
+    echo "  Fleet JSON API:  http://127.0.0.1:${LOCAL_PORT}/api/v1/nodes"
+    echo "  Fleet MCP URL:   http://127.0.0.1:${LOCAL_PORT}/mcp"
+    echo "Press Ctrl+C to close tunnel."
+    exec ssh -N -L "127.0.0.1:${LOCAL_PORT}:${HUB_BIND}" "$HUB_SSH"
+}
+
+cmd_hub_action() {
+    require_hub
+    local action="$1"
+    case "$action" in
+        status)
+            ssh "${SSH_OPTS[@]}" "$HUB_SSH" \
+                "systemctl --user is-active sentinel-hub || true; curl -fsS -o /dev/null -w 'hub_healthz=%{http_code}\n' 'http://${HUB_BIND}/healthz' || true"
+            ;;
+        start|stop|restart)
+            ssh "${SSH_OPTS[@]}" "$HUB_SSH" \
+                "systemctl --user ${action} sentinel-hub && sleep 1 && echo hub=\$(systemctl --user is-active sentinel-hub || true)"
+            ;;
+    esac
+}
+
+remote_agent_action() {
+    local host="$1"
+    local action="$2"
+    printf '[%-16s] %s ... ' "$host" "$action"
+    if ssh "${SSH_OPTS[@]}" "$host" "
+        set -e
+        has_sd=0
+        systemctl --user status >/dev/null 2>&1 && [ -f \"\$HOME/.config/systemd/user/sentinel-monitor.service\" ] && has_sd=1 || true
+        case '$action' in
+            start)
+                if [ \"\$has_sd\" -eq 1 ]; then
+                    systemctl --user start sentinel-monitor
+                elif ! curl -fsS --max-time 2 http://127.0.0.1:8787/healthz >/dev/null 2>&1; then
+                    mkdir -p \"\$HOME/.local/share/sentinel-monitor\"
+                    nohup \"\$HOME/.local/bin/sentinel-monitor\" run </dev/null >> \"\$HOME/.local/share/sentinel-monitor/sentinel.log\" 2>&1 &
+                fi
+                ;;
+            stop)
+                if [ \"\$has_sd\" -eq 1 ]; then
+                    systemctl --user stop sentinel-monitor || true
+                fi
+                pkill -u \"\$USER\" -f 'sentinel-monitor.*run' >/dev/null 2>&1 || true
+                ;;
+            restart)
+                if [ \"\$has_sd\" -eq 1 ]; then
+                    systemctl --user restart sentinel-monitor
+                else
+                    pkill -u \"\$USER\" -f 'sentinel-monitor.*run' >/dev/null 2>&1 || true
+                    sleep 1
+                    mkdir -p \"\$HOME/.local/share/sentinel-monitor\"
+                    nohup \"\$HOME/.local/bin/sentinel-monitor\" run </dev/null >> \"\$HOME/.local/share/sentinel-monitor/sentinel.log\" 2>&1 &
+                fi
+                ;;
+            upgrade)
+                curl -fsSL https://raw.githubusercontent.com/neshala/sentinel-monitor/main/scripts/install.sh | sh >/dev/null
+                if [ \"\$has_sd\" -eq 1 ]; then
+                    systemctl --user restart sentinel-monitor
+                else
+                    pkill -u \"\$USER\" -f 'sentinel-monitor.*run' >/dev/null 2>&1 || true
+                    sleep 1
+                    mkdir -p \"\$HOME/.local/share/sentinel-monitor\"
+                    nohup \"\$HOME/.local/bin/sentinel-monitor\" run </dev/null >> \"\$HOME/.local/share/sentinel-monitor/sentinel.log\" 2>&1 &
+                fi
+                ;;
+        esac
+        sleep 1
+        if [ '$action' = 'stop' ]; then
+            echo 'stopped'
+        else
+            code=\$(curl -fsS --max-time 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/healthz 2>/dev/null || echo '000')
+            ver=\$("\$HOME/.local/bin/sentinel-monitor" --version 2>/dev/null || echo '?')
+            echo \"ok (healthz=\${code}, \${ver})\"
+        fi
+    "; then
+        :
+    else
+        echo "FAILED"
+    fi
+}
+
+cmd_onboard() {
+    require_hub
+    local host="${1:-}"
+    [ -n "$host" ] || die "Usage: $0 onboard <ssh-host>"
+    local ingest_tok hmac_sec
+    ingest_tok="$(read_hub_token hub_ingest_token)"
+    hmac_sec="$(read_hub_token hub_hmac_secret)"
+    [ -n "$ingest_tok" ] || die "Could not read hub_ingest_token from $HUB_SSH"
+
+    echo "Onboarding $host -> Hub http://${HUB_BIND}/api/v1/ingest ..."
+    ssh "${SSH_OPTS[@]}" "$host" "
+        set -eu
+        curl -fsS --max-time 4 http://${HUB_BIND}/healthz >/dev/null || { echo 'Cannot reach Hub at http://${HUB_BIND}/healthz' >&2; exit 1; }
+        if [ ! -x \"\$HOME/.local/bin/sentinel-monitor\" ]; then
+            curl -fsSL https://raw.githubusercontent.com/neshala/sentinel-monitor/main/scripts/install.sh | sh
+        fi
+        CFG_DIR=\"\$HOME/.config/sentinel-monitor\"
+        DATA_DIR=\"\$HOME/.local/share/sentinel-monitor\"
+        mkdir -p \"\$CFG_DIR\" \"\$DATA_DIR\"
+        chmod 700 \"\$CFG_DIR\" \"\$DATA_DIR\"
+        if ! grep -Eq '^[[:space:]]*push_enabled[[:space:]]*=[[:space:]]*true' \"\$CFG_DIR/config.toml\" 2>/dev/null; then
+            MCP_TOK=\$(openssl rand -hex 32)
+            cat > \"\$CFG_DIR/config.toml\" <<EOF
+[server]
+tags = [\"prod\"]
+poll_interval_secs = 30
+sqlite_path = \"\${DATA_DIR}/sentinel.db\"
+retention_days = 7
+top_processes_count = 10
+
+[mcp]
+enabled = true
+transport = \"http\"
+bind_address = \"127.0.0.1:8787\"
+bearer_token = \"\${MCP_TOK}\"
+
+[thresholds]
+cpu_percent = 85.0
+ram_percent = 85.0
+disk_percent = 90.0
+sustained_secs = 120
+
+[security]
+scan_interval_hours = 6
+check_eol = true
+auto_detect_runtimes = true
+check_nvd = true
+eol_warn_days = 90
+
+[fleet]
+push_enabled = true
+hub_url = \"http://${HUB_BIND}/api/v1/ingest\"
+hub_token = \"${ingest_tok}\"
+hmac_secret = \"${hmac_sec}\"
+push_interval_secs = 60
+EOF
+            chmod 600 \"\$CFG_DIR/config.toml\"
+        fi
+        if systemctl --user status >/dev/null 2>&1; then
+            mkdir -p \"\$HOME/.config/systemd/user\"
+            if [ ! -f \"\$HOME/.config/systemd/user/sentinel-monitor.service\" ]; then
+                curl -fsSL https://raw.githubusercontent.com/neshala/sentinel-monitor/main/deploy/sentinel-monitor.service -o \"\$HOME/.config/systemd/user/sentinel-monitor.service\"
+            fi
+            sed -i \"s|%h|\$HOME|g\" \"\$HOME/.config/systemd/user/sentinel-monitor.service\"
+            systemctl --user daemon-reload
+            systemctl --user enable --now sentinel-monitor
+            loginctl enable-linger \"\$USER\" >/dev/null 2>&1 || true
+        else
+            if ! curl -fsS --max-time 2 http://127.0.0.1:8787/healthz >/dev/null 2>&1; then
+                nohup \"\$HOME/.local/bin/sentinel-monitor\" run </dev/null >> \"\$DATA_DIR/sentinel.log\" 2>&1 &
+            fi
+            CRON_LINE=\"@reboot /bin/sh -c 'nohup \\\"\\\$HOME/.local/bin/sentinel-monitor\\\" run </dev/null >> \\\"\\\$HOME/.local/share/sentinel-monitor/sentinel.log\\\" 2>&1 &'\"
+            (crontab -l 2>/dev/null | grep -v 'sentinel-monitor' || true; echo \"\$CRON_LINE\") | crontab -
+        fi
+        sleep 2
+        curl -fsS -o /dev/null -w 'agent_healthz=%{http_code}\n' http://127.0.0.1:8787/healthz
+    "
+}
+
+usage() {
+    cat <<EOF
+Sentinel-Monitor Fleet Control Helper
+
+Usage:
+  $(basename "$0") status                Show live Fleet node table from Hub
+  $(basename "$0") web                   Open live auto-refreshing Fleet dashboard in browser
+  $(basename "$0") open [output.html]    Save static Fleet HTML snapshot and open in browser
+  $(basename "$0") tunnel                Keep SSH tunnel open to Hub (port ${LOCAL_PORT}) for MCP/UI
+  $(basename "$0") hub-status|hub-start|hub-stop|hub-restart
+  $(basename "$0") start [host ...]      Start agents (all FLEET_HOSTS or specific hosts)
+  $(basename "$0") stop [host ...]       Stop agents
+  $(basename "$0") restart [host ...]    Restart agents
+  $(basename "$0") all-start             Start Hub and all agents
+  $(basename "$0") all-stop              Stop all agents and Hub
+  $(basename "$0") upgrade [host ...]    Upgrade sentinel-monitor and restart agents
+  $(basename "$0") onboard <host>        Install, configure Fleet push, and start a new host
+
+Config file: ${ENV_FILE}
+EOF
+}
+
+cmd="${1:-help}"
+shift || true
+
+case "$cmd" in
+    status|nodes) cmd_status ;;
+    web|live) cmd_web ;;
+    open|report) cmd_open "$@" ;;
+    tunnel) cmd_tunnel ;;
+    hub-status) cmd_hub_action status ;;
+    hub-start) cmd_hub_action start ;;
+    hub-stop) cmd_hub_action stop ;;
+    hub-restart) cmd_hub_action restart ;;
+    all-start)
+        cmd_hub_action start
+        while IFS= read -r host; do
+            remote_agent_action "$host" start
+        done < <(resolve_targets "$@")
+        ;;
+    all-stop)
+        while IFS= read -r host; do
+            remote_agent_action "$host" stop
+        done < <(resolve_targets "$@")
+        cmd_hub_action stop
+        ;;
+    start|stop|restart|upgrade)
+        while IFS= read -r host; do
+            remote_agent_action "$host" "$cmd"
+        done < <(resolve_targets "$@")
+        ;;
+    onboard) cmd_onboard "$@" ;;
+    -h|--help|help) usage ;;
+    *) die "Unknown command '$cmd'. Run '$0 --help' for usage." ;;
+esac

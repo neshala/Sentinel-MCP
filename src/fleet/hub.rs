@@ -549,8 +549,10 @@ async fn handle_list_nodes(State(state): State<ReadState>) -> Json<serde_json::V
                 "tags": n.tags,
                 "sentinel_version": n.sentinel_version,
                 "reported_at": n.reported_at,
+                "uptime": format_uptime(n.uptime_secs),
                 "cpu_usage_percent": n.cpu_usage_percent,
                 "ram_usage_percent": n.ram_usage_percent(),
+                "ram_pair": format_memory_pair(n.ram_used_bytes, n.ram_total_bytes),
                 "disk_max_used_percent": n.disk_max_used_percent,
                 "critical_cves": n.critical_cves,
                 "high_cves": n.high_cves,
@@ -610,6 +612,8 @@ pub fn render_fleet_html(nodes: &[FleetNodeReport], stale_after_secs: i64) -> St
   --text: light-dark(#1f2328, #e6edf3);
   --muted: light-dark(#59636e, #8b949e);
   --accent: light-dark(#0969da, #58a6ff);
+  --accent-solid-bg: light-dark(#0969da, #1f6feb);
+  --accent-solid-fg: #ffffff;
   color-scheme: light dark;
   font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
 }}
@@ -628,19 +632,24 @@ h1 {{ margin: 0; font-size: 1.6rem; }}
 .st-fail {{ background: #cf222e; color: #ffffff; }}
 .st-warn {{ background: #8a6800; color: #ffffff; }}
 .st-kev {{ background: #8250df; color: #ffffff; }}
-.table-wrapper {{ overflow: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }}
+.table-wrapper {{ overflow: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); content-visibility: auto; contain-intrinsic-size: auto 320px; }}
 table {{ width: 100%; border-collapse: separate; border-spacing: 0; font-size: 0.88rem; }}
 th, td {{ text-align: left; padding: 0.6rem 0.85rem; border-bottom: 1px solid var(--border); white-space: nowrap; }}
 th {{ background: var(--surface-alt); font-weight: 600; }}
 tbody tr:last-child td {{ border-bottom: none; }}
 tbody tr:hover {{ background: var(--surface-alt); }}
-.search-bar {{ margin-bottom: 0.5rem; display: flex; flex-direction: column; gap: 0.25rem; max-inline-size: 420px; }}
+.toolbar {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 0.9rem; margin-bottom: 0.5rem; }}
+.search-bar {{ display: flex; flex-direction: column; gap: 0.25rem; flex: 1 1 280px; max-inline-size: 420px; }}
 .search-bar input {{ padding: 0.5rem 0.75rem; border: 1px solid var(--control-border); border-radius: 8px; background: var(--surface); color: var(--text); font-size: 0.92rem; }}
+.refresh-controls {{ display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }}
+.ctrl-btn {{ padding: 0.48rem 0.8rem; border: 1px solid var(--control-border); border-radius: 8px; background: var(--surface); color: var(--text); font-size: 0.85rem; font-weight: 600; cursor: pointer; }}
+.ctrl-btn[aria-pressed="true"] {{ background: var(--accent-solid-bg); color: var(--accent-solid-fg); border-color: var(--accent-solid-bg); }}
+.ctrl-btn:disabled {{ opacity: 0.6; cursor: wait; }}
 .filter-status {{ margin: 0 0 0.65rem; font-size: 0.85rem; color: var(--muted); }}
 .empty-cell {{ text-align: center; color: var(--muted); font-style: italic; padding: 1rem; }}
 .skip-link {{ position: absolute; inset-block-start: -100px; inset-inline-start: 1rem; z-index: 100; padding: 0.55rem 0.9rem; border-radius: 8px; background: #0969da; color: #ffffff; font-weight: 700; text-decoration: none; }}
 .skip-link:focus-visible {{ inset-block-start: 0.75rem; }}
-a:focus-visible, input:focus-visible, .table-wrapper:focus-visible, #main-content:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; box-shadow: 0 0 0 4px var(--surface); }}
+a:focus-visible, button:focus-visible, input:focus-visible, .table-wrapper:focus-visible, #main-content:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; box-shadow: 0 0 0 4px var(--surface); }}
 </style>
 </head>
 <body>
@@ -649,23 +658,29 @@ a:focus-visible, input:focus-visible, .table-wrapper:focus-visible, #main-conten
 <header>
   <div>
     <h1>Sentinel-Monitor Fleet Dashboard</h1>
-    <div class="meta">Generated {generated_at} | Sentinel-Monitor Hub v{version}</div>
+    <div class="meta">Updated <span id="fleet-generated-at">{generated_at}</span> | Sentinel-Monitor Hub v{version}</div>
   </div>
-  <div class="meta">{online}/{total} nodes online</div>
+  <div id="header-online" class="meta">{online}/{total} nodes online</div>
 </header>
 <main id="main-content" tabindex="-1">
 <div class="kpi-grid">
-  <div class="card"><div class="kpi-label">Fleet Nodes</div><div class="kpi-value">{online} / {total}</div></div>
-  <div class="card"><div class="kpi-label">Total Critical CVEs</div><div class="kpi-value">{total_critical}</div></div>
-  <div class="card"><div class="kpi-label">Total CISA KEV</div><div class="kpi-value">{total_kev}</div></div>
-  <div class="card"><div class="kpi-label">Total EOL / Outdated</div><div class="kpi-value">{total_eol}</div></div>
+  <div class="card"><div class="kpi-label">Fleet Nodes</div><div id="kpi-nodes" class="kpi-value">{online} / {total}</div></div>
+  <div class="card"><div class="kpi-label">Total Critical CVEs</div><div id="kpi-critical" class="kpi-value">{total_critical}</div></div>
+  <div class="card"><div class="kpi-label">Total CISA KEV</div><div id="kpi-kev" class="kpi-value">{total_kev}</div></div>
+  <div class="card"><div class="kpi-label">Total EOL / Outdated</div><div id="kpi-eol" class="kpi-value">{total_eol}</div></div>
 </div>
-<div class="search-bar">
-  <label for="fleet-search"><strong>Filter servers</strong></label>
-  <input id="fleet-search" type="search" placeholder="Filter by hostname, tag, or status...">
+<div class="toolbar">
+  <div class="search-bar">
+    <label for="fleet-search"><strong>Filter servers</strong></label>
+    <input id="fleet-search" type="search" placeholder="Filter by hostname, tag, or status...">
+  </div>
+  <div id="fleet-live-controls" class="refresh-controls" hidden>
+    <button id="fleet-refresh-now" class="ctrl-btn" type="button">Refresh now</button>
+    <button id="fleet-autorefresh-toggle" class="ctrl-btn" type="button" aria-pressed="true">Auto-refresh: ON (30s)</button>
+  </div>
 </div>
 <p id="fleet-filter-status" class="filter-status" role="status" aria-live="polite" aria-atomic="true">Showing {total} of {total} servers.</p>
-<div tabindex="0" role="region" aria-label="Fleet servers table" class="table-wrapper">
+<div id="fleet-table-region" tabindex="0" role="region" aria-label="Fleet servers table" class="table-wrapper">
 <table id="fleet-table">
 <thead><tr><th scope="col">Status</th><th scope="col">Hostname</th><th scope="col">Tags</th><th scope="col">CPU / RAM / Disk</th><th scope="col">Uptime</th><th scope="col">CRIT / HIGH / KEV</th><th scope="col">EOL Issues</th><th scope="col">DB / EP Failed</th><th scope="col">Version</th></tr></thead>
 <tbody>
@@ -735,22 +750,37 @@ a:focus-visible, input:focus-visible, .table-wrapper:focus-visible, #main-conten
 </tbody></table></div></main></div>
 <script>
 (() => {
+  const REFRESH_MS = 30000;
   const input = document.getElementById('fleet-search');
-  const rows = Array.from(document.querySelectorAll('#fleet-table tbody tr:not(#fleet-empty-row)'));
+  const tbody = document.querySelector('#fleet-table tbody');
   const emptyRow = document.getElementById('fleet-empty-row');
   const statusEl = document.getElementById('fleet-filter-status');
-  if (!input) return;
-  let timer = null;
+  const liveControls = document.getElementById('fleet-live-controls');
+  const refreshBtn = document.getElementById('fleet-refresh-now');
+  const toggleBtn = document.getElementById('fleet-autorefresh-toggle');
+  const tableRegion = document.getElementById('fleet-table-region');
 
-  function announce(shown) {
+  let filterTimer = null;
+  let pollTimer = null;
+  let autoEnabled = true;
+  let inFlight = false;
+  let tableSkipped = false;
+
+  function dataRows() {
+    return Array.from(document.querySelectorAll('#fleet-table tbody tr:not(#fleet-empty-row)'));
+  }
+
+  function announce(shown, total) {
     if (!statusEl) return;
     statusEl.textContent = shown === 0
       ? 'No servers match the active filter.'
-      : `Showing ${shown} of ${rows.length} servers.`;
+      : `Showing ${shown} of ${total} servers.`;
   }
 
-  input.addEventListener('input', () => {
+  function applyFilter(immediate) {
+    if (!input) return;
     const q = input.value.trim().toLowerCase();
+    const rows = dataRows();
     let shown = 0;
     for (const r of rows) {
       const visible = !q || r.textContent.toLowerCase().includes(q);
@@ -758,9 +788,188 @@ a:focus-visible, input:focus-visible, .table-wrapper:focus-visible, #main-conten
       if (visible) shown++;
     }
     if (emptyRow) emptyRow.hidden = shown !== 0;
-    if (timer) clearTimeout(timer);
-    timer = setTimeout(() => announce(shown), 150);
+    if (filterTimer) clearTimeout(filterTimer);
+    if (immediate) {
+      announce(shown, rows.length);
+    } else {
+      filterTimer = setTimeout(() => announce(shown, rows.length), 150);
+    }
+  }
+
+  if (input) {
+    input.addEventListener('input', () => applyFilter(false));
+  }
+
+  if (!window.location.protocol.startsWith('http') || !tbody) {
+    return;
+  }
+
+  if (liveControls) liveControls.hidden = false;
+
+  function makeBadge(cls, text) {
+    const span = document.createElement('span');
+    span.className = `badge ${cls}`;
+    span.textContent = text;
+    return span;
+  }
+
+  function renderNodeRow(n) {
+    const tr = document.createElement('tr');
+    const isOnline = n.status === 'online';
+
+    const tdStatus = document.createElement('td');
+    tdStatus.appendChild(makeBadge(isOnline ? 'st-ok' : 'st-fail', isOnline ? 'ONLINE' : 'STALE'));
+    tr.appendChild(tdStatus);
+
+    const tdHost = document.createElement('td');
+    const strong = document.createElement('strong');
+    const codeHost = document.createElement('code');
+    codeHost.textContent = n.hostname || '-';
+    strong.appendChild(codeHost);
+    tdHost.appendChild(strong);
+    tr.appendChild(tdHost);
+
+    const tdTags = document.createElement('td');
+    tdTags.textContent = Array.isArray(n.tags) && n.tags.length > 0 ? n.tags.join(', ') : '-';
+    tr.appendChild(tdTags);
+
+    const tdMetrics = document.createElement('td');
+    const cpu = Number(n.cpu_usage_percent || 0).toFixed(1);
+    const ram = n.ram_pair || `${Number(n.ram_usage_percent || 0).toFixed(1)}%`;
+    const disk = Number(n.disk_max_used_percent || 0).toFixed(1);
+    tdMetrics.textContent = `${cpu}% / ${ram} / ${disk}%`;
+    tr.appendChild(tdMetrics);
+
+    const tdUptime = document.createElement('td');
+    tdUptime.textContent = n.uptime || '-';
+    tr.appendChild(tdUptime);
+
+    const tdCves = document.createElement('td');
+    const crit = Number(n.critical_cves || 0);
+    const high = Number(n.high_cves || 0);
+    const kev = Number(n.kev_cves || 0);
+    if (crit > 0) {
+      tdCves.appendChild(makeBadge('st-fail', `C:${crit}`));
+      tdCves.appendChild(document.createTextNode(` H:${high}`));
+    } else {
+      tdCves.appendChild(document.createTextNode(`C:0 H:${high}`));
+    }
+    if (kev > 0) {
+      tdCves.appendChild(document.createTextNode(' '));
+      tdCves.appendChild(makeBadge('st-kev', `KEV ${kev}`));
+    }
+    tr.appendChild(tdCves);
+
+    const tdEol = document.createElement('td');
+    const eol = Number(n.eol_issues || 0);
+    if (eol > 0) {
+      tdEol.appendChild(makeBadge('st-warn', String(eol)));
+    } else {
+      tdEol.textContent = '0';
+    }
+    tr.appendChild(tdEol);
+
+    const tdChecks = document.createElement('td');
+    tdChecks.textContent = `${Number(n.databases_unhealthy || 0)} / ${Number(n.endpoints_unhealthy || 0)}`;
+    tr.appendChild(tdChecks);
+
+    const tdVer = document.createElement('td');
+    const codeVer = document.createElement('code');
+    codeVer.textContent = n.sentinel_version || '-';
+    tdVer.appendChild(codeVer);
+    tr.appendChild(tdVer);
+
+    return tr;
+  }
+
+  function scheduleNext() {
+    if (pollTimer) clearTimeout(pollTimer);
+    if (!autoEnabled || document.hidden || tableSkipped) return;
+    pollTimer = setTimeout(() => { void refreshNodes(false); }, REFRESH_MS);
+  }
+
+  async function refreshNodes(manual) {
+    if (inFlight) return;
+    inFlight = true;
+    if (refreshBtn && manual) refreshBtn.disabled = true;
+    try {
+      const resp = await fetch('/api/v1/nodes', { cache: 'no-store' });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data = await resp.json();
+      const nodes = Array.isArray(data.nodes) ? data.nodes : [];
+
+      const online = nodes.filter((n) => n.status === 'online').length;
+      const totalCrit = nodes.reduce((acc, n) => acc + Number(n.critical_cves || 0), 0);
+      const totalKev = nodes.reduce((acc, n) => acc + Number(n.kev_cves || 0), 0);
+      const totalEol = nodes.reduce((acc, n) => acc + Number(n.eol_issues || 0), 0);
+
+      const genEl = document.getElementById('fleet-generated-at');
+      if (genEl && data.generated_at) genEl.textContent = data.generated_at;
+      const hdrOnline = document.getElementById('header-online');
+      if (hdrOnline) hdrOnline.textContent = `${online}/${nodes.length} nodes online`;
+      const kpiNodes = document.getElementById('kpi-nodes');
+      if (kpiNodes) kpiNodes.textContent = `${online} / ${nodes.length}`;
+      const kpiCrit = document.getElementById('kpi-critical');
+      if (kpiCrit) kpiCrit.textContent = String(totalCrit);
+      const kpiKev = document.getElementById('kpi-kev');
+      if (kpiKev) kpiKev.textContent = String(totalKev);
+      const kpiEol = document.getElementById('kpi-eol');
+      if (kpiEol) kpiEol.textContent = String(totalEol);
+
+      const frag = document.createDocumentFragment();
+      for (const n of nodes) {
+        frag.appendChild(renderNodeRow(n));
+      }
+      if (emptyRow) frag.appendChild(emptyRow);
+      tbody.replaceChildren(frag);
+      applyFilter(true);
+    } catch (_err) {
+      // Keep the last rendered table intact on transient network hiccups.
+    } finally {
+      inFlight = false;
+      if (refreshBtn && manual) refreshBtn.disabled = false;
+      scheduleNext();
+    }
+  }
+
+  if (refreshBtn) {
+    refreshBtn.addEventListener('click', () => { void refreshNodes(true); });
+  }
+
+  if (toggleBtn) {
+    toggleBtn.addEventListener('click', () => {
+      autoEnabled = !autoEnabled;
+      toggleBtn.setAttribute('aria-pressed', String(autoEnabled));
+      toggleBtn.textContent = autoEnabled ? 'Auto-refresh: ON (30s)' : 'Auto-refresh: PAUSED';
+      if (autoEnabled) {
+        scheduleNext();
+      } else if (pollTimer) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+    });
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+    } else if (autoEnabled && !tableSkipped) {
+      void refreshNodes(false);
+    }
   });
+
+  if (tableRegion) {
+    tableRegion.addEventListener('contentvisibilityautostatechange', (event) => {
+      tableSkipped = Boolean(event.skipped);
+      if (tableSkipped) {
+        if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+      } else if (autoEnabled && !document.hidden) {
+        scheduleNext();
+      }
+    });
+  }
+
+  scheduleNext();
 })();
 </script>
 </body></html>"#,
@@ -939,6 +1148,8 @@ mod tests {
         assert_eq!(nodes_resp["count"], 1);
         assert_eq!(nodes_resp["nodes"][0]["hostname"], "web-node-01");
         assert_eq!(nodes_resp["nodes"][0]["kev_cves"], 1);
+        assert!(nodes_resp["nodes"][0]["uptime"].as_str().is_some());
+        assert!(nodes_resp["nodes"][0]["ram_pair"].as_str().is_some());
 
         let html = client
             .get(format!("http://{addr}/report"))
@@ -957,6 +1168,10 @@ mod tests {
         assert!(html.contains("id=\"fleet-filter-status\""));
         assert!(html.contains("role=\"status\" aria-live=\"polite\" aria-atomic=\"true\""));
         assert!(html.contains("id=\"fleet-empty-row\""));
+        assert!(html.contains("id=\"fleet-refresh-now\""));
+        assert!(html.contains("id=\"fleet-autorefresh-toggle\""));
+        assert!(html.contains("visibilitychange"));
+        assert!(html.contains("contentvisibilityautostatechange"));
 
         // 4. Verify Fleet MCP tools/list exposes all 4 read-only fleet tools
         let mcp_url = format!("http://{addr}/mcp");

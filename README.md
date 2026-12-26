@@ -266,7 +266,7 @@ On your chosen Hub server, create `~/.config/sentinel-monitor/hub.toml` (`chmod 
 sqlite_path = "/tmp/sentinel-monitor-hub/fleet-hub.db"
 
 [fleet]
-# Bind to a private LAN/Tailscale IP (e.g. "192.168.0.81:8790") or "127.0.0.1:8790" behind an HTTPS reverse proxy.
+# Bind to a private LAN/Tailscale IP (e.g. "10.0.0.10:8790") or "127.0.0.1:8790" behind an HTTPS reverse proxy.
 hub_bind_address = "127.0.0.1:8790"
 hub_bearer_token = "${SENTINEL_HUB_READ_TOKEN}"
 hub_ingest_token = "${SENTINEL_HUB_INGEST_TOKEN}"
@@ -312,7 +312,7 @@ tags = ["prod", "linux"]
 
 [fleet]
 push_enabled = true
-hub_url = "http://192.168.0.81:8790/api/v1/ingest"   # or https://hub.example.com/api/v1/ingest
+hub_url = "http://10.0.0.10:8790/api/v1/ingest"   # or https://hub.example.com/api/v1/ingest
 hub_token = "${SENTINEL_HUB_INGEST_TOKEN}"
 hmac_secret = "${SENTINEL_HUB_HMAC_SECRET}"
 push_interval_secs = 60
@@ -322,20 +322,42 @@ Start each agent continuously (`systemd --user` via `SENTINEL_SERVICE=1`, or `no
 
 ### 4. View the Fleet Dashboard & Connect Fleet MCP
 
-- **Unified Fleet HTML Dashboard:**
+- **Unified Fleet HTML Dashboard (with optional 30s auto-refresh that pauses when the tab is hidden):**
   ```bash
-  curl -H "Authorization: Bearer <HUB_READ_TOKEN>" http://192.168.0.81:8790/report -o fleet.html
+  curl -H "Authorization: Bearer <HUB_READ_TOKEN>" http://10.0.0.10:8790/report -o fleet.html
   ```
 - **Live Fleet JSON API:**
   ```bash
-  curl -H "Authorization: Bearer <HUB_READ_TOKEN>" http://192.168.0.81:8790/api/v1/nodes
+  curl -H "Authorization: Bearer <HUB_READ_TOKEN>" http://10.0.0.10:8790/api/v1/nodes
   ```
 - **Single Read-Only Fleet MCP Server (`/mcp`):**
-  Point your AI client to `http://127.0.0.1:8790/mcp` (via SSH tunnel `ssh -N -L 8790:192.168.0.81:8790 user@hub` or HTTPS proxy) with `Authorization: Bearer <HUB_READ_TOKEN>` to use all 4 fleet-wide tools:
+  Point your AI client to `http://127.0.0.1:8790/mcp` (via SSH tunnel `ssh -N -L 8790:10.0.0.10:8790 user@hub` or HTTPS proxy) with `Authorization: Bearer <HUB_READ_TOKEN>` to use all 4 fleet-wide tools:
   - `list_fleet_nodes`: List all servers (`online`/`stale`), tags, CPU/RAM/disk, and CVE/KEV/EOL counts.
   - `get_fleet_node_details`: Inspect full CVEs, EOL runtimes, databases, and endpoints for one host.
   - `search_fleet_cves`: Search `CRITICAL` / `CISA KEV` / package CVEs across the entire fleet.
   - `get_fleet_eol_summary`: Find every EOL or outdated OS/runtime across all servers.
+
+### 5. Fleet Control Helper Script
+
+Use [scripts/sentinel-fleet.sh](scripts/sentinel-fleet.sh) to manage your Hub and agents from your workstation over SSH without storing hostnames or tokens in git. Create `~/.config/sentinel-fleet.env` (`chmod 600`):
+
+```bash
+HUB_SSH="my-hub-host"
+HUB_BIND="10.0.0.10:8790"
+LOCAL_PORT="8790"
+WEB_PORT="8791"
+FLEET_HOSTS="my-hub-host web01 web02 db01"
+```
+
+Then run:
+
+```bash
+./scripts/sentinel-fleet.sh status          # Live fleet table in terminal
+./scripts/sentinel-fleet.sh web             # Open live 30s auto-refreshing dashboard via loopback proxy
+./scripts/sentinel-fleet.sh all-start       # Start Hub + all agents
+./scripts/sentinel-fleet.sh all-stop        # Stop all agents + Hub
+./scripts/sentinel-fleet.sh onboard web03   # Install, configure Fleet push, and start a new host
+```
 
 ---
 
