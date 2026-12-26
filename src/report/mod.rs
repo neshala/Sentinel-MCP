@@ -382,6 +382,22 @@ code {{
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 0.84em;
 }}
+.advisory-cell {{
+  white-space: nowrap;
+}}
+.advisory-cell a {{
+  color: var(--accent);
+  text-decoration: none;
+  font-weight: 600;
+}}
+.advisory-cell a:hover {{
+  text-decoration: underline;
+}}
+.badge-legend {{
+  margin: -0.3rem 0 0.8rem;
+  font-size: 0.84rem;
+  color: var(--muted);
+}}
 .log-box {{
   background: var(--surface);
   border: 1px solid var(--border);
@@ -487,7 +503,8 @@ code {{
 
     // Section 1: Security & CVE Advisories (interactive filterable table)
     html.push_str(
-        "<section id=\"cves\" aria-labelledby=\"cves-heading\"><h2 id=\"cves-heading\">Security Findings &amp; Advisories</h2>",
+        "<section id=\"cves\" aria-labelledby=\"cves-heading\"><h2 id=\"cves-heading\">Security Findings &amp; Advisories</h2>\
+         <p class=\"badge-legend\"><span class=\"badge kev-tag\" title=\"CISA Known Exploited Vulnerability: actively exploited in the wild\">KEV</span> Actively exploited in the wild (CISA KEV catalog) &nbsp;|&nbsp; <span class=\"badge kev-tag\" title=\"Matches configured AI/MCP supply-chain watchlist\">AI</span> AI/MCP watchlist match</p>",
     );
     if data.cve_findings.is_empty() {
         html.push_str(
@@ -535,24 +552,33 @@ code {{
                 _ => "sev-unknown",
             };
             let kev_badge = if f.in_kev {
-                "<span class=\"badge kev-tag\">KEV</span>"
+                "<span class=\"badge kev-tag\" title=\"CISA Known Exploited Vulnerability: actively exploited in the wild\">KEV</span>"
             } else {
                 ""
             };
             let ai_badge = if f.ai_watchlist_match {
-                "<span class=\"badge kev-tag\">AI</span>"
+                "<span class=\"badge kev-tag\" title=\"Matches configured AI/MCP supply-chain watchlist\">AI</span>"
             } else {
                 ""
             };
+            let id_html = if let Some(url) = advisory_reference_url(&f.cve_id) {
+                format!(
+                    "<a href=\"{url}\" target=\"_blank\" rel=\"noopener noreferrer\"><code>{id}</code></a>",
+                    url = escape_html(&url),
+                    id = escape_html(&f.cve_id),
+                )
+            } else {
+                format!("<code>{}</code>", escape_html(&f.cve_id))
+            };
             let _ = writeln!(
                 html,
-                "<tr data-sev=\"{sev}\" data-kev=\"{kev}\"><td><span class=\"badge {sev_class}\">{sev}</span>{kev_badge}{ai_badge}</td><td><code>{id}</code></td><td><code>{pkg}</code></td><td><code>{ver}</code></td><td>{eco}</td><td>{summary}</td></tr>",
+                "<tr data-sev=\"{sev}\" data-kev=\"{kev}\"><td><span class=\"badge {sev_class}\">{sev}</span>{kev_badge}{ai_badge}</td><td class=\"advisory-cell\">{id_html}</td><td><code>{pkg}</code></td><td><code>{ver}</code></td><td>{eco}</td><td>{summary}</td></tr>",
                 sev = escape_html(&sev_upper),
                 kev = if f.in_kev { "1" } else { "0" },
                 sev_class = sev_class,
                 kev_badge = kev_badge,
                 ai_badge = ai_badge,
-                id = escape_html(&f.cve_id),
+                id_html = id_html,
                 pkg = escape_html(&f.package_name),
                 ver = escape_html(&f.package_version),
                 eco = escape_html(&f.ecosystem),
@@ -676,6 +702,39 @@ code {{
         );
     }
     html.push_str("</tbody></table></div>");
+
+    if !data.endpoints.is_empty() {
+        html.push_str(
+            "<div tabindex=\"0\" role=\"region\" aria-labelledby=\"endpoints-caption\" class=\"table-wrapper\" style=\"margin-bottom:1rem\">\
+             <table><caption id=\"endpoints-caption\">Configured HTTP/HTTPS &amp; TCP endpoints</caption>\
+             <thead><tr><th scope=\"col\">Status</th><th scope=\"col\">Name</th><th scope=\"col\">URL</th><th scope=\"col\">HTTP</th><th scope=\"col\">Latency</th><th scope=\"col\">TLS Cert</th><th scope=\"col\">Detail</th></tr></thead><tbody>",
+        );
+        for ep in &data.endpoints {
+            let (st_class, st_label) = if ep.healthy {
+                ("st-ok", "OK")
+            } else {
+                ("st-fail", "FAIL")
+            };
+            let tls_str = match ep.tls_cert_days_remaining {
+                Some(d) if d <= 0 => format!("EXPIRED ({d}d)"),
+                Some(d) => format!("{d}d left"),
+                None => "-".to_string(),
+            };
+            let _ = writeln!(
+                html,
+                "<tr><td><span class=\"badge {st_class}\">{st_label}</span></td><td><strong>{name}</strong></td><td><code>{url}</code></td><td>{code}</td><td>{lat}ms</td><td>{tls}</td><td>{detail}</td></tr>",
+                st_class = st_class,
+                st_label = st_label,
+                name = escape_html(&ep.name),
+                url = escape_html(&ep.url),
+                code = ep.status_code.map(|c| c.to_string()).unwrap_or_else(|| "-".to_string()),
+                lat = ep.latency_ms,
+                tls = escape_html(&tls_str),
+                detail = escape_html(ep.error_message.as_deref().unwrap_or("healthy")),
+            );
+        }
+        html.push_str("</tbody></table></div>");
+    }
 
     if !data.snapshot.listening_ports.is_empty() {
         html.push_str(
@@ -817,6 +876,23 @@ code {{
     );
 
     html
+}
+
+fn advisory_reference_url(id: &str) -> Option<String> {
+    let trimmed = id.trim();
+    if trimmed.starts_with("CVE-") {
+        Some(format!("https://nvd.nist.gov/vuln/detail/{trimmed}"))
+    } else if trimmed.starts_with("GHSA-") {
+        Some(format!("https://github.com/advisories/{trimmed}"))
+    } else if trimmed.starts_with("FEDORA-") {
+        Some(format!("https://bodhi.fedoraproject.org/updates/{trimmed}"))
+    } else if trimmed.starts_with("RHSA-") {
+        Some(format!("https://access.redhat.com/errata/{trimmed}"))
+    } else if trimmed.starts_with("ALSA-") {
+        Some("https://errata.almalinux.org/".to_string())
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

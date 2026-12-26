@@ -130,6 +130,7 @@ fn main() {
                 status_code: Some(200),
                 latency_ms: 24,
                 error_message: None,
+                tls_cert_days_remaining: Some(42),
             },
             EndpointCheckResult {
                 name: "local-db-tcp".to_string(),
@@ -138,6 +139,7 @@ fn main() {
                 status_code: None,
                 latency_ms: 1,
                 error_message: None,
+                tls_cert_days_remaining: None,
             },
         ],
         databases: vec![DatabaseCheckResult {

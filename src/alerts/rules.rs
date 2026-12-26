@@ -172,9 +172,9 @@ impl RuleEvaluator {
         configs: &[EndpointConfig],
         results: &[EndpointCheckResult],
     ) -> Vec<PendingAlert> {
-        let timeouts: HashMap<&str, u64> = configs
+        let timeouts: HashMap<&str, (u64, u64)> = configs
             .iter()
-            .map(|c| (c.name.as_str(), c.timeout_secs))
+            .map(|c| (c.name.as_str(), (c.timeout_secs, c.tls_expiry_warn_days)))
             .collect();
 
         let mut alerts = Vec::new();
@@ -209,7 +209,9 @@ impl RuleEvaluator {
                 continue;
             }
 
-            let timeout_ms = timeouts.get(res.name.as_str()).copied().unwrap_or(5) * 1000;
+            let (timeout_secs, tls_warn_days) =
+                timeouts.get(res.name.as_str()).copied().unwrap_or((5, 14));
+            let timeout_ms = timeout_secs * 1000;
             let warn_threshold_ms = (timeout_ms * 80 / 100).max(1000);
             if res.latency_ms >= warn_threshold_ms {
                 alerts.push(PendingAlert {
@@ -233,6 +235,51 @@ impl RuleEvaluator {
                         }),
                     ),
                 });
+            }
+
+            if tls_warn_days > 0 {
+                if let Some(days) = res.tls_cert_days_remaining {
+                    if days <= tls_warn_days as i64 {
+                        let severity = if days <= 3 {
+                            AlertSeverity::Critical
+                        } else {
+                            AlertSeverity::Warning
+                        };
+                        let title = if days <= 0 {
+                            format!("TLS Certificate Expired: {}", res.name)
+                        } else {
+                            format!("TLS Certificate Expiring Soon: {}", res.name)
+                        };
+                        let summary = if days <= 0 {
+                            format!(
+                                "TLS certificate for '{}' ({}) expired ({} days remaining)",
+                                res.name, res.url, days
+                            )
+                        } else {
+                            format!(
+                                "TLS certificate for '{}' ({}) expires in {} days (warning threshold {} days)",
+                                res.name, res.url, days, tls_warn_days
+                            )
+                        };
+                        alerts.push(PendingAlert {
+                            rule_key: format!("endpoint:tls_expiry:{}", res.name),
+                            payload: build_payload(
+                                hostname,
+                                now_secs,
+                                AlertCategory::Endpoint,
+                                severity,
+                                title,
+                                summary,
+                                json!({
+                                    "endpoint": res.name,
+                                    "url": res.url,
+                                    "tls_cert_days_remaining": days,
+                                    "warn_days": tls_warn_days,
+                                }),
+                            ),
+                        });
+                    }
+                }
             }
         }
         alerts
