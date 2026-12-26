@@ -9,9 +9,11 @@ repository = "https://github.com/neshala/Sentinel-MCP"
 keywords = ["mcp", "monitoring", "security", "cve", "linux"]
 categories = ["command-line-utilities", "network-programming"]
 exclude = [
+  "docs/assets/*",
   "docs/screenshots/*",
   "deploy/*",
   ".github/*",
+  "scripts/*",
   "SPEC.md",
 ]
 

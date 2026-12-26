@@ -1,0 +1,110 @@
+#!/bin/sh
+# Sentinel-MCP Non-Root Linux Installer
+# Installs the static musl binary into ~/.local/bin without sudo.
+#
+# Usage:
+#   curl -fsSL https://raw.githubusercontent.com/neshala/Sentinel-MCP/main/scripts/install.sh | sh
+#   SENTINEL_VERSION=v0.4.0 curl -fsSL https://raw.githubusercontent.com/neshala/Sentinel-MCP/main/scripts/install.sh | sh
+
+set -eu
+
+REPO="neshala/Sentinel-MCP"
+BIN_DIR="${SENTINEL_BIN_DIR:-$HOME/.local/bin}"
+CFG_DIR="${SENTINEL_CONFIG_DIR:-$HOME/.config/sentinel-mcp}"
+DATA_DIR="${SENTINEL_DATA_DIR:-$HOME/.local/share/sentinel-mcp}"
+
+need_cmd() {
+    if ! command -v "$1" >/dev/null 2>&1; then
+        echo "Error: required command '$1' not found in PATH." >&2
+        exit 1
+    fi
+}
+
+need_cmd curl
+need_cmd tar
+need_cmd uname
+
+OS="$(uname -s)"
+if [ "$OS" != "Linux" ]; then
+    echo "Error: prebuilt static musl binaries are for Linux only (detected '$OS')." >&2
+    echo "Build from source instead: cargo install --git https://github.com/$REPO" >&2
+    exit 1
+fi
+
+ARCH="$(uname -m)"
+case "$ARCH" in
+    x86_64|amd64)
+        TARGET="x86_64-unknown-linux-musl"
+        ;;
+    aarch64|arm64)
+        TARGET="aarch64-unknown-linux-musl"
+        ;;
+    *)
+        echo "Error: unsupported architecture '$ARCH' (supported: x86_64, aarch64)." >&2
+        exit 1
+        ;;
+esac
+
+if [ -n "${SENTINEL_VERSION:-}" ]; then
+    VERSION="$SENTINEL_VERSION"
+else
+    VERSION="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" \
+        | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+        | head -n 1)"
+    if [ -z "$VERSION" ]; then
+        echo "Error: could not determine latest release tag from GitHub API." >&2
+        exit 1
+    fi
+fi
+
+ARCHIVE="sentinel-mcp-${TARGET}.tar.gz"
+BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
+
+TMP_DIR="$(mktemp -d)"
+cleanup() {
+    rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT INT TERM
+
+echo "Installing Sentinel-MCP ${VERSION} (${TARGET}) without root..."
+curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
+curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
+
+echo "Verifying SHA-256 checksum..."
+(
+    cd "$TMP_DIR"
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum --ignore-missing -c SHA256SUMS.txt
+    elif command -v shasum >/dev/null 2>&1; then
+        EXPECTED="$(grep " ${ARCHIVE}\$" SHA256SUMS.txt | awk '{print $1}')"
+        ACTUAL="$(shasum -a 256 "$ARCHIVE" | awk '{print $1}')"
+        if [ -z "$EXPECTED" ] || [ "$EXPECTED" != "$ACTUAL" ]; then
+            echo "Error: SHA-256 checksum mismatch for ${ARCHIVE}." >&2
+            exit 1
+        fi
+        echo "${ARCHIVE}: OK"
+    else
+        echo "Warning: neither sha256sum nor shasum found; skipping checksum verification." >&2
+    fi
+)
+
+mkdir -p "$BIN_DIR" "$CFG_DIR" "$DATA_DIR"
+tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$TMP_DIR"
+install -m 0755 "${TMP_DIR}/sentinel-mcp" "${BIN_DIR}/sentinel-mcp"
+cp "${TMP_DIR}/config.example.toml" "${CFG_DIR}/config.example.toml"
+
+if [ ! -f "${CFG_DIR}/config.toml" ]; then
+    cp "${TMP_DIR}/config.example.toml" "${CFG_DIR}/config.toml"
+    chmod 0600 "${CFG_DIR}/config.toml"
+    echo "Created initial config at ${CFG_DIR}/config.toml (chmod 0600)."
+else
+    echo "Existing config preserved at ${CFG_DIR}/config.toml."
+fi
+
+echo ""
+echo "Installed: ${BIN_DIR}/sentinel-mcp ($("${BIN_DIR}/sentinel-mcp" --version))"
+echo "Next steps:"
+echo "  1. Edit ${CFG_DIR}/config.toml (set bearer_token, sqlite_path, endpoints, logs)"
+echo "  2. Validate: ${BIN_DIR}/sentinel-mcp --config ${CFG_DIR}/config.toml check-config"
+echo "  3. Try TUI:  ${BIN_DIR}/sentinel-mcp --config ${CFG_DIR}/config.toml tui"
+echo "  4. Run:      ${BIN_DIR}/sentinel-mcp --config ${CFG_DIR}/config.toml run"
