@@ -45,18 +45,37 @@ pub fn map_runtime_to_cpe(runtime_name: &str) -> Option<(&'static str, &'static 
         "lighttpd" => Some(("lighttpd", "lighttpd")),
         "haproxy" => Some(("haproxy", "haproxy")),
         "caddy" => Some(("caddyserver", "caddy")),
+        "varnish" | "varnishd" => Some(("varnish_cache_project", "varnish_cache")),
         "mariadb" | "mariadbd" => Some(("mariadb", "mariadb")),
         "mysql" | "mysqld" => Some(("oracle", "mysql")),
         "psql" | "postgresql" | "postgres" => Some(("postgresql", "postgresql")),
         "python" | "python3" => Some(("python", "python")),
         "node" | "nodejs" => Some(("nodejs", "node.js")),
+        "npm" => Some(("npmjs", "npm")),
         "go" => Some(("golang", "go")),
+        "java" | "openjdk" => Some(("oracle", "jdk")),
+        "perl" => Some(("perl", "perl")),
         "ruby" => Some(("ruby-lang", "ruby")),
+        "git" => Some(("git-scm", "git")),
+        "svn" | "subversion" => Some(("apache", "subversion")),
+        "composer" => Some(("getcomposer", "composer")),
+        "sqlite" | "sqlite3" => Some(("sqlite", "sqlite")),
+        "postfix" | "postconf" => Some(("postfix", "postfix")),
         "redis" | "redis-server" | "redis-cli" => Some(("redis", "redis")),
         "memcached" => Some(("memcached", "memcached")),
         "clickhouse" | "clickhouse-server" => Some(("clickhouse", "clickhouse")),
         "docker" | "dockerd" => Some(("docker", "docker")),
         _ => None,
+    }
+}
+
+fn runtime_priority(vendor: &str, product: &str) -> u8 {
+    match (vendor, product) {
+        ("php", _) | ("openssl", _) | ("apache", "http_server") | ("f5", "nginx") => 0,
+        ("mariadb", _) | ("oracle", "mysql") | ("postgresql", _) | ("openbsd", "openssh") => 1,
+        ("nodejs", _) | ("python", _) | ("golang", _) | ("oracle", "jdk") | ("redis", _) => 2,
+        ("git-scm", _) | ("apache", "subversion") | ("haxx", "curl") | ("docker", _) => 3,
+        _ => 4,
     }
 }
 
@@ -102,6 +121,7 @@ pub fn collect_nvd_targets(inventory: &[InventoryPackage]) -> Vec<NvdRuntimeTarg
         }
     }
 
+    targets.sort_by_key(|t| runtime_priority(t.vendor, t.product));
     targets
 }
 

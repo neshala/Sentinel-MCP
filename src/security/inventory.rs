@@ -18,7 +18,7 @@ const RUNTIME_CMD_TIMEOUT_SECS: u64 = 3;
 const MAX_CONCURRENT_RUNTIME_PROBES: usize = 8;
 const MAX_DISCOVERED_LOCKFILES: usize = 64;
 
-/// Common server runtimes probed automatically without root when `security.auto_detect_runtimes` is enabled.
+/// Common server runtimes and core tools probed automatically without root when `security.auto_detect_runtimes` is enabled.
 const DEFAULT_RUNTIME_PROBES: &[&str] = &[
     "php -v",
     "openssl version",
@@ -29,6 +29,7 @@ const DEFAULT_RUNTIME_PROBES: &[&str] = &[
     "nginx -v",
     "/usr/sbin/nginx -v",
     "node -v",
+    "npm -v",
     "python3 --version",
     "psql --version",
     "docker --version",
@@ -41,6 +42,14 @@ const DEFAULT_RUNTIME_PROBES: &[&str] = &[
     "caddy version",
     "go version",
     "ruby -v",
+    "java -version",
+    "perl -v",
+    "git --version",
+    "svn --version --quiet",
+    "composer --version --no-ansi",
+    "sqlite3 --version",
+    "postconf -h mail_version",
+    "varnishd -V",
     "clickhouse-server --version",
 ];
 
@@ -553,8 +562,32 @@ pub fn parse_runtime_output(
                 }
             }
         }
+        // Handle Perl output: `This is perl 5, version 36, subversion 0 (v5.36.0) ...`
+        if bin_base == "perl" {
+            if let Some(idx) = text.find("(v") {
+                let after = &text[idx + 2..];
+                if let Some(ver) = extract_version_token(after) {
+                    return Some(("perl".to_string(), ver));
+                }
+            }
+        }
+        // Handle Varnish output: `varnishd (varnish-7.5.0 revision ...)`
+        if bin_base == "varnishd" {
+            if let Some(idx) = text.find("varnish-") {
+                let after = &text[idx + "varnish-".len()..];
+                if let Some(ver) = extract_version_token(after) {
+                    return Some(("varnish".to_string(), ver));
+                }
+            }
+        }
         if let Some(ver) = extract_version_token(text) {
-            return Some((bin_base.to_string(), ver));
+            let normalized_name = match bin_base {
+                "postconf" => "postfix",
+                "sqlite3" => "sqlite",
+                "varnishd" => "varnish",
+                other => other,
+            };
+            return Some((normalized_name.to_string(), ver));
         }
     }
 
@@ -683,6 +716,38 @@ version = "3.17.0"
         assert_eq!(
             parse_runtime_output("go", "go version go1.24.1 linux/amd64\n", ""),
             Some(("go".to_string(), "1.24.1".to_string()))
+        );
+        assert_eq!(
+            parse_runtime_output("git", "git version 2.47.1\n", ""),
+            Some(("git".to_string(), "2.47.1".to_string()))
+        );
+        assert_eq!(
+            parse_runtime_output("svn", "1.14.2\n", ""),
+            Some(("svn".to_string(), "1.14.2".to_string()))
+        );
+        assert_eq!(
+            parse_runtime_output(
+                "perl",
+                "\nThis is perl 5, version 36, subversion 0 (v5.36.0) built for x86_64-linux\n",
+                ""
+            ),
+            Some(("perl".to_string(), "5.36.0".to_string()))
+        );
+        assert_eq!(
+            parse_runtime_output("java", "", "openjdk version \"21.0.5\" 2024-10-15\n"),
+            Some(("java".to_string(), "21.0.5".to_string()))
+        );
+        assert_eq!(
+            parse_runtime_output("postconf", "3.7.11\n", ""),
+            Some(("postfix".to_string(), "3.7.11".to_string()))
+        );
+        assert_eq!(
+            parse_runtime_output("sqlite3", "3.46.1 2024-08-13\n", ""),
+            Some(("sqlite".to_string(), "3.46.1".to_string()))
+        );
+        assert_eq!(
+            parse_runtime_output("varnishd", "", "varnishd (varnish-7.5.0 revision abc)\n"),
+            Some(("varnish".to_string(), "7.5.0".to_string()))
         );
     }
 

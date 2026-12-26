@@ -125,10 +125,14 @@ pub fn map_runtime_to_eol_product(runtime_name: &str) -> Option<&'static str> {
         "httpd" | "apache2" => Some("apache"),
         "haproxy" => Some("haproxy"),
         "caddy" => Some("caddy"),
+        "varnish" | "varnishd" => Some("varnish"),
         "memcached" => Some("memcached"),
         "clickhouse" | "clickhouse-server" => Some("clickhouse"),
         "go" => Some("go"),
         "ruby" => Some("ruby"),
+        "perl" => Some("perl"),
+        "git" => Some("git"),
+        "sqlite" | "sqlite3" => Some("sqlite"),
         _ => None,
     }
 }
