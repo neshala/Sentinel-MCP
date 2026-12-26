@@ -4,8 +4,8 @@ use serde::Serialize;
 
 use crate::logs::LogQueryResult;
 use crate::models::{
-    AlertRecord, CveFinding, DatabaseCheckResult, EndpointCheckResult, EolCheckResult, EolStatus,
-    SystemSnapshot,
+    format_memory_pair, format_uptime, AlertRecord, CveFinding, DatabaseCheckResult,
+    EndpointCheckResult, EolCheckResult, EolStatus, SystemSnapshot,
 };
 
 /// Complete point-in-time host, database, security, EOL, alert, and redacted log report.
@@ -40,7 +40,7 @@ pub fn escape_html(input: &str) -> String {
     out
 }
 
-/// Render a self-contained, zero-CDN interactive HTML report for `ReportData`.
+/// Render a self-contained, zero-CDN, WCAG 2.2 AA accessible interactive HTML report for `ReportData`.
 pub fn render_html(data: &ReportData) -> String {
     let mut critical_cves = 0usize;
     let mut high_cves = 0usize;
@@ -69,11 +69,11 @@ pub fn render_html(data: &ReportData) -> String {
     let unhealthy_endpoints = data.endpoints.iter().filter(|e| !e.healthy).count();
     let unhealthy_dbs = data.databases.iter().filter(|d| !d.healthy).count();
 
-    let mut html = String::with_capacity(32 * 1024);
+    let mut html = String::with_capacity(36 * 1024);
 
     let _ = write!(
         html,
-        r#"<!DOCTYPE html>
+        r##"<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -90,20 +90,27 @@ pub fn render_html(data: &ReportData) -> String {
   --surface-alt-dark: #1f2630;
   --border-light: #d0d7de;
   --border-dark: #30363d;
+  --control-border-light: #767676;
+  --control-border-dark: #8b949e;
   --text-light: #1f2328;
   --text-dark: #e6edf3;
   --muted-light: #59636e;
   --muted-dark: #8b949e;
   --accent-light: #0969da;
   --accent-dark: #58a6ff;
+  --accent-solid-bg-light: #0969da;
+  --accent-solid-bg-dark: #1d64c8;
+  --accent-solid-fg: #ffffff;
 
   --bg: var(--bg-light);
   --surface: var(--surface-light);
   --surface-alt: var(--surface-alt-light);
   --border: var(--border-light);
+  --control-border: var(--control-border-light);
   --text: var(--text-light);
   --muted: var(--muted-light);
   --accent: var(--accent-light);
+  --accent-solid-bg: var(--accent-solid-bg-light);
 
   color-scheme: light dark;
   font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -115,9 +122,11 @@ pub fn render_html(data: &ReportData) -> String {
     --surface: var(--surface-dark);
     --surface-alt: var(--surface-alt-dark);
     --border: var(--border-dark);
+    --control-border: var(--control-border-dark);
     --text: var(--text-dark);
     --muted: var(--muted-dark);
     --accent: var(--accent-dark);
+    --accent-solid-bg: var(--accent-solid-bg-dark);
   }}
 }}
 
@@ -127,9 +136,11 @@ pub fn render_html(data: &ReportData) -> String {
     --surface: light-dark(var(--surface-light), var(--surface-dark));
     --surface-alt: light-dark(var(--surface-alt-light), var(--surface-alt-dark));
     --border: light-dark(var(--border-light), var(--border-dark));
+    --control-border: light-dark(var(--control-border-light), var(--control-border-dark));
     --text: light-dark(var(--text-light), var(--text-dark));
     --muted: light-dark(var(--muted-light), var(--muted-dark));
     --accent: light-dark(var(--accent-light), var(--accent-dark));
+    --accent-solid-bg: light-dark(var(--accent-solid-bg-light), var(--accent-solid-bg-dark));
   }}
 }}
 
@@ -139,6 +150,31 @@ body {{
   background: var(--bg);
   color: var(--text);
   line-height: 1.5;
+}}
+.skip-link {{
+  position: absolute;
+  inset-block-start: -100px;
+  inset-inline-start: 1rem;
+  z-index: 100;
+  padding: 0.55rem 0.9rem;
+  border-radius: 8px;
+  background: var(--accent-solid-bg);
+  color: var(--accent-solid-fg);
+  font-weight: 700;
+  text-decoration: none;
+}}
+.skip-link:focus-visible {{
+  inset-block-start: 0.75rem;
+}}
+a:focus-visible,
+button:focus-visible,
+input:focus-visible,
+.table-wrapper:focus-visible,
+.log-box:focus-visible,
+#main-content:focus-visible {{
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 4px var(--surface);
 }}
 .container {{
   max-inline-size: 1280px;
@@ -153,7 +189,7 @@ header.hero {{
   gap: 1rem;
   border-bottom: 1px solid var(--border);
   padding-bottom: 1rem;
-  margin-bottom: 1.5rem;
+  margin-bottom: 0.9rem;
 }}
 header.hero h1 {{
   margin: 0;
@@ -163,6 +199,26 @@ header.hero h1 {{
 .meta {{
   color: var(--muted);
   font-size: 0.9rem;
+}}
+nav.section-nav {{
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  margin-bottom: 1.4rem;
+}}
+nav.section-nav a {{
+  display: inline-block;
+  padding: 0.3rem 0.65rem;
+  border: 1px solid var(--control-border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.84rem;
+  font-weight: 600;
+  text-decoration: none;
+}}
+nav.section-nav a:hover {{
+  background: var(--surface-alt);
 }}
 .kpi-grid {{
   display: grid;
@@ -205,39 +261,56 @@ section h2 {{
 .badge {{
   display: inline-block;
   padding: 0.14rem 0.55rem;
+  border: 1px solid transparent;
   border-radius: 999px;
   font-size: 0.75rem;
   font-weight: 700;
   letter-spacing: 0.03em;
   white-space: nowrap;
 }}
-.sev-critical, .st-eol, .st-fail {{ background: #cf222e; color: #fff; }}
-.sev-high, .st-eol_soon {{ background: #d95f02; color: #fff; }}
-.sev-medium, .st-outdated, .st-warning {{ background: #b08800; color: #fff; }}
-.sev-low {{ background: #2b7de9; color: #fff; }}
-.st-current, .st-ok {{ background: #1a7f37; color: #fff; }}
-.st-unknown, .sev-unknown {{ background: #6e7781; color: #fff; }}
-.kev-tag {{ background: #8250df; color: #fff; margin-left: 0.25rem; }}
+.sev-critical, .st-eol, .st-fail {{ background: #cf222e; color: #ffffff; }}
+.sev-high, .st-eol_soon {{ background: #b84a00; color: #ffffff; }}
+.sev-medium, .sev-warning, .st-outdated, .st-warning {{ background: #8a6800; color: #ffffff; }}
+.sev-low, .sev-info {{ background: #1d64c8; color: #ffffff; }}
+.st-current, .st-ok {{ background: #1a7f37; color: #ffffff; }}
+.st-unknown, .sev-unknown {{ background: #59636e; color: #ffffff; }}
+.kev-tag {{ background: #8250df; color: #ffffff; margin-left: 0.25rem; }}
 
 .toolbar {{
   display: flex;
   flex-wrap: wrap;
-  gap: 0.5rem;
-  align-items: center;
-  margin-bottom: 0.75rem;
+  gap: 0.55rem;
+  align-items: flex-end;
+  margin-bottom: 0.5rem;
+}}
+.search-field {{
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  flex: 1 1 260px;
+}}
+.search-label {{
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text);
 }}
 .toolbar input[type="search"] {{
-  flex: 1 1 260px;
+  width: 100%;
   padding: 0.5rem 0.75rem;
-  border: 1px solid var(--border);
+  border: 1px solid var(--control-border);
   border-radius: 8px;
   background: var(--surface);
   color: var(--text);
   font-size: 0.92rem;
 }}
+.filter-group {{
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}}
 .filter-btn {{
-  padding: 0.42rem 0.75rem;
-  border: 1px solid var(--border);
+  padding: 0.44rem 0.75rem;
+  border: 1px solid var(--control-border);
   border-radius: 8px;
   background: var(--surface);
   color: var(--text);
@@ -246,9 +319,14 @@ section h2 {{
   font-weight: 600;
 }}
 .filter-btn[aria-pressed="true"] {{
-  background: var(--accent);
-  color: #fff;
-  border-color: var(--accent);
+  background: var(--accent-solid-bg);
+  color: var(--accent-solid-fg);
+  border-color: var(--accent-solid-bg);
+}}
+.filter-status {{
+  margin: 0 0 0.6rem;
+  font-size: 0.84rem;
+  color: var(--muted);
 }}
 
 .table-wrapper {{
@@ -294,6 +372,12 @@ td {{
 }}
 tbody tr:last-child td {{ border-bottom: none; }}
 tbody tr:hover {{ background: var(--surface-alt); }}
+.empty-cell {{
+  text-align: center;
+  color: var(--muted);
+  font-style: italic;
+  padding: 1rem;
+}}
 code {{
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 0.84em;
@@ -303,7 +387,7 @@ code {{
   border: 1px solid var(--border);
   border-radius: 10px;
   padding: 0.85rem 1rem;
-  overflow-x: auto;
+  overflow: auto;
   max-block-size: 360px;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 0.8rem;
@@ -324,6 +408,7 @@ code {{
 </style>
 </head>
 <body>
+<a class="skip-link" href="#main-content">Skip to main content</a>
 <div class="container">
 <header class="hero">
   <div>
@@ -333,11 +418,21 @@ code {{
   <div class="meta">Uptime: {uptime} | Load: {l1:.2} / {l5:.2} / {l15:.2}</div>
 </header>
 
+<nav class="section-nav" aria-label="Report sections">
+  <a href="#cves">Security Findings ({total_cves})</a>
+  <a href="#eol">EOL / Lifecycle ({eol_issues})</a>
+  <a href="#databases">Databases ({db_total})</a>
+  <a href="#system">Disks &amp; Ports ({ports_count})</a>
+  <a href="#logs">Logs ({log_count})</a>
+  <a href="#alerts">Alerts ({alert_count})</a>
+</nav>
+
+<main id="main-content" tabindex="-1">
 <div class="kpi-grid">
   <div class="card">
     <div class="kpi-label">CPU &amp; Memory</div>
     <div class="kpi-value">{cpu:.1}% / {ram_pct:.1}%</div>
-    <div class="kpi-sub">RAM {ram_used_mb} / {ram_total_mb} MiB</div>
+    <div class="kpi-sub">RAM {ram_pair}</div>
   </div>
   <div class="card">
     <div class="kpi-label">Security Findings</div>
@@ -360,7 +455,7 @@ code {{
     <div class="kpi-sub">{ports_count} listening sockets | {unhealthy_endpoints} failed</div>
   </div>
 </div>
-"#,
+"##,
         hostname = escape_html(&data.hostname),
         generated_at = escape_html(&data.generated_at),
         version = escape_html(&data.sentinel_version),
@@ -370,8 +465,7 @@ code {{
         l15 = data.snapshot.load_avg_15m,
         cpu = data.snapshot.cpu_usage_percent,
         ram_pct = data.snapshot.ram_usage_percent(),
-        ram_used_mb = data.snapshot.ram_used_bytes / (1024 * 1024),
-        ram_total_mb = data.snapshot.ram_total_bytes / (1024 * 1024),
+        ram_pair = format_memory_pair(data.snapshot.ram_used_bytes, data.snapshot.ram_total_bytes),
         total_cves = data.cve_findings.len(),
         critical_cves = critical_cves,
         high_cves = high_cves,
@@ -386,11 +480,15 @@ code {{
         ep_ok = data.endpoints.len().saturating_sub(unhealthy_endpoints),
         ep_total = data.endpoints.len(),
         ports_count = data.snapshot.listening_ports.len(),
+        log_count = data.recent_log_errors.lines.len(),
+        alert_count = data.recent_alerts.len(),
         unhealthy_endpoints = unhealthy_endpoints,
     );
 
     // Section 1: Security & CVE Advisories (interactive filterable table)
-    html.push_str("<section id=\"cves\"><h2>Security Findings &amp; Advisories</h2>");
+    html.push_str(
+        "<section id=\"cves\" aria-labelledby=\"cves-heading\"><h2 id=\"cves-heading\">Security Findings &amp; Advisories</h2>",
+    );
     if data.cve_findings.is_empty() {
         html.push_str(
             "<div class=\"empty\">No active CVE or security advisory findings cached.</div>",
@@ -399,14 +497,20 @@ code {{
         let _ = write!(
             html,
             r#"<div class="toolbar">
-  <input id="cve-search" type="search" placeholder="Filter by advisory ID, package, ecosystem, or summary..." aria-label="Filter security findings">
-  <button class="filter-btn" data-sev="ALL" aria-pressed="true">All ({total})</button>
-  <button class="filter-btn" data-sev="CRITICAL" aria-pressed="false">Critical ({crit})</button>
-  <button class="filter-btn" data-sev="HIGH" aria-pressed="false">High ({high})</button>
-  <button class="filter-btn" data-sev="MEDIUM" aria-pressed="false">Medium ({med})</button>
-  <button class="filter-btn" data-sev="LOW" aria-pressed="false">Low ({low})</button>
-  <button class="filter-btn" data-sev="KEV" aria-pressed="false">KEV ({kev})</button>
+  <div class="search-field">
+    <label class="search-label" for="cve-search">Filter security findings</label>
+    <input id="cve-search" type="search" placeholder="Search advisory ID, package, ecosystem, or summary...">
+  </div>
+  <div class="filter-group" role="group" aria-label="Filter by severity">
+    <button type="button" class="filter-btn" data-sev="ALL" aria-pressed="true">All ({total})</button>
+    <button type="button" class="filter-btn" data-sev="CRITICAL" aria-pressed="false">Critical ({crit})</button>
+    <button type="button" class="filter-btn" data-sev="HIGH" aria-pressed="false">High ({high})</button>
+    <button type="button" class="filter-btn" data-sev="MEDIUM" aria-pressed="false">Medium ({med})</button>
+    <button type="button" class="filter-btn" data-sev="LOW" aria-pressed="false">Low ({low})</button>
+    <button type="button" class="filter-btn" data-sev="KEV" aria-pressed="false">KEV ({kev})</button>
+  </div>
 </div>
+<p id="cve-filter-status" class="filter-status" role="status" aria-live="polite" aria-atomic="true">Showing {total} of {total} findings.</p>
 <div tabindex="0" role="region" aria-labelledby="cve-caption" class="table-wrapper">
 <table id="cve-table">
 <caption id="cve-caption">Cached CVEs and distribution security advisories (<span id="cve-visible-count">{total}</span> shown)</caption>
@@ -455,12 +559,17 @@ code {{
                 summary = escape_html(&f.summary),
             );
         }
-        html.push_str("</tbody></table></div>");
+        html.push_str(
+            "<tr id=\"cve-empty-row\" hidden><td colspan=\"6\" class=\"empty-cell\">No security findings match the active filter.</td></tr>\
+             </tbody></table></div>",
+        );
     }
     html.push_str("</section>");
 
     // Section 2: OS & Runtime EOL / Outdated Status
-    html.push_str("<section id=\"eol\"><h2>OS &amp; Runtime Lifecycle (endoflife.date)</h2>");
+    html.push_str(
+        "<section id=\"eol\" aria-labelledby=\"eol-heading\"><h2 id=\"eol-heading\">OS &amp; Runtime Lifecycle (endoflife.date)</h2>",
+    );
     if data.eol_findings.is_empty() {
         html.push_str("<div class=\"empty\">No EOL lifecycle checks recorded yet.</div>");
     } else {
@@ -495,7 +604,9 @@ code {{
     html.push_str("</section>");
 
     // Section 3: Databases
-    html.push_str("<section id=\"databases\"><h2>Databases (Read-Only Health)</h2>");
+    html.push_str(
+        "<section id=\"databases\" aria-labelledby=\"databases-heading\"><h2 id=\"databases-heading\">Databases (Read-Only Health)</h2>",
+    );
     if data.databases.is_empty() {
         html.push_str("<div class=\"empty\">No databases configured in config.toml.</div>");
     } else {
@@ -540,7 +651,9 @@ code {{
     html.push_str("</section>");
 
     // Section 4: Disks & Listening Ports
-    html.push_str("<section id=\"system\"><h2>Disks &amp; Listening Ports</h2>");
+    html.push_str(
+        "<section id=\"system\" aria-labelledby=\"system-heading\"><h2 id=\"system-heading\">Disks &amp; Listening Ports</h2>",
+    );
     html.push_str(
         "<div tabindex=\"0\" role=\"region\" aria-labelledby=\"disk-caption\" class=\"table-wrapper\" style=\"margin-bottom:1rem\">\
          <table><caption id=\"disk-caption\">Mounted filesystems</caption>\
@@ -592,13 +705,15 @@ code {{
     html.push_str("</section>");
 
     // Section 5: Redacted Log Errors
-    html.push_str("<section id=\"logs\"><h2>Recent Log Errors (Redacted)</h2>");
+    html.push_str(
+        "<section id=\"logs\" aria-labelledby=\"logs-heading\"><h2 id=\"logs-heading\">Recent Log Errors (Redacted)</h2>",
+    );
     if data.recent_log_errors.lines.is_empty() {
         html.push_str(
             "<div class=\"empty\">No recent error lines matched configured [[logs]] sources.</div>",
         );
     } else {
-        html.push_str("<div class=\"log-box\">");
+        html.push_str("<div class=\"log-box\" tabindex=\"0\" role=\"region\" aria-labelledby=\"logs-heading\">");
         for entry in &data.recent_log_errors.lines {
             let _ = writeln!(
                 html,
@@ -612,7 +727,9 @@ code {{
     html.push_str("</section>");
 
     // Section 6: Recent Alerts
-    html.push_str("<section id=\"alerts\"><h2>Recent Alert History</h2>");
+    html.push_str(
+        "<section id=\"alerts\" aria-labelledby=\"alerts-heading\"><h2 id=\"alerts-heading\">Recent Alert History</h2>",
+    );
     if data.recent_alerts.is_empty() {
         html.push_str("<div class=\"empty\">No alerts triggered yet.</div>");
     } else {
@@ -637,19 +754,32 @@ code {{
     }
     html.push_str("</section>");
 
-    // Minimal vanilla JS for instant CVE table search + severity filtering
+    // Minimal vanilla JS for instant CVE table search + severity filtering with debounced ARIA status updates
     html.push_str(
-        r#"</div>
+        r#"</main>
+</div>
 <script>
 (() => {
   const input = document.getElementById('cve-search');
   const buttons = Array.from(document.querySelectorAll('.filter-btn'));
-  const rows = Array.from(document.querySelectorAll('#cve-table tbody tr'));
+  const rows = Array.from(document.querySelectorAll('#cve-table tbody tr[data-sev]'));
+  const emptyRow = document.getElementById('cve-empty-row');
   const counter = document.getElementById('cve-visible-count');
+  const statusEl = document.getElementById('cve-filter-status');
   if (!input || !rows.length) return;
   let activeSev = 'ALL';
+  let statusTimer = null;
 
-  function applyFilter() {
+  function announceStatus(shown) {
+    if (!statusEl) return;
+    if (shown === 0) {
+      statusEl.textContent = 'No security findings match the active filter.';
+    } else {
+      statusEl.textContent = `Showing ${shown} of ${rows.length} findings.`;
+    }
+  }
+
+  function applyFilter(immediateStatus) {
     const q = input.value.trim().toLowerCase();
     let shown = 0;
     for (const row of rows) {
@@ -661,15 +791,22 @@ code {{
       row.hidden = !visible;
       if (visible) shown++;
     }
+    if (emptyRow) emptyRow.hidden = shown !== 0;
     if (counter) counter.textContent = String(shown);
+    if (statusTimer) clearTimeout(statusTimer);
+    if (immediateStatus) {
+      announceStatus(shown);
+    } else {
+      statusTimer = setTimeout(() => announceStatus(shown), 150);
+    }
   }
 
-  input.addEventListener('input', applyFilter);
+  input.addEventListener('input', () => applyFilter(false));
   for (const btn of buttons) {
     btn.addEventListener('click', () => {
       activeSev = btn.dataset.sev || 'ALL';
       for (const b of buttons) b.setAttribute('aria-pressed', String(b === btn));
-      applyFilter();
+      applyFilter(true);
     });
   }
 })();
@@ -682,28 +819,16 @@ code {{
     html
 }
 
-fn format_uptime(secs: u64) -> String {
-    let days = secs / 86_400;
-    let hours = (secs % 86_400) / 3_600;
-    let mins = (secs % 3_600) / 60;
-    if days > 0 {
-        format!("{days}d {hours}h {mins}m")
-    } else if hours > 0 {
-        format!("{hours}h {mins}m")
-    } else {
-        format!("{mins}m")
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::logs::LogLine;
 
     #[test]
-    fn renders_html_report_and_escapes_untrusted_content() {
+    fn renders_wcag_accessible_html_report_and_escapes_untrusted_content() {
         let data = ReportData {
             generated_at: "2026-12-26T16:30:00Z".to_string(),
-            sentinel_version: "0.3.0".to_string(),
+            sentinel_version: "0.4.1".to_string(),
             hostname: "prod-web-01".to_string(),
             snapshot: SystemSnapshot {
                 recorded_at: 1_700_000_000,
@@ -712,11 +837,11 @@ mod tests {
                 load_avg_1m: 0.1,
                 load_avg_5m: 0.2,
                 load_avg_15m: 0.3,
-                ram_used_bytes: 512 * 1024 * 1024,
-                ram_total_bytes: 2048 * 1024 * 1024,
+                ram_used_bytes: 59_949 * 1024 * 1024,
+                ram_total_bytes: 515_581 * 1024 * 1024,
                 swap_used_bytes: 0,
                 swap_total_bytes: 0,
-                uptime_secs: 90_000,
+                uptime_secs: 1382 * 86_400 + 22 * 3_600 + 26 * 60,
                 disks: vec![],
                 top_cpu_processes: vec![],
                 top_memory_processes: vec![],
@@ -750,9 +875,12 @@ mod tests {
             }],
             recent_alerts: vec![],
             recent_log_errors: LogQueryResult {
-                lines: vec![],
+                lines: vec![LogLine {
+                    source: "app".to_string(),
+                    line: "ERROR sample failure".to_string(),
+                }],
                 skipped_sources: vec![],
-                total_matched: 0,
+                total_matched: 1,
             },
         };
 
@@ -763,5 +891,26 @@ mod tests {
         assert!(html.contains("php 8.5.13 is behind 8.5.14"));
         assert!(!html.contains("<script>alert(1)</script>"));
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+
+        // Uptime with years & RAM in GiB
+        assert!(html.contains("3y 287d 22h 26m"));
+        assert!(html.contains("58.5 / 503.5 GiB"));
+
+        // WCAG 2.2 accessibility guarantees
+        assert!(
+            html.contains("<a class=\"skip-link\" href=\"#main-content\">Skip to main content</a>")
+        );
+        assert!(html.contains("<nav class=\"section-nav\" aria-label=\"Report sections\">"));
+        assert!(html.contains("<main id=\"main-content\" tabindex=\"-1\">"));
+        assert!(html.contains(
+            "<label class=\"search-label\" for=\"cve-search\">Filter security findings</label>"
+        ));
+        assert!(html.contains("role=\"group\" aria-label=\"Filter by severity\""));
+        assert!(html.contains("<button type=\"button\" class=\"filter-btn\""));
+        assert!(html.contains("id=\"cve-filter-status\""));
+        assert!(html.contains("role=\"status\" aria-live=\"polite\" aria-atomic=\"true\""));
+        assert!(html.contains("<div class=\"log-box\" tabindex=\"0\" role=\"region\" aria-labelledby=\"logs-heading\">"));
+        assert!(html.contains("--control-border-light"));
+        assert!(html.contains("--accent-solid-bg"));
     }
 }
