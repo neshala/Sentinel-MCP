@@ -2,6 +2,17 @@
 
 All notable changes to Sentinel-Monitor are documented in this file.
 
+## [0.5.1] - 2026-12-26
+
+### Added
+- **Expanded Runtime & Tool Inventory (NVD CPE + EOL):** Automatically detects and tracks `git`, `svn` (Subversion), `java` (OpenJDK), `perl`, `composer`, `npm`, `sqlite3`, `postfix`, and `varnishd` alongside `go`, `nodejs`, `php`, `openssl`, `openssh`, `mariadb`, `mysql`, `postgresql`, `nginx`, `httpd`/`apache2`, `python3`, `redis`, `memcached`, `haproxy`, `caddy`, `ruby`, `docker`, and `clickhouse-server`. Prioritizes network-facing server runtimes first for NVD CPE queries.
+- **Automated Human-Readable GitHub Release Notes:** Release workflow now extracts the matching `CHANGELOG.md` section into GitHub Releases and bundles `deploy/sentinel-monitor.service` inside each SHA-256 verified release archive.
+- **24/7 Daemon & Multi-Server Fleet Documentation:** Added step-by-step non-root 24/7 background daemon instructions and a complete Multi-Server Fleet & Hub setup guide to `README.md`.
+
+### Fixed
+- **TUI Scan Layout Corruption:** Disabled `stderr` tracing output in `sentinel-monitor tui` so background scan or storage warnings never overwrite the `ratatui` screen, added `Ctrl+L` manual screen redraw, and removed the invalid `curl` `endoflife.date` lookup.
+- **Fleet & Installer Hardening + Accessibility:** Enforced `Policy::none()` redirect protection on Fleet agent push clients via `build_fleet_http_client()`, verified `SENTINEL_SERVICE=1` unit installation from the checksummed tarball (or pinned release tag fallback), and added a `Skip to main content` link plus `role="status" aria-live="polite"` filter announcements to the Fleet HTML Dashboard.
+
 ## [0.5.0] - 2026-12-26
 
 ### Added

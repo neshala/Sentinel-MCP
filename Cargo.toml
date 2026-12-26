@@ -1,6 +1,6 @@
 [package]
 name = "sentinel-monitor"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 description = "Lightweight, non-root Linux server monitoring and security triage daemon with read-only MCP support"
 license = "MIT"
