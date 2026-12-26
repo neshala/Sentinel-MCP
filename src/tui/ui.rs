@@ -6,7 +6,7 @@ use ratatui::widgets::{
 };
 use ratatui::Frame;
 
-use crate::models::{EolStatus, ProcessInfo};
+use crate::models::{format_memory_pair, format_uptime, EolStatus, ProcessInfo};
 use crate::tui::{CveFilter, Tab, TuiApp};
 
 /// Render the complete Sentinel-Monitor terminal UI frame.
@@ -179,9 +179,8 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &TuiApp) {
         .gauge_style(Style::default().fg(usage_color(ram_pct)))
         .ratio(ram_pct / 100.0)
         .label(format!(
-            "{ram_pct:.1}% ({} / {} MiB)",
-            app.snapshot.ram_used_bytes / (1024 * 1024),
-            app.snapshot.ram_total_bytes / (1024 * 1024)
+            "{ram_pct:.1}% ({})",
+            format_memory_pair(app.snapshot.ram_used_bytes, app.snapshot.ram_total_bytes)
         ));
     frame.render_widget(ram_gauge, gauge_cols[1]);
 
@@ -197,20 +196,32 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &TuiApp) {
         .split(rows[1]);
 
     let (crit, high, med, low, kev) = app.cve_counts();
-    let sec_card = Paragraph::new(vec![
-        Line::from(Span::styled(
-            format!("{} total findings", app.cve_findings.len()),
-            Style::default().add_modifier(Modifier::BOLD),
-        )),
-        Line::from(vec![
-            Span::styled(format!("C:{crit} "), Style::default().fg(Color::Red)),
-            Span::styled(format!("H:{high} "), Style::default().fg(Color::LightRed)),
-            Span::styled(format!("M:{med} "), Style::default().fg(Color::Yellow)),
-            Span::styled(format!("L:{low} "), Style::default().fg(Color::Cyan)),
-            Span::styled(format!("KEV:{kev}"), Style::default().fg(Color::Magenta)),
-        ]),
-    ])
-    .block(
+    let sec_card_lines = if app.scan_in_progress && app.cve_findings.is_empty() {
+        vec![
+            Line::from(Span::styled(
+                "Scanning CVEs & KEV...",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from("OSV.dev + CISA KEV + DNF/YUM"),
+        ]
+    } else {
+        vec![
+            Line::from(Span::styled(
+                format!("{} total findings", app.cve_findings.len()),
+                Style::default().add_modifier(Modifier::BOLD),
+            )),
+            Line::from(vec![
+                Span::styled(format!("C:{crit} "), Style::default().fg(Color::Red)),
+                Span::styled(format!("H:{high} "), Style::default().fg(Color::LightRed)),
+                Span::styled(format!("M:{med} "), Style::default().fg(Color::Yellow)),
+                Span::styled(format!("L:{low} "), Style::default().fg(Color::Cyan)),
+                Span::styled(format!("KEV:{kev}"), Style::default().fg(Color::Magenta)),
+            ]),
+        ]
+    };
+    let sec_card = Paragraph::new(sec_card_lines).block(
         Block::default()
             .title(" Security / CVEs ")
             .borders(Borders::ALL),
@@ -227,14 +238,26 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &TuiApp) {
     } else {
         Color::Green
     };
-    let eol_card = Paragraph::new(vec![
-        Line::from(Span::styled(
-            format!("{eol_issues} / {} need attention", app.eol_findings.len()),
-            Style::default().fg(eol_color).add_modifier(Modifier::BOLD),
-        )),
-        Line::from("Checked via endoflife.date"),
-    ])
-    .block(
+    let eol_card_lines = if app.scan_in_progress && app.eol_findings.is_empty() {
+        vec![
+            Line::from(Span::styled(
+                "Checking lifecycle...",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from("Probing OS & runtimes"),
+        ]
+    } else {
+        vec![
+            Line::from(Span::styled(
+                format!("{eol_issues} / {} need attention", app.eol_findings.len()),
+                Style::default().fg(eol_color).add_modifier(Modifier::BOLD),
+            )),
+            Line::from("Checked via endoflife.date"),
+        ]
+    };
+    let eol_card = Paragraph::new(eol_card_lines).block(
         Block::default()
             .title(" EOL / Outdated ")
             .borders(Borders::ALL),
@@ -439,6 +462,13 @@ fn render_security(frame: &mut Frame, area: Rect, app: &TuiApp) {
             ]),
             Line::from(selected.summary.as_str()),
         ]
+    } else if app.scan_in_progress {
+        vec![Line::from(Span::styled(
+            "Scanning installed packages, auto-detected runtimes, OSV.dev, CISA KEV, and distro security advisories... please wait.",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ))]
     } else {
         vec![Line::from(
             "No findings match the active filter. Press 'f' to cycle severity filter or 's' to run a fresh scan.",
@@ -454,6 +484,26 @@ fn render_security(frame: &mut Frame, area: Rect, app: &TuiApp) {
 }
 
 fn render_eol(frame: &mut Frame, area: Rect, app: &TuiApp) {
+    if app.eol_findings.is_empty() && app.scan_in_progress {
+        let loading = Paragraph::new(vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                "  Checking OS distro and auto-detected runtimes against endoflife.date...",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from("  Results will appear automatically when the background scan finishes."),
+        ])
+        .block(
+            Block::default()
+                .title(" OS & Runtime Lifecycle (endoflife.date) [SCANNING...] ")
+                .borders(Borders::ALL),
+        );
+        frame.render_widget(loading, area);
+        return;
+    }
+
     let rows: Vec<Row> = app
         .eol_findings
         .iter()
@@ -897,19 +947,6 @@ fn severity_style(sev: &str) -> Style {
             .add_modifier(Modifier::BOLD),
         "LOW" => Style::default().fg(Color::Cyan),
         _ => Style::default().fg(Color::Gray),
-    }
-}
-
-fn format_uptime(secs: u64) -> String {
-    let days = secs / 86_400;
-    let hours = (secs % 86_400) / 3_600;
-    let mins = (secs % 3_600) / 60;
-    if days > 0 {
-        format!("{days}d {hours}h {mins}m")
-    } else if hours > 0 {
-        format!("{hours}h {mins}m")
-    } else {
-        format!("{mins}m")
     }
 }
 

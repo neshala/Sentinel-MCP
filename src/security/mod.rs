@@ -100,55 +100,85 @@ impl SecurityScanner {
         let now_secs = now.timestamp();
         let today = now.date_naive();
 
-        let inv = inventory::collect_inventory(&self.config.security).await;
-        let kev_ids = kev::fetch_kev_set(&self.client, &self.kev_url).await;
-
-        let mut findings = osv::query_osv_batch(
-            &self.client,
-            &self.osv_base_url,
-            &inv,
-            &kev_ids,
-            &self.config.security.watchlist_keywords,
-            now_secs,
-        )
-        .await
-        .map_err(SecurityScanError::ScanFailed)?;
-
-        // Merge non-root DNF security advisories (Fedora/RHEL/AlmaLinux/Rocky) when available
         let rpm_eco = inventory::detect_rpm_ecosystem(Path::new("/etc/os-release"));
-        let dnf_findings = dnf::collect_dnf_security_advisories(
-            rpm_eco,
-            &kev_ids,
-            &self.config.security.watchlist_keywords,
-            now_secs,
-        )
-        .await;
-        findings.extend(dnf_findings);
+        let empty_kev = std::collections::HashSet::new();
 
-        let newly_discovered = self
-            .storage
-            .upsert_cve_findings(&findings, now_secs)
-            .map_err(|e| SecurityScanError::ScanFailed(e.to_string()))?;
-
-        // Check OS distro & configured runtimes against endoflife.date
-        let eol_results = if self.config.security.check_eol {
-            let targets = eol::collect_eol_targets(&inv, Path::new("/etc/os-release"));
-            let results = eol::check_eol_targets(
-                &self.client,
-                &self.eol_base_url,
-                &targets,
-                self.config.security.eol_warn_days,
-                today,
+        // Stage 1: Overlap independent inventory collection, CISA KEV fetch, and DNF/YUM advisory scan.
+        let (inv, kev_ids, mut dnf_findings) = tokio::join!(
+            inventory::collect_inventory(&self.config.security),
+            kev::fetch_kev_set(&self.client, &self.kev_url),
+            dnf::collect_dnf_security_advisories(
+                rpm_eco,
+                &empty_kev,
+                &self.config.security.watchlist_keywords,
                 now_secs,
-            )
-            .await;
-            if let Err(err) = self.storage.replace_eol_findings(&results) {
-                tracing::warn!(error = %err, "failed to persist EOL findings");
+            ),
+        );
+
+        // Apply KEV cross-reference to DNF/YUM advisories once KEV set is ready.
+        if !kev_ids.is_empty() {
+            for finding in &mut dnf_findings {
+                if kev_ids.contains(&finding.cve_id.to_ascii_uppercase()) {
+                    finding.in_kev = true;
+                }
             }
-            results
+        }
+
+        // Stage 2: Overlap OSV.dev batch + hydration with endoflife.date lifecycle checks.
+        let eol_targets = if self.config.security.check_eol {
+            eol::collect_eol_targets(&inv, Path::new("/etc/os-release"))
         } else {
             Vec::new()
         };
+
+        let (osv_result, eol_results) = tokio::join!(
+            osv::query_osv_batch(
+                &self.client,
+                &self.osv_base_url,
+                &inv,
+                &kev_ids,
+                &self.config.security.watchlist_keywords,
+                now_secs,
+            ),
+            async {
+                if eol_targets.is_empty() {
+                    Vec::new()
+                } else {
+                    eol::check_eol_targets(
+                        &self.client,
+                        &self.eol_base_url,
+                        &eol_targets,
+                        self.config.security.eol_warn_days,
+                        today,
+                        now_secs,
+                    )
+                    .await
+                }
+            }
+        );
+
+        let mut findings = osv_result.map_err(SecurityScanError::ScanFailed)?;
+        findings.extend(dnf_findings);
+
+        // Persist CVE and EOL caches off the Tokio worker pool.
+        let storage_for_db = self.storage.clone();
+        let findings_for_db = findings.clone();
+        let eol_for_db = eol_results.clone();
+        let check_eol = self.config.security.check_eol;
+
+        let newly_discovered = tokio::task::spawn_blocking(move || {
+            let newly = storage_for_db
+                .upsert_cve_findings(&findings_for_db, now_secs)
+                .map_err(|e| SecurityScanError::ScanFailed(e.to_string()))?;
+            if check_eol {
+                if let Err(err) = storage_for_db.replace_eol_findings(&eol_for_db) {
+                    tracing::warn!(error = %err, "failed to persist EOL findings");
+                }
+            }
+            Ok::<_, SecurityScanError>(newly)
+        })
+        .await
+        .map_err(|e| SecurityScanError::ScanFailed(e.to_string()))??;
 
         let kev_matches = findings.iter().filter(|f| f.in_kev).count();
         let ai_watchlist_matches = findings.iter().filter(|f| f.ai_watchlist_match).count();

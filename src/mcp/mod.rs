@@ -104,7 +104,10 @@ impl SentinelMcpServer {
     }
 
     pub(crate) async fn load_or_collect_snapshot(&self) -> SystemSnapshot {
-        if let Ok(Some(snap)) = self.storage.latest_snapshot() {
+        let storage = self.storage.clone();
+        if let Ok(Ok(Some(snap))) =
+            tokio::task::spawn_blocking(move || storage.latest_snapshot()).await
+        {
             return snap;
         }
         let mut sys = SystemCollector::new(
@@ -121,9 +124,16 @@ impl SentinelMcpServer {
         description = "Get current non-root server health: CPU, RAM, swap, mounted disks, load average, uptime, and endpoint check status."
     )]
     async fn get_system_health(&self) -> CallToolResult {
-        let snapshot = self.load_or_collect_snapshot().await;
-        let endpoints = self.storage.latest_endpoint_checks().unwrap_or_default();
-        let databases = self.storage.latest_database_checks().unwrap_or_default();
+        let storage = self.storage.clone();
+        let (snapshot, db_pair) = tokio::join!(
+            self.load_or_collect_snapshot(),
+            tokio::task::spawn_blocking(move || {
+                let endpoints = storage.latest_endpoint_checks().unwrap_or_default();
+                let databases = storage.latest_database_checks().unwrap_or_default();
+                (endpoints, databases)
+            })
+        );
+        let (endpoints, databases) = db_pair.unwrap_or_default();
 
         let payload = json!({
             "hostname": snapshot.hostname,
@@ -195,10 +205,13 @@ impl SentinelMcpServer {
         description = "List listening TCP/UDP ports parsed from /proc/net/* without root, including best-effort PID and process name for user-owned sockets."
     )]
     async fn get_open_ports(&self) -> CallToolResult {
-        let ports = match self.storage.latest_snapshot() {
+        let storage = self.storage.clone();
+        let ports = tokio::task::spawn_blocking(move || match storage.latest_snapshot() {
             Ok(Some(snap)) => snap.listening_ports,
             _ => proc_net::collect_listening_ports(),
-        };
+        })
+        .await
+        .unwrap_or_default();
 
         ok_json(&json!({
             "hostname": self.config.effective_hostname(),
@@ -219,7 +232,7 @@ impl SentinelMcpServer {
             errors_only: params.errors_only.unwrap_or(false),
         };
 
-        match logs::query_logs(&self.config.logs, &req) {
+        match logs::query_logs_async(self.config.logs.clone(), req).await {
             Ok(result) => ok_json(&result),
             Err(err) => CallToolResult::error(vec![ContentBlock::text(err.to_string())]),
         }
@@ -233,15 +246,19 @@ impl SentinelMcpServer {
         Parameters(params): Parameters<CveReportParams>,
     ) -> CallToolResult {
         let kev_only = params.kev_only.unwrap_or(false);
-        match self
-            .storage
-            .query_cve_findings(params.severity.as_deref(), kev_only)
+        let severity = params.severity;
+        let storage = self.storage.clone();
+        match tokio::task::spawn_blocking(move || {
+            storage.query_cve_findings(severity.as_deref(), kev_only)
+        })
+        .await
         {
-            Ok(findings) => ok_json(&json!({
+            Ok(Ok(findings)) => ok_json(&json!({
                 "hostname": self.config.effective_hostname(),
                 "count": findings.len(),
                 "findings": findings,
             })),
+            Ok(Err(err)) => CallToolResult::error(vec![ContentBlock::text(err.to_string())]),
             Err(err) => CallToolResult::error(vec![ContentBlock::text(err.to_string())]),
         }
     }
@@ -252,12 +269,14 @@ impl SentinelMcpServer {
         Parameters(params): Parameters<RecentAlertsParams>,
     ) -> CallToolResult {
         let limit = params.limit.unwrap_or(25).clamp(1, 200);
-        match self.storage.recent_alerts(limit) {
-            Ok(alerts) => ok_json(&json!({
+        let storage = self.storage.clone();
+        match tokio::task::spawn_blocking(move || storage.recent_alerts(limit)).await {
+            Ok(Ok(alerts)) => ok_json(&json!({
                 "hostname": self.config.effective_hostname(),
                 "count": alerts.len(),
                 "alerts": alerts,
             })),
+            Ok(Err(err)) => CallToolResult::error(vec![ContentBlock::text(err.to_string())]),
             Err(err) => CallToolResult::error(vec![ContentBlock::text(err.to_string())]),
         }
     }
@@ -266,12 +285,14 @@ impl SentinelMcpServer {
         description = "Get latest read-only database health metrics (connections, slow queries, uptime, database size, and custom read-only SQL checks)."
     )]
     async fn get_database_health(&self) -> CallToolResult {
-        match self.storage.latest_database_checks() {
-            Ok(databases) => ok_json(&json!({
+        let storage = self.storage.clone();
+        match tokio::task::spawn_blocking(move || storage.latest_database_checks()).await {
+            Ok(Ok(databases)) => ok_json(&json!({
                 "hostname": self.config.effective_hostname(),
                 "count": databases.len(),
                 "databases": databases,
             })),
+            Ok(Err(err)) => CallToolResult::error(vec![ContentBlock::text(err.to_string())]),
             Err(err) => CallToolResult::error(vec![ContentBlock::text(err.to_string())]),
         }
     }
@@ -284,12 +305,14 @@ impl SentinelMcpServer {
         Parameters(params): Parameters<OutdatedSoftwareParams>,
     ) -> CallToolResult {
         let only_issues = params.only_issues.unwrap_or(false);
-        match self.storage.query_eol_findings(only_issues) {
-            Ok(items) => ok_json(&json!({
+        let storage = self.storage.clone();
+        match tokio::task::spawn_blocking(move || storage.query_eol_findings(only_issues)).await {
+            Ok(Ok(items)) => ok_json(&json!({
                 "hostname": self.config.effective_hostname(),
                 "count": items.len(),
                 "components": items,
             })),
+            Ok(Err(err)) => CallToolResult::error(vec![ContentBlock::text(err.to_string())]),
             Err(err) => CallToolResult::error(vec![ContentBlock::text(err.to_string())]),
         }
     }

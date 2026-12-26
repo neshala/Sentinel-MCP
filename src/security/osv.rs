@@ -1,8 +1,11 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tracing::warn;
 
 use crate::models::{CveFinding, InventoryPackage};
@@ -10,6 +13,7 @@ use crate::models::{CveFinding, InventoryPackage};
 pub const DEFAULT_OSV_BASE_URL: &str = "https://api.osv.dev";
 const BATCH_CHUNK_SIZE: usize = 500;
 const MAX_DETAIL_FETCHES: usize = 60;
+const MAX_CONCURRENT_DETAIL_FETCHES: usize = 8;
 
 #[derive(Serialize)]
 struct OsvBatchRequest {
@@ -144,27 +148,45 @@ pub async fn query_osv_batch(
         return Ok(Vec::new());
     }
 
-    // Hydrate details for up to MAX_DETAIL_FETCHES unique vulnerability IDs
+    // Hydrate details for up to MAX_DETAIL_FETCHES unique vulnerability IDs concurrently.
     let mut details_map: HashMap<String, OsvVulnDetail> = HashMap::new();
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_DETAIL_FETCHES));
+    let mut join_set = JoinSet::new();
+
     for vuln_id in unique_vuln_ids.into_iter().take(MAX_DETAIL_FETCHES) {
+        let client = client.clone();
         let url = format!("{base}/v1/vulns/{vuln_id}");
-        match client
-            .get(&url)
-            .timeout(Duration::from_secs(10))
-            .send()
-            .await
-        {
-            Ok(r) if r.status().is_success() => {
-                if let Ok(detail) = r.json::<OsvVulnDetail>().await {
-                    details_map.insert(vuln_id, detail);
+        let sem = sem.clone();
+        join_set.spawn(async move {
+            let _permit = sem.acquire_owned().await.ok();
+            match client
+                .get(&url)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => match r.json::<OsvVulnDetail>().await {
+                    Ok(detail) => Some((vuln_id, detail)),
+                    Err(err) => {
+                        warn!(vuln_id = %vuln_id, error = %err, "failed to decode OSV vuln detail");
+                        None
+                    }
+                },
+                Ok(r) => {
+                    warn!(vuln_id = %vuln_id, status = %r.status(), "failed to hydrate OSV vuln");
+                    None
+                }
+                Err(err) => {
+                    warn!(vuln_id = %vuln_id, error = %err.without_url(), "OSV vuln detail fetch failed");
+                    None
                 }
             }
-            Ok(r) => {
-                warn!(vuln_id = %vuln_id, status = %r.status(), "failed to hydrate OSV vuln");
-            }
-            Err(err) => {
-                warn!(vuln_id = %vuln_id, error = %err, "OSV vuln detail fetch failed");
-            }
+        });
+    }
+
+    while let Some(res) = join_set.join_next().await {
+        if let Ok(Some((vuln_id, detail))) = res {
+            details_map.insert(vuln_id, detail);
         }
     }
 

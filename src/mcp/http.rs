@@ -1,8 +1,10 @@
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::{
-    extract::{Request, State},
+    extract::{ConnectInfo, Request, State},
     http::{header, StatusCode},
     middleware::{self, Next},
     response::{Html, Response},
@@ -10,23 +12,112 @@ use axum::{
     Router,
 };
 use chrono::Utc;
+use hmac::{Hmac, Mac};
 use rmcp::transport::streamable_http_server::{
     session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
 };
+use sha2::Sha256;
 use tokio_util::sync::CancellationToken;
-use tracing::info;
+use tracing::{info, warn};
+use uuid::Uuid;
 
 use crate::logs::{self, LogQuery};
 use crate::mcp::SentinelMcpServer;
 use crate::report::{self, ReportData};
 
+type HmacSha256 = Hmac<Sha256>;
+
+const AUTH_FAIL_WINDOW: Duration = Duration::from_secs(60);
+const MAX_AUTH_FAILURES_PER_WINDOW: u32 = 20;
+const MAX_TRACKED_CLIENT_IPS: usize = 4_096;
+
 #[derive(Clone)]
 struct AuthState {
-    expected_token: Arc<String>,
+    hmac_key: [u8; 32],
+    expected_digest: [u8; 32],
+    rate_limiter: Arc<Mutex<AuthRateLimiter>>,
 }
 
-/// Build the Axum router serving `/mcp` (Streamable HTTP with Bearer auth)
-/// and `/healthz` (lightweight liveness probe).
+impl AuthState {
+    fn new(expected_token: &str) -> Self {
+        // Ephemeral 32-byte random HMAC key per router instance for fixed-length constant-time verification.
+        let mut hmac_key = [0u8; 32];
+        hmac_key[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+        hmac_key[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+
+        let expected_digest = compute_token_digest(&hmac_key, expected_token.as_bytes());
+        Self {
+            hmac_key,
+            expected_digest,
+            rate_limiter: Arc::new(Mutex::new(AuthRateLimiter::default())),
+        }
+    }
+
+    fn verify_token(&self, provided: &str) -> bool {
+        let mut mac =
+            HmacSha256::new_from_slice(&self.hmac_key).expect("HMAC accepts 32-byte keys");
+        mac.update(provided.as_bytes());
+        mac.verify_slice(&self.expected_digest).is_ok()
+    }
+}
+
+fn compute_token_digest(key: &[u8; 32], token: &[u8]) -> [u8; 32] {
+    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts 32-byte keys");
+    mac.update(token);
+    let result = mac.finalize().into_bytes();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&result);
+    out
+}
+
+#[derive(Default)]
+struct AuthRateLimiter {
+    entries: HashMap<IpAddr, (Instant, u32)>,
+}
+
+impl AuthRateLimiter {
+    fn is_throttled(&mut self, ip: IpAddr, now: Instant) -> bool {
+        if let Some((window_start, count)) = self.entries.get(&ip) {
+            if now.duration_since(*window_start) < AUTH_FAIL_WINDOW {
+                return *count >= MAX_AUTH_FAILURES_PER_WINDOW;
+            }
+            self.entries.remove(&ip);
+        }
+        false
+    }
+
+    fn record_failure(&mut self, ip: IpAddr, now: Instant) {
+        if self.entries.len() >= MAX_TRACKED_CLIENT_IPS && !self.entries.contains_key(&ip) {
+            self.entries
+                .retain(|_, (start, _)| now.duration_since(*start) < AUTH_FAIL_WINDOW);
+            if self.entries.len() >= MAX_TRACKED_CLIENT_IPS {
+                // Evict oldest window if still full under distributed brute force.
+                if let Some(oldest_ip) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, (start, _))| *start)
+                    .map(|(k, _)| *k)
+                {
+                    self.entries.remove(&oldest_ip);
+                }
+            }
+        }
+
+        let entry = self.entries.entry(ip).or_insert((now, 0));
+        if now.duration_since(entry.0) >= AUTH_FAIL_WINDOW {
+            *entry = (now, 1);
+        } else {
+            entry.1 = entry.1.saturating_add(1);
+        }
+    }
+
+    fn clear(&mut self, ip: IpAddr) {
+        self.entries.remove(&ip);
+    }
+}
+
+/// Build the Axum router serving `/mcp` (Streamable HTTP with Bearer auth),
+/// `/report` (live HTML report with Bearer auth), and `/healthz` (lightweight liveness probe).
 pub fn build_http_router(
     server: SentinelMcpServer,
     bearer_token: String,
@@ -41,9 +132,7 @@ pub fn build_http_router(
             http_config,
         );
 
-    let auth_state = AuthState {
-        expected_token: Arc::new(bearer_token),
-    };
+    let auth_state = AuthState::new(&bearer_token);
 
     let protected_mcp = Router::new()
         .route_service("/mcp", mcp_service)
@@ -74,43 +163,52 @@ pub async fn serve_http(
     let listener = tokio::net::TcpListener::bind(addr).await?;
     info!(bind = %addr, path = "/mcp", "starting MCP Streamable HTTP server");
 
-    axum::serve(listener, router)
-        .with_graceful_shutdown(async move {
-            ct.cancelled_owned().await;
-        })
-        .await?;
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        ct.cancelled_owned().await;
+    })
+    .await?;
 
     Ok(())
 }
 
 async fn render_live_http_report(server: SentinelMcpServer) -> Html<String> {
     let snapshot = server.load_or_collect_snapshot().await;
-    let endpoints = server
-        .storage()
-        .latest_endpoint_checks()
-        .unwrap_or_default();
-    let databases = server
-        .storage()
-        .latest_database_checks()
-        .unwrap_or_default();
-    let cve_findings = server
-        .storage()
-        .query_cve_findings(None, false)
-        .unwrap_or_default();
-    let eol_findings = server
-        .storage()
-        .query_eol_findings(false)
-        .unwrap_or_default();
-    let recent_alerts = server.storage().recent_alerts(50).unwrap_or_default();
-    let recent_log_errors = logs::query_logs(
-        &server.config().logs,
-        &LogQuery {
-            errors_only: true,
-            max_lines: Some(80),
-            ..Default::default()
-        },
-    )
-    .unwrap_or(logs::LogQueryResult {
+    let storage = server.storage().clone();
+    let log_sources = server.config().logs.clone();
+    let hostname = server.config().effective_hostname();
+
+    let (db_bundle, recent_log_errors) = tokio::join!(
+        tokio::task::spawn_blocking(move || {
+            let endpoints = storage.latest_endpoint_checks().unwrap_or_default();
+            let databases = storage.latest_database_checks().unwrap_or_default();
+            let cve_findings = storage.query_cve_findings(None, false).unwrap_or_default();
+            let eol_findings = storage.query_eol_findings(false).unwrap_or_default();
+            let recent_alerts = storage.recent_alerts(50).unwrap_or_default();
+            (
+                endpoints,
+                databases,
+                cve_findings,
+                eol_findings,
+                recent_alerts,
+            )
+        }),
+        logs::query_logs_async(
+            log_sources,
+            LogQuery {
+                errors_only: true,
+                max_lines: Some(80),
+                ..Default::default()
+            },
+        ),
+    );
+
+    let (endpoints, databases, cve_findings, eol_findings, recent_alerts) =
+        db_bundle.unwrap_or_default();
+    let recent_log_errors = recent_log_errors.unwrap_or(logs::LogQueryResult {
         lines: Vec::new(),
         skipped_sources: Vec::new(),
         total_matched: 0,
@@ -119,7 +217,7 @@ async fn render_live_http_report(server: SentinelMcpServer) -> Html<String> {
     let data = ReportData {
         generated_at: Utc::now().to_rfc3339(),
         sentinel_version: env!("CARGO_PKG_VERSION").to_string(),
-        hostname: server.config().effective_hostname(),
+        hostname,
         snapshot,
         endpoints,
         databases,
@@ -132,11 +230,32 @@ async fn render_live_http_report(server: SentinelMcpServer) -> Html<String> {
     Html(report::render_html(&data))
 }
 
+fn extract_client_ip(req: &Request) -> IpAddr {
+    if let Some(ConnectInfo(addr)) = req.extensions().get::<ConnectInfo<SocketAddr>>() {
+        return addr.ip();
+    }
+    IpAddr::V4(Ipv4Addr::LOCALHOST)
+}
+
 async fn bearer_auth_middleware(
     State(auth): State<AuthState>,
     req: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
+    let client_ip = extract_client_ip(&req);
+    let now = Instant::now();
+
+    {
+        let mut limiter = auth
+            .rate_limiter
+            .lock()
+            .expect("auth rate limiter poisoned");
+        if limiter.is_throttled(client_ip, now) {
+            warn!(ip = %client_ip, "throttling repeated failed Bearer auth attempts");
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        }
+    }
+
     let provided = req
         .headers()
         .get(header::AUTHORIZATION)
@@ -144,23 +263,19 @@ async fn bearer_auth_middleware(
         .and_then(|v| v.strip_prefix("Bearer "));
 
     match provided {
-        Some(token) if constant_time_eq(token.as_bytes(), auth.expected_token.as_bytes()) => {
+        Some(token) if auth.verify_token(token) => {
+            if let Ok(mut limiter) = auth.rate_limiter.lock() {
+                limiter.clear(client_ip);
+            }
             Ok(next.run(req).await)
         }
-        _ => Err(StatusCode::UNAUTHORIZED),
+        _ => {
+            if let Ok(mut limiter) = auth.rate_limiter.lock() {
+                limiter.record_failure(client_ip, now);
+            }
+            Err(StatusCode::UNAUTHORIZED)
+        }
     }
-}
-
-/// Constant-time byte slice equality check to prevent timing attacks on static Bearer tokens.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 #[cfg(test)]
@@ -173,10 +288,62 @@ mod tests {
     use crate::storage::Storage;
 
     #[test]
-    fn constant_time_eq_checks_exact_match() {
-        assert!(constant_time_eq(b"secret-token", b"secret-token"));
-        assert!(!constant_time_eq(b"secret-token", b"secret-tokeN"));
-        assert!(!constant_time_eq(b"short", b"longer"));
+    fn hmac_token_verifier_checks_exact_match_in_constant_time() {
+        let auth = AuthState::new("secret-token");
+        assert!(auth.verify_token("secret-token"));
+        assert!(!auth.verify_token("secret-tokeN"));
+        assert!(!auth.verify_token("short"));
+        assert!(!auth.verify_token(""));
+    }
+
+    #[tokio::test]
+    async fn streamable_http_throttles_repeated_failed_auth_attempts() {
+        let cfg = Config::default();
+        let storage = Storage::open_in_memory().unwrap();
+        let scanner = SecurityScanner::new(cfg.clone(), storage.clone()).unwrap();
+        let server = SentinelMcpServer::new(cfg, storage, scanner);
+
+        let ct = CancellationToken::new();
+        let router = build_http_router(server, "super-secret-bearer".to_string(), ct.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let task = tokio::spawn({
+            let ct = ct.clone();
+            async move {
+                let _ = axum::serve(
+                    listener,
+                    router.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .with_graceful_shutdown(async move { ct.cancelled_owned().await })
+                .await;
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let report_url = format!("http://{addr}/report");
+
+        for _ in 0..MAX_AUTH_FAILURES_PER_WINDOW {
+            let resp = client
+                .get(&report_url)
+                .header("Authorization", "Bearer bad-token")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        // Next attempt within window must return 429 Too Many Requests
+        let throttled = client
+            .get(&report_url)
+            .header("Authorization", "Bearer bad-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        ct.cancel();
+        let _ = task.await;
     }
 
     #[tokio::test]
@@ -194,9 +361,12 @@ mod tests {
         let task = tokio::spawn({
             let ct = ct.clone();
             async move {
-                let _ = axum::serve(listener, router)
-                    .with_graceful_shutdown(async move { ct.cancelled_owned().await })
-                    .await;
+                let _ = axum::serve(
+                    listener,
+                    router.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .with_graceful_shutdown(async move { ct.cancelled_owned().await })
+                .await;
             }
         });
 
@@ -272,7 +442,7 @@ mod tests {
         }
         let _ = notif.send().await.unwrap();
 
-        // 4. Call tools/list and verify all 7 read-only tools are registered
+        // 4. Call tools/list and verify all 9 read-only tools are registered
         let mut list_req = client
             .post(&mcp_url)
             .header("Authorization", "Bearer super-secret-bearer")

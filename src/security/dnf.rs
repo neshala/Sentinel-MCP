@@ -6,36 +6,74 @@ use tokio::time::timeout;
 
 use crate::models::CveFinding;
 
-/// Run non-root `dnf advisory list --updates --security --quiet` when available
-/// (Fedora / RHEL / AlmaLinux / Rocky Linux) and parse pending security advisories.
+/// Run non-root `dnf advisory list` (Fedora / EL9+) or `dnf`/`yum updateinfo list security`
+/// (EL7 / EL8 / CentOS / AlmaLinux / Rocky) and parse pending security advisories.
 pub async fn collect_dnf_security_advisories(
     ecosystem: &str,
     kev_ids: &HashSet<String>,
     watchlist_keywords: &[String],
     now_secs: i64,
 ) -> Vec<CveFinding> {
-    let Ok(Ok(output)) = timeout(
-        Duration::from_secs(25),
-        Command::new("dnf")
-            .args(["advisory", "list", "--updates", "--security", "--quiet"])
-            .output(),
+    // 1. Try dnf5 `dnf advisory list --updates --security --quiet`
+    if let Some(stdout) = run_advisory_cmd(
+        "dnf",
+        &["advisory", "list", "--updates", "--security", "--quiet"],
     )
     .await
-    else {
-        return Vec::new();
-    };
-
-    if !output.status.success() {
-        return Vec::new();
+    {
+        let parsed =
+            parse_dnf_advisory_output(&stdout, ecosystem, kev_ids, watchlist_keywords, now_secs);
+        if !parsed.is_empty() {
+            return parsed;
+        }
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_dnf_advisory_output(&stdout, ecosystem, kev_ids, watchlist_keywords, now_secs)
+    // 2. Fallback for dnf4 / EL8 / EL9: `dnf updateinfo list security --quiet`
+    if let Some(stdout) =
+        run_advisory_cmd("dnf", &["updateinfo", "list", "security", "--quiet"]).await
+    {
+        let parsed =
+            parse_dnf_advisory_output(&stdout, ecosystem, kev_ids, watchlist_keywords, now_secs);
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+
+    // 3. Fallback for EL7 / CentOS 7: `yum updateinfo list security --quiet`
+    if let Some(stdout) =
+        run_advisory_cmd("yum", &["updateinfo", "list", "security", "--quiet"]).await
+    {
+        return parse_dnf_advisory_output(
+            &stdout,
+            ecosystem,
+            kev_ids,
+            watchlist_keywords,
+            now_secs,
+        );
+    }
+
+    Vec::new()
 }
 
-/// Parse stdout from `dnf advisory list --updates --security --quiet`.
-///
-/// Expected columns: `<AdvisoryID> <Type> <Severity> <PackageNEVRA> <IssuedDate> [IssuedTime]`
+async fn run_advisory_cmd(bin: &str, args: &[&str]) -> Option<String> {
+    let output = timeout(
+        Duration::from_secs(25),
+        Command::new(bin).args(args).output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Parse stdout from either:
+/// - dnf5 `dnf advisory list --updates --security --quiet`:
+///   `<AdvisoryID> <Type> <Severity> <PackageNEVRA> <IssuedDate> [IssuedTime]`
+/// - dnf4 / yum `updateinfo list security --quiet`:
+///   `<AdvisoryID> <Severity>/Sec. <PackageNEVRA>`
 pub fn parse_dnf_advisory_output(
     output: &str,
     ecosystem: &str,
@@ -58,23 +96,37 @@ pub fn parse_dnf_advisory_output(
             || trimmed.starts_with("Name ")
             || trimmed.starts_with("Advisory ")
             || trimmed.starts_with("Last metadata")
+            || trimmed.starts_with("updateinfo ")
+            || trimmed.starts_with("Loaded plugins:")
         {
             continue;
         }
 
         let cols: Vec<&str> = trimmed.split_whitespace().collect();
-        if cols.len() < 4 {
+        if cols.len() < 3 {
             continue;
         }
 
         let advisory_id = cols[0];
-        let kind = cols[1].to_ascii_lowercase();
-        if !kind.contains("security") {
-            continue;
-        }
+        let (severity, nevra, issued) =
+            if cols.len() >= 4 && cols[1].to_ascii_lowercase().contains("security") {
+                // dnf5 format: <AdvisoryID> security <Severity> <PackageNEVRA> [IssuedDate]
+                let sev = normalize_dnf_severity(cols[2]);
+                let pkg = cols[3];
+                let date = if cols.len() >= 5 { cols[4] } else { "unknown" };
+                (sev, pkg, date)
+            } else if cols[1].to_ascii_lowercase().contains("/sec.")
+                || cols[1].eq_ignore_ascii_case("security")
+            {
+                // dnf4 / yum updateinfo format: <AdvisoryID> Important/Sec. <PackageNEVRA>
+                let raw_sev = cols[1].split('/').next().unwrap_or(cols[1]);
+                let sev = normalize_dnf_severity(raw_sev);
+                let pkg = cols[2];
+                (sev, pkg, "pending")
+            } else {
+                continue;
+            };
 
-        let severity = normalize_dnf_severity(cols[2]);
-        let nevra = cols[3];
         let (pkg_name, pkg_version) = split_rpm_nevra(nevra);
 
         let key = (
@@ -86,7 +138,6 @@ pub fn parse_dnf_advisory_output(
             continue;
         }
 
-        let issued = if cols.len() >= 5 { cols[4] } else { "unknown" };
         let summary = format!(
             "Pending {ecosystem} security advisory {advisory_id} ({severity}) updating {pkg_name} to {pkg_version} (issued {issued})"
         );
@@ -170,6 +221,27 @@ FEDORA-2026-37b304a832 security Low                                   curl-8.21.
         assert_eq!(findings[1].package_version, "5.11.0-1.fc45");
 
         assert_eq!(findings[2].severity, "LOW");
+        assert_eq!(findings[2].package_name, "curl");
+    }
+
+    #[test]
+    fn parses_yum_and_dnf4_updateinfo_security_advisories() {
+        let sample = r#"Loaded plugins: fastestmirror
+RHSA-2025:0123 Critical/Sec.  openssl-1:1.1.1k-14.el8_10.x86_64
+CESA-2024:9876 Important/Sec. glibc-2.28-251.el8.x86_64
+ALSA-2025:0456 Moderate/Sec.  curl-7.61.1-34.el8.x86_64
+updateinfo list done
+"#;
+
+        let findings =
+            parse_dnf_advisory_output(sample, "Red Hat", &HashSet::new(), &[], 1_700_000_000);
+        assert_eq!(findings.len(), 3);
+        assert_eq!(findings[0].cve_id, "RHSA-2025:0123");
+        assert_eq!(findings[0].severity, "CRITICAL");
+        assert_eq!(findings[0].package_name, "openssl");
+        assert_eq!(findings[1].severity, "HIGH");
+        assert_eq!(findings[1].package_name, "glibc");
+        assert_eq!(findings[2].severity, "MEDIUM");
         assert_eq!(findings[2].package_name, "curl");
     }
 }

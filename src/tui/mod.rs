@@ -269,6 +269,7 @@ impl TuiApp {
 
         let html = report::render_html(&report_data);
         std::fs::write(&out_path, html).map_err(|e| e.to_string())?;
+        let _ = crate::storage::restrict_file_permissions(&out_path);
         Ok(out_path)
     }
 
@@ -425,6 +426,28 @@ pub async fn run_tui(config: Config, storage: Storage, refresh_secs: u64) -> Res
     let refresh_interval = Duration::from_secs(refresh_secs.max(2));
     let mut last_refresh = Instant::now();
 
+    // Auto-trigger an initial non-root security & EOL scan when SQLite cache is empty
+    // so fresh installations populate Security and EOL tabs immediately with zero config.
+    if app.cve_findings.is_empty() && app.eol_findings.is_empty() {
+        app.scan_in_progress = true;
+        app.status_message =
+            "Running initial security & EOL scan (OSV, CISA KEV, DNF/YUM, endoflife.date)..."
+                .to_string();
+        let scanner_clone = scanner.clone();
+        let tx_clone = tx.clone();
+        tokio::spawn(async move {
+            let res = match scanner_clone.run_scan(false).await {
+                Ok(report) => Ok((
+                    report.total_findings,
+                    report.newly_discovered.len(),
+                    report.outdated_or_eol_count,
+                )),
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx_clone.send(BgMessage::ScanDone(res));
+        });
+    }
+
     while !app.should_quit {
         terminal.draw(|f| ui::draw(f, &app))?;
 
@@ -488,7 +511,8 @@ pub async fn run_tui(config: Config, storage: Storage, refresh_secs: u64) -> Res
 
         if want_scan && !app.scan_in_progress {
             app.scan_in_progress = true;
-            app.status_message = "Running non-root CVE, DNF advisory, and EOL scan...".to_string();
+            app.status_message =
+                "Running non-root CVE, DNF/YUM advisory, and EOL scan...".to_string();
             let scanner_clone = scanner.clone();
             let tx_clone = tx.clone();
             tokio::spawn(async move {

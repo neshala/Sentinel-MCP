@@ -1,16 +1,20 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::NaiveDate;
 use reqwest::Client;
 use serde::Deserialize;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tracing::warn;
 
 use crate::models::{EolCheckResult, EolStatus, InventoryPackage};
 
 pub const DEFAULT_ENDOFLIFE_BASE_URL: &str = "https://endoflife.date";
+const MAX_CONCURRENT_EOL_FETCHES: usize = 8;
 
 /// Target product + installed version pair to evaluate against `endoflife.date`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +94,8 @@ pub fn parse_os_release_target(content: &str) -> Option<EolTarget> {
         "debian" => "debian",
         "ubuntu" => "ubuntu",
         "rhel" => "rhel",
+        "centos" => "centos",
+        "centos-stream" => "centos-stream",
         "almalinux" => "almalinux",
         "rocky" => "rocky-linux",
         "alpine" => "alpine",
@@ -154,7 +160,8 @@ pub fn collect_eol_targets(
     targets
 }
 
-/// Query `endoflife.date` for all discovered OS/runtime targets and return lifecycle results.
+/// Query `endoflife.date` concurrently for all discovered OS/runtime targets and return
+/// lifecycle results in the same order as `targets`.
 pub async fn check_eol_targets(
     client: &Client,
     base_url: &str,
@@ -163,42 +170,63 @@ pub async fn check_eol_targets(
     today: NaiveDate,
     checked_at: i64,
 ) -> Vec<EolCheckResult> {
-    let base = base_url.trim_end_matches('/');
-    let mut results = Vec::new();
-
-    for target in targets {
-        let url = format!("{base}/api/{}.json", target.product);
-        match client
-            .get(&url)
-            .timeout(Duration::from_secs(10))
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => match resp.json::<Vec<EolCycle>>().await {
-                Ok(cycles) => {
-                    results.push(evaluate_cycles(
-                        &target.product,
-                        &target.installed_version,
-                        &cycles,
-                        warn_days as i64,
-                        today,
-                        checked_at,
-                    ));
-                }
-                Err(err) => {
-                    warn!(product = %target.product, error = %err, "failed to decode endoflife.date response");
-                }
-            },
-            Ok(resp) => {
-                warn!(product = %target.product, status = %resp.status(), "endoflife.date returned non-200");
-            }
-            Err(err) => {
-                warn!(product = %target.product, error = %err, "failed to reach endoflife.date");
-            }
-        }
+    if targets.is_empty() {
+        return Vec::new();
     }
 
-    results
+    let base = base_url.trim_end_matches('/').to_string();
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_EOL_FETCHES));
+    let mut join_set = JoinSet::new();
+
+    for (idx, target) in targets.iter().cloned().enumerate() {
+        let client = client.clone();
+        let url = format!("{base}/api/{}.json", target.product);
+        let sem = sem.clone();
+        join_set.spawn(async move {
+            let _permit = sem.acquire_owned().await.ok();
+            match client
+                .get(&url)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => match resp.json::<Vec<EolCycle>>().await {
+                    Ok(cycles) => Some((
+                        idx,
+                        evaluate_cycles(
+                            &target.product,
+                            &target.installed_version,
+                            &cycles,
+                            warn_days as i64,
+                            today,
+                            checked_at,
+                        ),
+                    )),
+                    Err(err) => {
+                        warn!(product = %target.product, error = %err, "failed to decode endoflife.date response");
+                        None
+                    }
+                },
+                Ok(resp) => {
+                    warn!(product = %target.product, status = %resp.status(), "endoflife.date returned non-200");
+                    None
+                }
+                Err(err) => {
+                    warn!(product = %target.product, error = %err.without_url(), "failed to reach endoflife.date");
+                    None
+                }
+            }
+        });
+    }
+
+    let mut indexed = Vec::with_capacity(targets.len());
+    while let Some(res) = join_set.join_next().await {
+        if let Ok(Some(item)) = res {
+            indexed.push(item);
+        }
+    }
+    indexed.sort_by_key(|(idx, _)| *idx);
+    indexed.into_iter().map(|(_, r)| r).collect()
 }
 
 /// Pure lifecycle evaluator comparing an installed version against `endoflife.date` release cycles.

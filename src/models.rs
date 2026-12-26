@@ -254,3 +254,86 @@ pub struct DatabaseCheckResult {
     pub custom_checks: Vec<DatabaseCustomCheckResult>,
     pub error_message: Option<String>,
 }
+
+/// Format an uptime duration in seconds into a compact human-readable string
+/// including years when uptime reaches 365 days or more (e.g. `3y 287d 22h 26m`).
+pub fn format_uptime(secs: u64) -> String {
+    const SECS_PER_MIN: u64 = 60;
+    const SECS_PER_HOUR: u64 = 3_600;
+    const SECS_PER_DAY: u64 = 86_400;
+    const SECS_PER_YEAR: u64 = 365 * SECS_PER_DAY;
+
+    let years = secs / SECS_PER_YEAR;
+    let rem_after_years = secs % SECS_PER_YEAR;
+    let days = rem_after_years / SECS_PER_DAY;
+    let hours = (rem_after_years % SECS_PER_DAY) / SECS_PER_HOUR;
+    let mins = (rem_after_years % SECS_PER_HOUR) / SECS_PER_MIN;
+
+    if years > 0 {
+        format!("{years}y {days}d {hours}h {mins}m")
+    } else if days > 0 {
+        format!("{days}d {hours}h {mins}m")
+    } else if hours > 0 {
+        format!("{hours}h {mins}m")
+    } else {
+        format!("{mins}m")
+    }
+}
+
+/// Format a used/total byte pair using a consistent binary unit (`MiB`, `GiB`, or `TiB`)
+/// chosen from the total capacity (e.g. `58.5 / 503.5 GiB`).
+pub fn format_memory_pair(used_bytes: u64, total_bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const TIB: f64 = 1024.0 * 1024.0 * 1024.0 * 1024.0;
+
+    let max_bytes = total_bytes.max(used_bytes) as f64;
+    if max_bytes >= TIB {
+        format!(
+            "{:.2} / {:.2} TiB",
+            used_bytes as f64 / TIB,
+            total_bytes as f64 / TIB
+        )
+    } else if max_bytes >= GIB {
+        format!(
+            "{:.1} / {:.1} GiB",
+            used_bytes as f64 / GIB,
+            total_bytes as f64 / GIB
+        )
+    } else {
+        format!(
+            "{:.0} / {:.0} MiB",
+            used_bytes as f64 / MIB,
+            total_bytes as f64 / MIB
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_uptime_with_years_days_hours_minutes() {
+        assert_eq!(format_uptime(45 * 60), "45m");
+        assert_eq!(format_uptime(2 * 3600 + 15 * 60), "2h 15m");
+        assert_eq!(format_uptime(12 * 86_400 + 4 * 3600 + 5 * 60), "12d 4h 5m");
+        // 1382d 22h 26m == 3y 287d 22h 26m
+        let secs = 1382 * 86_400 + 22 * 3600 + 26 * 60;
+        assert_eq!(format_uptime(secs), "3y 287d 22h 26m");
+    }
+
+    #[test]
+    fn formats_memory_pairs_in_mib_gib_and_tib() {
+        let mib = 1024 * 1024;
+        let gib = 1024 * mib;
+        let tib = 1024 * gib;
+
+        assert_eq!(format_memory_pair(256 * mib, 512 * mib), "256 / 512 MiB");
+        assert_eq!(
+            format_memory_pair(59_949 * mib, 515_581 * mib),
+            "58.5 / 503.5 GiB"
+        );
+        assert_eq!(format_memory_pair(512 * gib, 2 * tib), "0.50 / 2.00 TiB");
+    }
+}

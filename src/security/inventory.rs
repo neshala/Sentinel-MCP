@@ -1,19 +1,43 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use regex::Regex;
 use serde::Deserialize;
 use tokio::process::Command;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use crate::config::SecurityConfig;
 use crate::models::InventoryPackage;
 
 const RUNTIME_CMD_TIMEOUT_SECS: u64 = 3;
+const MAX_CONCURRENT_RUNTIME_PROBES: usize = 8;
 
-/// Collect local OS packages, lockfile dependencies, and configured runtime versions
+/// Common server runtimes probed automatically without root when `security.auto_detect_runtimes` is enabled.
+const DEFAULT_RUNTIME_PROBES: &[&str] = &[
+    "php -v",
+    "openssl version",
+    "mariadb --version",
+    "mysql --version",
+    "nginx -v",
+    "/usr/sbin/nginx -v",
+    "node -v",
+    "python3 --version",
+    "psql --version",
+    "docker --version",
+    "redis-server --version",
+    "httpd -v",
+    "apache2 -v",
+    "lighttpd -v",
+];
+
+static VERSION_TOKEN_RE: OnceLock<Regex> = OnceLock::new();
+
+/// Collect local OS packages, lockfile dependencies, and configured/auto-detected runtime versions
 /// strictly without root privileges.
 pub async fn collect_inventory(cfg: &SecurityConfig) -> Vec<InventoryPackage> {
     let mut items = Vec::new();
@@ -45,9 +69,35 @@ pub async fn collect_inventory(cfg: &SecurityConfig) -> Vec<InventoryPackage> {
         }
     }
 
-    // 3. Configured user-space runtime commands (executed directly without a shell)
-    for cmd_line in &cfg.extra_runtime_commands {
-        if let Some(pkg) = inspect_runtime_command(cmd_line).await {
+    // 3. Configured + auto-detected user-space runtime commands (executed concurrently without a shell)
+    let mut runtime_cmds: Vec<String> = Vec::new();
+    let mut seen_cmds: HashSet<String> = HashSet::new();
+    for cmd in &cfg.extra_runtime_commands {
+        let trimmed = cmd.trim();
+        if !trimmed.is_empty() && seen_cmds.insert(trimmed.to_string()) {
+            runtime_cmds.push(trimmed.to_string());
+        }
+    }
+    if cfg.auto_detect_runtimes {
+        for cmd in DEFAULT_RUNTIME_PROBES {
+            if seen_cmds.insert((*cmd).to_string()) {
+                runtime_cmds.push((*cmd).to_string());
+            }
+        }
+    }
+
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_RUNTIME_PROBES));
+    let mut join_set = JoinSet::new();
+    for cmd_line in runtime_cmds {
+        let sem = sem.clone();
+        join_set.spawn(async move {
+            let _permit = sem.acquire_owned().await.ok();
+            inspect_runtime_command(&cmd_line).await
+        });
+    }
+
+    while let Some(res) = join_set.join_next().await {
+        if let Ok(Some(pkg)) = res {
             if seen.insert((pkg.ecosystem.clone(), pkg.name.clone(), pkg.version.clone())) {
                 items.push(pkg);
             }
@@ -83,6 +133,8 @@ pub fn detect_rpm_ecosystem(os_release_path: &Path) -> &'static str {
         "Rocky Linux"
     } else if lower.contains("id=rhel") || lower.contains("id=\"rhel\"") {
         "Red Hat"
+    } else if lower.contains("id=centos") || lower.contains("id=\"centos\"") {
+        "CentOS"
     } else if lower.contains("id=opensuse") || lower.contains("id=\"opensuse") {
         "openSUSE"
     } else {
@@ -333,7 +385,10 @@ async fn inspect_runtime_command(cmd_line: &str) -> Option<InventoryPackage> {
 }
 
 pub fn extract_version_token(output: &str) -> Option<String> {
-    let re = Regex::new(r"(?i)(?:^|[^0-9.])v?(\d+\.\d+(?:\.\d+)?(?:-[A-Za-z0-9.]+)?)").ok()?;
+    let re = VERSION_TOKEN_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[^0-9.])v?(\d+\.\d+(?:\.\d+)?(?:-[A-Za-z0-9.]+)?)")
+            .expect("valid version regex")
+    });
     re.captures(output)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().to_string())

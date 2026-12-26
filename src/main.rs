@@ -6,7 +6,6 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use clap::Parser;
 use serde::Serialize;
-use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
@@ -17,10 +16,12 @@ use sentinel_monitor::collector::Collector;
 use sentinel_monitor::config::{Config, McpTransport};
 use sentinel_monitor::logs::{self, LogQuery, LogTracker};
 use sentinel_monitor::mcp::{self, SentinelMcpServer};
-use sentinel_monitor::models::{DatabaseCheckResult, EndpointCheckResult, SystemSnapshot};
+use sentinel_monitor::models::{
+    format_memory_pair, format_uptime, DatabaseCheckResult, EndpointCheckResult, SystemSnapshot,
+};
 use sentinel_monitor::report::{self, ReportData};
 use sentinel_monitor::security::SecurityScanner;
-use sentinel_monitor::storage::Storage;
+use sentinel_monitor::storage::{self, Storage};
 use sentinel_monitor::tui;
 
 #[tokio::main]
@@ -223,8 +224,19 @@ async fn cmd_report(
     let mut collector = Collector::new(cfg.clone()).context("failed to initialize collector")?;
     let (snapshot, endpoints, databases) = collector.collect_once().await;
 
-    let cached_cves = storage.query_cve_findings(None, false).unwrap_or_default();
-    let cached_eol = storage.query_eol_findings(false).unwrap_or_default();
+    let storage_for_check = storage.clone();
+    let (cached_cves, cached_eol) = tokio::task::spawn_blocking(move || {
+        (
+            storage_for_check
+                .query_cve_findings(None, false)
+                .unwrap_or_default(),
+            storage_for_check
+                .query_eol_findings(false)
+                .unwrap_or_default(),
+        )
+    })
+    .await
+    .unwrap_or_default();
 
     if refresh_scan || (cached_cves.is_empty() && cached_eol.is_empty()) {
         let scanner = SecurityScanner::new(cfg.clone(), storage.clone())
@@ -234,18 +246,29 @@ async fn cmd_report(
         }
     }
 
-    let cve_findings = storage.query_cve_findings(None, false).unwrap_or_default();
-    let eol_findings = storage.query_eol_findings(false).unwrap_or_default();
-    let recent_alerts = storage.recent_alerts(50).unwrap_or_default();
-    let recent_log_errors = logs::query_logs(
-        &cfg.logs,
-        &LogQuery {
-            errors_only: true,
-            max_lines: Some(80),
-            ..Default::default()
-        },
-    )
-    .unwrap_or(logs::LogQueryResult {
+    let storage_for_read = storage.clone();
+    let (db_bundle, recent_log_errors) = tokio::join!(
+        tokio::task::spawn_blocking(move || {
+            let cve_findings = storage_for_read
+                .query_cve_findings(None, false)
+                .unwrap_or_default();
+            let eol_findings = storage_for_read
+                .query_eol_findings(false)
+                .unwrap_or_default();
+            let recent_alerts = storage_for_read.recent_alerts(50).unwrap_or_default();
+            (cve_findings, eol_findings, recent_alerts)
+        }),
+        logs::query_logs_async(
+            cfg.logs.clone(),
+            LogQuery {
+                errors_only: true,
+                max_lines: Some(80),
+                ..Default::default()
+            },
+        ),
+    );
+    let (cve_findings, eol_findings, recent_alerts) = db_bundle.unwrap_or_default();
+    let recent_log_errors = recent_log_errors.unwrap_or(logs::LogQueryResult {
         lines: Vec::new(),
         skipped_sources: Vec::new(),
         total_matched: 0,
@@ -273,11 +296,12 @@ async fn cmd_report(
     if let Some(out_path) = output {
         if let Some(parent) = out_path.parent() {
             if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
+                storage::create_private_dir_all(parent)?;
             }
         }
         std::fs::write(out_path, &rendered)
             .with_context(|| format!("failed to write report to '{}'", out_path.display()))?;
+        let _ = storage::restrict_file_permissions(out_path);
         println!(
             "Report written to {} ({} bytes)",
             out_path.display(),
@@ -317,10 +341,10 @@ async fn cmd_run(path: &Path) -> Result<()> {
     let retention_secs = (cfg.server.retention_days as i64).saturating_mul(86_400);
     let scan_interval = Duration::from_secs(cfg.security.scan_interval_hours.saturating_mul(3600));
 
-    let alert_engine = Arc::new(Mutex::new(
+    let alert_engine = Arc::new(
         AlertEngine::new(cfg.clone(), storage.clone())
             .context("failed to initialize alert engine")?,
-    ));
+    );
     let scanner = SecurityScanner::new(cfg.clone(), storage.clone())
         .context("failed to initialize security scanner")?;
 
@@ -354,8 +378,7 @@ async fn cmd_run(path: &Path) -> Result<()> {
                                 if !report.newly_discovered.is_empty()
                                     || report.outdated_or_eol_count > 0
                                 {
-                                    let engine = alerts.lock().await;
-                                    engine.process_security_results(
+                                    alerts.process_security_results(
                                         &hostname,
                                         &report.newly_discovered,
                                         &report.eol_results,
@@ -380,8 +403,11 @@ async fn cmd_run(path: &Path) -> Result<()> {
         let ct = ct.clone();
         let mut collector =
             Collector::new(cfg.clone()).context("failed to initialize collector")?;
-        let mut log_tracker = LogTracker::new();
-        log_tracker.prime(&cfg.logs);
+        let log_tracker = Arc::new(std::sync::Mutex::new({
+            let mut t = LogTracker::new();
+            t.prime(&cfg.logs);
+            t
+        }));
 
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(poll_interval);
@@ -393,32 +419,41 @@ async fn cmd_run(path: &Path) -> Result<()> {
                     _ = ticker.tick() => {
                         let (snapshot, endpoint_results, db_results) = collector.collect_once().await;
                         let ts = snapshot.recorded_at;
-
-                        if let Err(err) = storage_loop.insert_snapshot(&snapshot) {
-                            error!(error = %err, "failed to persist system snapshot");
-                        }
-                        if let Err(err) = storage_loop.insert_endpoint_checks(ts, &endpoint_results) {
-                            error!(error = %err, "failed to persist endpoint checks");
-                        }
-                        if let Err(err) = storage_loop.insert_database_checks(ts, &db_results) {
-                            error!(error = %err, "failed to persist database checks");
-                        }
-
-                        let log_batches = log_tracker.poll_errors(&cfg_loop.logs);
-                        {
-                            let mut engine = alerts.lock().await;
-                            engine.process_collection(
-                                &snapshot,
-                                &endpoint_results,
-                                &db_results,
-                                &log_batches,
-                            );
-                        }
-
                         let cutoff = Utc::now().timestamp().saturating_sub(retention_secs);
-                        if let Err(err) = storage_loop.prune_before(cutoff) {
-                            warn!(error = %err, "failed to prune expired records");
-                        }
+
+                        let storage_bg = storage_loop.clone();
+                        let snap_bg = snapshot.clone();
+                        let ep_bg = endpoint_results.clone();
+                        let db_bg = db_results.clone();
+                        let tracker_bg = log_tracker.clone();
+                        let logs_cfg_bg = cfg_loop.logs.clone();
+
+                        let log_batches = tokio::task::spawn_blocking(move || {
+                            if let Err(err) = storage_bg.insert_snapshot(&snap_bg) {
+                                error!(error = %err, "failed to persist system snapshot");
+                            }
+                            if let Err(err) = storage_bg.insert_endpoint_checks(ts, &ep_bg) {
+                                error!(error = %err, "failed to persist endpoint checks");
+                            }
+                            if let Err(err) = storage_bg.insert_database_checks(ts, &db_bg) {
+                                error!(error = %err, "failed to persist database checks");
+                            }
+                            if let Err(err) = storage_bg.prune_before(cutoff) {
+                                warn!(error = %err, "failed to prune expired records");
+                            }
+
+                            let mut tracker = tracker_bg.lock().expect("log tracker poisoned");
+                            tracker.poll_errors(&logs_cfg_bg)
+                        })
+                        .await
+                        .unwrap_or_default();
+
+                        alerts.process_collection(
+                            &snapshot,
+                            &endpoint_results,
+                            &db_results,
+                            &log_batches,
+                        );
 
                         let unhealthy = endpoint_results.iter().filter(|e| !e.healthy).count();
                         let unhealthy_dbs = db_results.iter().filter(|d| !d.healthy).count();
@@ -523,17 +558,18 @@ fn print_human_status(
 ) {
     println!("Sentinel-Monitor Status: {}", snapshot.hostname);
     println!(
-        "  Uptime: {}s | Load avg: {:.2} {:.2} {:.2}",
-        snapshot.uptime_secs, snapshot.load_avg_1m, snapshot.load_avg_5m, snapshot.load_avg_15m
+        "  Uptime: {} | Load avg: {:.2} {:.2} {:.2}",
+        format_uptime(snapshot.uptime_secs),
+        snapshot.load_avg_1m,
+        snapshot.load_avg_5m,
+        snapshot.load_avg_15m
     );
     println!(
-        "  CPU:    {:.1}% | RAM: {:.1}% ({} / {} MiB) | Swap: {} / {} MiB",
+        "  CPU:    {:.1}% | RAM: {:.1}% ({}) | Swap: {}",
         snapshot.cpu_usage_percent,
         snapshot.ram_usage_percent(),
-        snapshot.ram_used_bytes / (1024 * 1024),
-        snapshot.ram_total_bytes / (1024 * 1024),
-        snapshot.swap_used_bytes / (1024 * 1024),
-        snapshot.swap_total_bytes / (1024 * 1024),
+        format_memory_pair(snapshot.ram_used_bytes, snapshot.ram_total_bytes),
+        format_memory_pair(snapshot.swap_used_bytes, snapshot.swap_total_bytes),
     );
 
     if !snapshot.disks.is_empty() {
