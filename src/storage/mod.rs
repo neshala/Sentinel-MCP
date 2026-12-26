@@ -1,12 +1,13 @@
 pub mod schema;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use thiserror::Error;
+use tracing::warn;
 
 use crate::models::{
     AlertRecord, CveFinding, DatabaseCheckResult, EndpointCheckResult, EolCheckResult,
@@ -43,39 +44,57 @@ pub struct Storage {
 impl Storage {
     /// Open (or create) an on-disk SQLite database with restrictive permissions
     /// (`0700` directory, `0600` database file on Unix) and apply the schema + migrations.
+    ///
+    /// When the target path resides on a network filesystem (such as NFS/SMB/CIFS), SQLite WAL
+    /// `-shm` mmap locking fails with `disk I/O error` and shared `$HOME` directories collide
+    /// across hosts. In that case, storage automatically relocates to a private per-host local
+    /// path under `/tmp/sentinel-monitor-<uid>/` (mode `0700`/`0600`), falling back to `DELETE`
+    /// journal mode with a single connection if local relocation is unavailable.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
-        let path = path.as_ref();
-        if let Some(parent) = path.parent() {
+        let requested = path.as_ref();
+        if let Some(parent) = requested.parent() {
             if !parent.as_os_str().is_empty() {
-                create_private_dir_all(parent)?;
+                let _ = create_private_dir_all(parent);
             }
         }
-        let writer = Connection::open(path)?;
-        configure_connection(&writer, false)?;
-        apply_schema_and_migrations(&writer)?;
-        restrict_file_permissions(path)?;
 
-        let mut reader_conns = Vec::with_capacity(READ_POOL_SIZE);
-        let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        for _ in 0..READ_POOL_SIZE {
-            if let Ok(ro) = Connection::open_with_flags(path, ro_flags) {
-                if configure_connection(&ro, true).is_ok() {
-                    reader_conns.push(Mutex::new(ro));
+        let on_netfs = is_network_filesystem(requested);
+        if on_netfs {
+            if let Some(local_fallback) = private_local_fallback_path(requested) {
+                warn!(
+                    configured_path = %requested.display(),
+                    local_path = %local_fallback.display(),
+                    "sqlite_path resides on a network filesystem (NFS/SMB); using private per-host local SQLite path to avoid WAL/locking I/O errors and cross-host collisions"
+                );
+                if let Ok(storage) = open_file_db(&local_fallback, true) {
+                    return Ok(storage);
                 }
             }
+            warn!(
+                configured_path = %requested.display(),
+                "sqlite_path resides on a network filesystem; disabling WAL mode and read pool"
+            );
+            return open_file_db(requested, false);
         }
 
-        Ok(Self {
-            writer: Arc::new(Mutex::new(writer)),
-            readers: Arc::new(reader_conns),
-            next_reader: Arc::new(AtomicUsize::new(0)),
-        })
+        match open_file_db(requested, true) {
+            Ok(storage) => Ok(storage),
+            Err(StorageError::Sqlite(err)) => {
+                warn!(
+                    path = %requested.display(),
+                    error = %err,
+                    "SQLite WAL initialization failed; retrying with DELETE journal mode"
+                );
+                open_file_db(requested, false)
+            }
+            Err(other) => Err(other),
+        }
     }
 
     /// Open an ephemeral in-memory SQLite database (useful for tests).
     pub fn open_in_memory() -> Result<Self, StorageError> {
         let conn = Connection::open_in_memory()?;
-        configure_connection(&conn, false)?;
+        configure_connection(&conn, false, true)?;
         apply_schema_and_migrations(&conn)?;
         Ok(Self {
             writer: Arc::new(Mutex::new(conn)),
@@ -891,14 +910,136 @@ JOIN database_checks d ON d.id = l.id
 ORDER BY d.name ASC
 "#;
 
-fn configure_connection(conn: &Connection, read_only: bool) -> Result<(), StorageError> {
+fn open_file_db(path: &Path, use_wal: bool) -> Result<Storage, StorageError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            create_private_dir_all(parent)?;
+        }
+    }
+    let writer = Connection::open(path)?;
+    configure_connection(&writer, false, use_wal)?;
+    apply_schema_and_migrations(&writer)?;
+    restrict_file_permissions(path)?;
+
+    let mut reader_conns = Vec::new();
+    if use_wal {
+        reader_conns.reserve(READ_POOL_SIZE);
+        let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        for _ in 0..READ_POOL_SIZE {
+            if let Ok(ro) = Connection::open_with_flags(path, ro_flags) {
+                if configure_connection(&ro, true, true).is_ok() {
+                    reader_conns.push(Mutex::new(ro));
+                }
+            }
+        }
+    }
+
+    Ok(Storage {
+        writer: Arc::new(Mutex::new(writer)),
+        readers: Arc::new(reader_conns),
+        next_reader: Arc::new(AtomicUsize::new(0)),
+    })
+}
+
+fn configure_connection(
+    conn: &Connection,
+    read_only: bool,
+    use_wal: bool,
+) -> Result<(), StorageError> {
     conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     if !read_only {
-        conn.pragma_update(None, "journal_mode", "WAL")?;
+        let journal_mode = if use_wal { "WAL" } else { "DELETE" };
+        conn.pragma_update(None, "journal_mode", journal_mode)?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
     }
     Ok(())
+}
+
+/// Build a private per-user local SQLite fallback path under the system temp directory
+/// (e.g. `/tmp/sentinel-monitor-1000/sentinel.db`) for hosts whose `$HOME` is mounted on NFS.
+fn private_local_fallback_path(requested: &Path) -> Option<PathBuf> {
+    let file_name = requested
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("sentinel.db");
+    let safe_name: String = file_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+
+    #[cfg(unix)]
+    let dir_name = format!("sentinel-monitor-{}", unsafe { libc::geteuid() });
+    #[cfg(not(unix))]
+    let dir_name = "sentinel-monitor".to_string();
+
+    let candidate = std::env::temp_dir().join(dir_name).join(safe_name);
+    if is_network_filesystem(&candidate) {
+        return None;
+    }
+    Some(candidate)
+}
+
+/// Detect whether `path` (or its nearest existing parent directory) resides on a network
+/// filesystem (NFS, CIFS/SMB, Lustre, Ceph, FUSE) where SQLite WAL `-shm` mmap locking fails.
+#[cfg(target_os = "linux")]
+pub fn is_network_filesystem(path: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let probe = if path.exists() {
+        path
+    } else if let Some(parent) = path.parent() {
+        if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        }
+    } else {
+        Path::new(".")
+    };
+
+    let Ok(c_path) = CString::new(probe.as_os_str().as_bytes()) else {
+        return false;
+    };
+
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return false;
+    }
+
+    // Kernel filesystem magic constants (linux/magic.h).
+    const NFS_SUPER_MAGIC: i64 = 0x6969;
+    const SMB_SUPER_MAGIC: i64 = 0x517B;
+    const CIFS_SUPER_MAGIC: i64 = 0xFF53_4D42;
+    const SMB2_SUPER_MAGIC: i64 = 0xFE53_4D42;
+    const LUSTRE_SUPER_MAGIC: i64 = 0x0BD0_0BD0;
+    const CEPH_SUPER_MAGIC: i64 = 0x00C3_6400;
+    const FUSE_SUPER_MAGIC: i64 = 0x6573_5546;
+
+    matches!(
+        stat.f_type as i64,
+        NFS_SUPER_MAGIC
+            | SMB_SUPER_MAGIC
+            | CIFS_SUPER_MAGIC
+            | SMB2_SUPER_MAGIC
+            | LUSTRE_SUPER_MAGIC
+            | CEPH_SUPER_MAGIC
+            | FUSE_SUPER_MAGIC
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn is_network_filesystem(_path: &Path) -> bool {
+    false
 }
 
 fn apply_schema_and_migrations(conn: &Connection) -> Result<(), StorageError> {
