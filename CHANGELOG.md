@@ -2,6 +2,16 @@
 
 All notable changes to Sentinel-Monitor are documented in this file.
 
+## [0.4.3] - 2026-12-26
+
+### Added
+- **Zero-Config NVD 2.0 CPE Runtime CVE Scanner (`src/security/nvd.rs`):** Automatically maps discovered user-space runtimes (`php`, `openssl`, `httpd`/`apache2`, `nginx`, `lighttpd`, `mariadb`, `mysql`, `postgresql`, `python`, `node`, `redis`, `docker`) to official CPE 2.3 identifiers and queries NVD 2.0 (no API key required, optional `security.nvd_api_key` supported) to surface upstream `CRITICAL`/`HIGH`/`MEDIUM` CVEs and CISA KEV matches even on EOL distributions or source-compiled binaries.
+
+### Fixed
+- **NFS/SMB-Safe SQLite Storage:** Detects network filesystems (`NFS`, `SMB`/`CIFS`, `FUSE`, `Lustre`, `Ceph`) on Linux via `libc::statfs` and automatically relocates SQLite to a private per-host local path (`/tmp/sentinel-monitor-<uid>/`, mode `0700`/`0600`) with `DELETE` journal fallback, eliminating `disk I/O error` and cross-host database collisions on shared NFS `$HOME` directories.
+- **MariaDB & PHP Runtime Version Extraction:** Correctly extracts `10.6.12` (instead of client protocol `15.1`) from `Ver 15.1 Distrib 10.6.12-MariaDB` and prefers stdout over stderr so PHP extension warnings do not interfere with version detection.
+- **Fast Cached DNF/YUM Advisory Scanning:** Prefers `--cacheonly` (`-C`) first so EOL distributions and slow mirrors return pending security advisories in ~1s instead of stalling on repo metadata refreshes.
+
 ## [0.4.2] - 2026-12-26
 
 ### Security

@@ -3,7 +3,7 @@
   "name": "io.github.neshala/sentinel-monitor",
   "title": "Sentinel-Monitor",
   "description": "Lightweight, strictly non-root Rust Linux server monitor, CVE/EOL scanner, and read-only MCP server with mandatory secret redaction.",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "repository": {
     "url": "https://github.com/neshala/sentinel-monitor",
     "source": "github"
