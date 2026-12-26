@@ -27,8 +27,12 @@ use sentinel_monitor::tui;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    init_tracing();
     let cli = Cli::parse();
+    // Keep tracing off stderr during interactive TUI mode so background scan/storage
+    // warnings never corrupt the ratatui alternate-screen layout.
+    if !matches!(cli.command, Command::Tui { .. }) {
+        init_tracing();
+    }
     let config_path = cli.resolve_config_path();
 
     match cli.command {
@@ -543,11 +547,8 @@ async fn cmd_run(path: &Path) -> Result<()> {
         let storage_push = storage.clone();
         let ct_push = ct.clone();
         let push_interval = Duration::from_secs(cfg.fleet.push_interval_secs.max(10));
-        let push_client = reqwest::Client::builder()
-            .user_agent(concat!("sentinel-monitor/", env!("CARGO_PKG_VERSION")))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .context("failed to initialize fleet HTTP client")?;
+        let push_client =
+            fleet::build_fleet_http_client().context("failed to initialize fleet HTTP client")?;
 
         Some(tokio::spawn(async move {
             // Brief initial delay so first collection and scan can populate SQLite.

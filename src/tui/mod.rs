@@ -486,9 +486,16 @@ pub async fn run_tui(config: Config, storage: Storage, refresh_secs: u64) -> Res
 
         if event::poll(Duration::from_millis(120))? {
             if let Event::Key(key) = event::read()? {
-                let (r, s) = app.handle_key(key);
-                want_refresh |= r;
-                want_scan |= s;
+                if key.kind == KeyEventKind::Press
+                    && key.modifiers.contains(KeyModifiers::CONTROL)
+                    && key.code == KeyCode::Char('l')
+                {
+                    let _ = terminal.clear();
+                } else {
+                    let (r, s) = app.handle_key(key);
+                    want_refresh |= r;
+                    want_scan |= s;
+                }
             }
         }
 
