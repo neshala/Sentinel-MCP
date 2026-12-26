@@ -2,6 +2,22 @@
 
 All notable changes to Sentinel-Monitor are documented in this file.
 
+## [0.5.4] - 2026-12-27
+
+### Added
+- **Local Web Fleet Controls (`my-fleet web`):** Control your entire fleet directly from the browser dashboard when opened via `scripts/sentinel-fleet.sh web` (`hub-status`, `all-start`, `all-stop`, `restart`, per-server `start`/`stop`/`restart` buttons in every row, and `onboard <host>`), backed by a loopback-only (`127.0.0.1`) per-session CSRF-protected bridge (`subprocess.run` without shell) while keeping the remote Rust Hub strictly read-only.
+- **System / Light / Dark Theme Switcher & Modernized Fleet UI:** Added a FOUC-free 3-state color theme toggle (`System | Light | Dark`, synced across tabs via `localStorage` and pinned under SHA-256 CSP) plus refreshed WCAG 2.2 AA elevated cards, sticky table headers, and color-coded KPI accents on both Fleet Overview and per-host detail pages.
+- **Dynamic Release Binary Size Metrics:** GitHub Actions release workflow now measures and appends exact `.tar.gz` and unpacked static musl binary sizes (`x86_64` and `aarch64`) directly into every GitHub Release.
+
+### Improved
+- **CVE-First Per-Host Fleet Reports:** Reordered `/report/node/{hostname}` so **Security Findings & CVEs** appears immediately at the top below the KPI summary, accompanied by a section jump bar.
+- **Hub Scalability & Modularization:** Split `src/fleet/hub.rs` into clean submodules (`hub/mod.rs`, `hub/events.rs`, `hub/html.rs`), added a lightweight SQLite `json_extract` node summary query (`list_fleet_node_summaries`) for `GET /api/v1/alerts`, added `latest_listening_ports()` for MCP `get_open_ports`, and reduced `prune_before` frequency to hourly.
+- **Accurate Footprint Documentation:** Updated `README.md` to reflect real-world measured binary (`~13 MiB` unpacked / `~6 MiB` `.tar.gz`) and memory (`~11-18 MiB RAM`) footprint.
+
+### Security
+- **Hidden Bearer Tokens in Fleet CLI:** Switched `scripts/sentinel-fleet.sh` `status` and `open` commands to pass `Authorization: Bearer` via `curl -K -` over stdin so tokens never appear in remote `ps` command lines.
+- **Expanded Security Test Coverage (65 tests):** Added direct tests verifying `SecurityScanner` blocks HTTP 3xx redirects without forwarding `apiKey`, strict security headers and SHA-256 CSP on `/report/node/{hostname}`, and all `detect_fleet_events` edge cases.
+
 ## [0.5.3] - 2026-12-26
 
 ### Added
