@@ -268,8 +268,8 @@ impl TuiApp {
         };
 
         let html = report::render_html(&report_data);
-        std::fs::write(&out_path, html).map_err(|e| e.to_string())?;
-        let _ = crate::storage::restrict_file_permissions(&out_path);
+        crate::storage::write_private_file(&out_path, html.as_bytes())
+            .map_err(|e| e.to_string())?;
         Ok(out_path)
     }
 

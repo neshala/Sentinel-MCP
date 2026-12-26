@@ -16,6 +16,7 @@ use crate::models::{
 
 const READ_POOL_SIZE: usize = 3;
 const BUSY_TIMEOUT_MS: u64 = 5_000;
+pub const MAX_FLEET_NODES: usize = 1_000;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -858,11 +859,33 @@ impl Storage {
     }
 
     /// Upsert the latest pushed `FleetNodeReport` for a server hostname on a central Hub.
-    pub fn upsert_fleet_node(&self, report: &FleetNodeReport) -> Result<(), StorageError> {
+    ///
+    /// Enforces monotonic `last_seen_at` ordering (older replayed reports never overwrite newer
+    /// telemetry) and bounds total tracked hosts to `MAX_FLEET_NODES`. Returns `Ok(false)` when
+    /// a new unknown hostname cannot be admitted because the Hub node cap is full.
+    pub fn upsert_fleet_node(&self, report: &FleetNodeReport) -> Result<bool, StorageError> {
         let tags_json = serde_json::to_string(&report.tags)?;
         let payload_json = serde_json::to_string(report)?;
-        let conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
-        conn.execute(
+        let mut conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+
+        let exists: bool = tx
+            .query_row(
+                "SELECT 1 FROM fleet_nodes WHERE hostname = ?1",
+                params![report.hostname],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+
+        if !exists {
+            let count: i64 = tx.query_row("SELECT COUNT(*) FROM fleet_nodes", [], |r| r.get(0))?;
+            if count as usize >= MAX_FLEET_NODES {
+                return Ok(false);
+            }
+        }
+
+        tx.execute(
             r#"
             INSERT INTO fleet_nodes (hostname, last_seen_at, tags_json, payload_json)
             VALUES (?1, ?2, ?3, ?4)
@@ -870,10 +893,12 @@ impl Storage {
                 last_seen_at = excluded.last_seen_at,
                 tags_json = excluded.tags_json,
                 payload_json = excluded.payload_json
+            WHERE excluded.last_seen_at >= fleet_nodes.last_seen_at
             "#,
             params![report.hostname, report.reported_at, tags_json, payload_json],
         )?;
-        Ok(())
+        tx.commit()?;
+        Ok(true)
     }
 
     /// List all fleet nodes known to this Hub ordered by hostname.
@@ -975,10 +1000,11 @@ fn open_file_db(path: &Path, use_wal: bool) -> Result<Storage, StorageError> {
             create_private_dir_all(parent)?;
         }
     }
+    precreate_private_file(path)?;
     let writer = Connection::open(path)?;
     configure_connection(&writer, false, use_wal)?;
     apply_schema_and_migrations(&writer)?;
-    restrict_file_permissions(path)?;
+    restrict_sqlite_files(path)?;
 
     let mut reader_conns = Vec::new();
     if use_wal {
@@ -991,6 +1017,7 @@ fn open_file_db(path: &Path, use_wal: bool) -> Result<Storage, StorageError> {
                 }
             }
         }
+        let _ = restrict_sqlite_files(path);
     }
 
     Ok(Storage {
@@ -1015,8 +1042,11 @@ fn configure_connection(
     Ok(())
 }
 
-/// Build a private per-user local SQLite fallback path under the system temp directory
-/// (e.g. `/tmp/sentinel-monitor-1000/sentinel.db`) for hosts whose `$HOME` is mounted on NFS.
+/// Build a private per-user local SQLite fallback path for hosts whose `$HOME` is mounted on NFS.
+///
+/// Prefers `$XDG_RUNTIME_DIR/sentinel-monitor` (already per-user `0700` on tmpfs) and falls back
+/// to `<temp_dir>/sentinel-monitor-<euid>` ONLY after verifying via `lstat` that the directory is
+/// not a symlink, is owned by the current effective UID, and has mode `0700`.
 fn private_local_fallback_path(requested: &Path) -> Option<PathBuf> {
     let file_name = requested
         .file_name()
@@ -1034,16 +1064,79 @@ fn private_local_fallback_path(requested: &Path) -> Option<PathBuf> {
         })
         .collect();
 
+    if let Ok(xdg_runtime) = std::env::var("XDG_RUNTIME_DIR") {
+        let trimmed = xdg_runtime.trim();
+        if !trimmed.is_empty() {
+            let xdg_dir = PathBuf::from(trimmed).join("sentinel-monitor");
+            if !is_network_filesystem(&xdg_dir) && ensure_verified_private_dir(&xdg_dir).is_ok() {
+                return Some(xdg_dir.join(&safe_name));
+            }
+        }
+    }
+
     #[cfg(unix)]
     let dir_name = format!("sentinel-monitor-{}", unsafe { libc::geteuid() });
     #[cfg(not(unix))]
     let dir_name = "sentinel-monitor".to_string();
 
-    let candidate = std::env::temp_dir().join(dir_name).join(safe_name);
-    if is_network_filesystem(&candidate) {
+    let tmp_dir = std::env::temp_dir().join(dir_name);
+    if is_network_filesystem(&tmp_dir) {
         return None;
     }
-    Some(candidate)
+    if ensure_verified_private_dir(&tmp_dir).is_err() {
+        return None;
+    }
+    Some(tmp_dir.join(safe_name))
+}
+
+/// Ensure `dir` exists as a real (non-symlink) directory owned by the current effective UID
+/// with strict `0700` permissions on Unix.
+pub fn ensure_verified_private_dir(dir: &Path) -> std::io::Result<()> {
+    create_private_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = std::fs::symlink_metadata(dir)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to use non-directory or symlink path '{}'",
+                    dir.display()
+                ),
+            ));
+        }
+        let my_uid = unsafe { libc::geteuid() };
+        if meta.uid() != my_uid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "directory '{}' is owned by uid {}, expected {}",
+                    dir.display(),
+                    meta.uid(),
+                    my_uid
+                ),
+            ));
+        }
+        if (meta.permissions().mode() & 0o777) != 0o700 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+            let recheck = std::fs::symlink_metadata(dir)?;
+            if recheck.file_type().is_symlink()
+                || !recheck.is_dir()
+                || recheck.uid() != my_uid
+                || (recheck.permissions().mode() & 0o777) != 0o700
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "failed to enforce 0700 owner-only permissions on '{}'",
+                        dir.display()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Detect whether `path` (or its nearest existing parent directory) resides on a network
@@ -1143,12 +1236,26 @@ pub fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        if !dir.exists() {
-            let mut builder = std::fs::DirBuilder::new();
-            builder.recursive(true).mode(0o700);
-            builder.create(dir)?;
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "refusing to use symlink or non-directory '{}'",
+                            dir.display()
+                        ),
+                    ));
+                }
+                Ok(())
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let mut builder = std::fs::DirBuilder::new();
+                builder.recursive(true).mode(0o700);
+                builder.create(dir)
+            }
+            Err(err) => Err(err),
         }
-        Ok(())
     }
     #[cfg(not(unix))]
     {
@@ -1156,19 +1263,87 @@ pub fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Restrict an existing file to owner read/write (`0600`) on Unix.
+/// Pre-create a regular file with `0600` permissions and `O_NOFOLLOW` on Unix (without truncating)
+/// so SQLite never creates a world-readable `.db` file under default umask or follows symlinks.
+fn precreate_private_file(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let _file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+/// Atomically create or overwrite a private file (`0600`, `O_NOFOLLOW`) on Unix so reports
+/// are never temporarily exposed with `0644` permissions and symlinks are never followed.
+pub fn write_private_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            create_private_dir_all(parent)?;
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(content)?;
+    file.sync_data()?;
+    restrict_file_permissions(path)?;
+    Ok(())
+}
+
+/// Restrict an existing regular file to owner read/write (`0600`) on Unix without following symlinks.
 pub fn restrict_file_permissions(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if path.exists() {
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("refusing to chmod symlink '{}'", path.display()),
+                    ));
+                }
+                if meta.is_file() {
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
         }
     }
     #[cfg(not(unix))]
     {
         let _ = path;
     }
+    Ok(())
+}
+
+/// Restrict permissions on the SQLite database file and its `-wal` / `-shm` sidecar files.
+fn restrict_sqlite_files(db_path: &Path) -> std::io::Result<()> {
+    restrict_file_permissions(db_path)?;
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let _ = restrict_file_permissions(Path::new(&wal_os));
+
+    let mut shm_os = db_path.as_os_str().to_os_string();
+    shm_os.push("-shm");
+    let _ = restrict_file_permissions(Path::new(&shm_os));
     Ok(())
 }
 
@@ -1381,11 +1556,86 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let db_dir = tmp.path().join("private_data");
         let db_path = db_dir.join("sentinel.db");
-        let _storage = Storage::open(&db_path).unwrap();
+        let storage = Storage::open(&db_path).unwrap();
+        // Force WAL write so -wal and -shm sidecar files exist and verify their modes.
+        storage.insert_snapshot(&sample_snapshot(5_000)).unwrap();
+        restrict_sqlite_files(&db_path).unwrap();
 
         let dir_mode = std::fs::metadata(&db_dir).unwrap().permissions().mode() & 0o777;
         let file_mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(dir_mode, 0o700);
         assert_eq!(file_mode, 0o600);
+
+        for suffix in ["-wal", "-shm"] {
+            let mut p = db_path.as_os_str().to_os_string();
+            p.push(suffix);
+            let sidecar = PathBuf::from(p);
+            if sidecar.exists() {
+                let mode = std::fs::metadata(&sidecar).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "sidecar {suffix} must be 0600");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_hijacking_in_private_dir_and_file_writes() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let real_dir = tmp.path().join("real_dir");
+        std::fs::create_dir(&real_dir).unwrap();
+        let sym_dir = tmp.path().join("sym_dir");
+        symlink(&real_dir, &sym_dir).unwrap();
+        assert!(ensure_verified_private_dir(&sym_dir).is_err());
+
+        let target_file = tmp.path().join("victim.txt");
+        std::fs::write(&target_file, b"original").unwrap();
+        let sym_file = tmp.path().join("report.html");
+        symlink(&target_file, &sym_file).unwrap();
+        assert!(write_private_file(&sym_file, b"overwritten").is_err());
+        assert_eq!(std::fs::read(&target_file).unwrap(), b"original");
+    }
+
+    #[test]
+    fn upsert_fleet_node_is_monotonic_against_stale_replays() {
+        let storage = Storage::open_in_memory().unwrap();
+        let mut newer = FleetNodeReport {
+            hostname: "node-a".to_string(),
+            tags: vec!["prod".to_string()],
+            sentinel_version: "0.5.2".to_string(),
+            reported_at: 2_000,
+            uptime_secs: 100,
+            cpu_usage_percent: 12.0,
+            load_avg_1m: 0.2,
+            ram_used_bytes: 100,
+            ram_total_bytes: 1000,
+            disk_max_used_percent: 20.0,
+            listening_ports_count: 2,
+            endpoints_total: 0,
+            endpoints_unhealthy: 0,
+            databases_total: 0,
+            databases_unhealthy: 0,
+            critical_cves: 1,
+            high_cves: 2,
+            medium_cves: 0,
+            low_cves: 0,
+            kev_cves: 0,
+            eol_issues: 0,
+            top_cves: vec![],
+            eol_findings: vec![],
+            endpoints: vec![],
+            databases: vec![],
+        };
+        assert!(storage.upsert_fleet_node(&newer).unwrap());
+
+        // Older replayed timestamp must NOT overwrite newer CPU/CVE values
+        newer.reported_at = 1_500;
+        newer.cpu_usage_percent = 99.0;
+        assert!(storage.upsert_fleet_node(&newer).unwrap());
+
+        let stored = storage.get_fleet_node("node-a").unwrap().unwrap();
+        assert_eq!(stored.reported_at, 2_000);
+        assert!((stored.cpu_usage_percent - 12.0).abs() < 0.01);
     }
 }

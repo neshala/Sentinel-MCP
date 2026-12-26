@@ -308,14 +308,8 @@ async fn cmd_report(
     };
 
     if let Some(out_path) = output {
-        if let Some(parent) = out_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                storage::create_private_dir_all(parent)?;
-            }
-        }
-        std::fs::write(out_path, &rendered)
+        storage::write_private_file(out_path, rendered.as_bytes())
             .with_context(|| format!("failed to write report to '{}'", out_path.display()))?;
-        let _ = storage::restrict_file_permissions(out_path);
         println!(
             "Report written to {} ({} bytes)",
             out_path.display(),
@@ -424,6 +418,12 @@ async fn cmd_run(path: &Path) -> Result<()> {
         let hostname = hostname.clone();
         let ct = ct.clone();
         tokio::spawn(async move {
+            // Brief startup delay so the first system CPU sample completes before
+            // spawning rpm/dnf/runtime inventory subprocesses.
+            tokio::select! {
+                _ = ct.cancelled() => return,
+                _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+            }
             let mut ticker = tokio::time::interval(scan_interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 

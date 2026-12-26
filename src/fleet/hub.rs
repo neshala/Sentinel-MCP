@@ -6,10 +6,10 @@ use std::time::{Duration, Instant};
 
 use axum::{
     body::Bytes,
-    extract::{ConnectInfo, DefaultBodyLimit, Request, State},
-    http::{header, HeaderMap, StatusCode},
+    extract::{ConnectInfo, DefaultBodyLimit, Path as AxumPath, Request, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware::{self, Next},
-    response::{Html, Json, Response},
+    response::{Html, IntoResponse, Json, Response},
     routing::{get, post},
     Router,
 };
@@ -32,8 +32,9 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::alerts::channels::compute_hmac_signature;
-use crate::models::{format_memory_pair, format_uptime, FleetNodeReport};
-use crate::report::escape_html;
+use crate::mcp::http::security_headers_middleware;
+use crate::models::{format_memory_pair, format_uptime, EolStatus, FleetNodeReport};
+use crate::report::{advisory_reference_url, csp_sha256_source, escape_html, REPORT_INLINE_SCRIPT};
 use crate::storage::Storage;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -42,12 +43,59 @@ const AUTH_FAIL_WINDOW: Duration = Duration::from_secs(60);
 const MAX_AUTH_FAILURES_PER_WINDOW: u32 = 20;
 const MAX_TRACKED_IPS: usize = 4_096;
 const MAX_INGEST_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_HOSTNAME_BYTES: usize = 253;
+const MAX_INGEST_FUTURE_SKEW_SECS: i64 = 300;
+const MAX_INGEST_PAST_AGE_SECS: i64 = 86_400;
+
+#[derive(Default)]
+struct HubRateLimiter {
+    entries: HashMap<IpAddr, (Instant, u32)>,
+}
+
+impl HubRateLimiter {
+    fn is_throttled(&mut self, ip: IpAddr, now: Instant) -> bool {
+        if let Some((start, count)) = self.entries.get(&ip) {
+            if now.duration_since(*start) < AUTH_FAIL_WINDOW {
+                return *count >= MAX_AUTH_FAILURES_PER_WINDOW;
+            }
+            self.entries.remove(&ip);
+        }
+        false
+    }
+
+    fn record_failure(&mut self, ip: IpAddr, now: Instant) {
+        if self.entries.len() >= MAX_TRACKED_IPS && !self.entries.contains_key(&ip) {
+            self.entries
+                .retain(|_, (start, _)| now.duration_since(*start) < AUTH_FAIL_WINDOW);
+            if self.entries.len() >= MAX_TRACKED_IPS {
+                if let Some(oldest_ip) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, (start, _))| *start)
+                    .map(|(k, _)| *k)
+                {
+                    self.entries.remove(&oldest_ip);
+                }
+            }
+        }
+        let entry = self.entries.entry(ip).or_insert((now, 0));
+        if now.duration_since(entry.0) >= AUTH_FAIL_WINDOW {
+            *entry = (now, 1);
+        } else {
+            entry.1 = entry.1.saturating_add(1);
+        }
+    }
+
+    fn clear(&mut self, ip: IpAddr) {
+        self.entries.remove(&ip);
+    }
+}
 
 #[derive(Clone)]
 struct HubAuthState {
     hmac_key: [u8; 32],
     expected_digest: [u8; 32],
-    rate_limiter: Arc<Mutex<HashMap<IpAddr, (Instant, u32)>>>,
+    rate_limiter: Arc<Mutex<HubRateLimiter>>,
 }
 
 impl HubAuthState {
@@ -64,7 +112,7 @@ impl HubAuthState {
         Self {
             hmac_key,
             expected_digest,
-            rate_limiter: Arc::new(Mutex::new(HashMap::new())),
+            rate_limiter: Arc::new(Mutex::new(HubRateLimiter::default())),
         }
     }
 
@@ -434,7 +482,9 @@ pub fn build_hub_router(
 
     let read_routes = Router::new()
         .route("/api/v1/nodes", get(handle_list_nodes))
+        .route("/api/v1/nodes/{hostname}", get(handle_get_node))
         .route("/report", get(handle_fleet_report))
+        .route("/report/node/{hostname}", get(handle_fleet_node_report))
         .with_state(read_state)
         .route_service("/mcp", mcp_service)
         .layer(middleware::from_fn_with_state(
@@ -442,10 +492,21 @@ pub fn build_hub_router(
             hub_auth_middleware,
         ));
 
+    let csp = HeaderValue::from_str(&format!(
+        "default-src 'none'; style-src 'unsafe-inline'; script-src {} {}; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        csp_sha256_source(FLEET_OVERVIEW_SCRIPT),
+        csp_sha256_source(REPORT_INLINE_SCRIPT),
+    ))
+    .expect("valid Hub CSP header value");
+
     Router::new()
         .route("/healthz", get(|| async { StatusCode::OK }))
         .merge(ingest_routes)
         .merge(read_routes)
+        .layer(middleware::from_fn_with_state(
+            csp,
+            security_headers_middleware,
+        ))
 }
 
 /// Start the central Fleet Hub HTTP + MCP server until `ct` is cancelled.
@@ -489,6 +550,19 @@ pub async fn serve_hub(
     Ok(())
 }
 
+fn is_valid_hostname(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_HOSTNAME_BYTES || trimmed != name {
+        return false;
+    }
+    if trimmed.contains("..") {
+        return false;
+    }
+    trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':'))
+}
+
 async fn handle_ingest(
     State(state): State<IngestState>,
     headers: HeaderMap,
@@ -511,22 +585,71 @@ async fn handle_ingest(
     let Ok(report) = serde_json::from_slice::<FleetNodeReport>(&body) else {
         return StatusCode::BAD_REQUEST;
     };
-    if report.hostname.trim().is_empty() {
+    if !is_valid_hostname(&report.hostname) {
+        warn!("fleet ingest rejected due to invalid hostname");
+        return StatusCode::BAD_REQUEST;
+    }
+
+    let now = Utc::now().timestamp();
+    if report.reported_at > now + MAX_INGEST_FUTURE_SKEW_SECS
+        || report.reported_at < now - MAX_INGEST_PAST_AGE_SECS
+    {
+        warn!(
+            hostname = %report.hostname,
+            reported_at = report.reported_at,
+            now = now,
+            "fleet ingest rejected due to out-of-window reported_at timestamp"
+        );
         return StatusCode::BAD_REQUEST;
     }
 
     let hostname = report.hostname.clone();
     let storage = state.storage.clone();
     match tokio::task::spawn_blocking(move || storage.upsert_fleet_node(&report)).await {
-        Ok(Ok(())) => {
+        Ok(Ok(true)) => {
             info!(hostname = %hostname, "ingested fleet node report");
             StatusCode::ACCEPTED
+        }
+        Ok(Ok(false)) => {
+            warn!(hostname = %hostname, "fleet hub reached maximum tracked node capacity");
+            StatusCode::INSUFFICIENT_STORAGE
         }
         Ok(Err(err)) => {
             warn!(hostname = %hostname, error = %err, "failed to store fleet node report");
             StatusCode::INTERNAL_SERVER_ERROR
         }
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+async fn handle_get_node(
+    State(state): State<ReadState>,
+    AxumPath(hostname): AxumPath<String>,
+) -> Response {
+    if !is_valid_hostname(&hostname) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let storage = state.storage.clone();
+    match tokio::task::spawn_blocking(move || storage.get_fleet_node(&hostname)).await {
+        Ok(Ok(Some(node))) => Json(node).into_response(),
+        Ok(Ok(None)) => StatusCode::NOT_FOUND.into_response(),
+        _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn handle_fleet_node_report(
+    State(state): State<ReadState>,
+    AxumPath(hostname): AxumPath<String>,
+) -> Response {
+    if !is_valid_hostname(&hostname) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let storage = state.storage.clone();
+    let stale_after = state.stale_after_secs;
+    match tokio::task::spawn_blocking(move || storage.get_fleet_node(&hostname)).await {
+        Ok(Ok(Some(node))) => Html(render_fleet_node_html(&node, stale_after)).into_response(),
+        Ok(Ok(None)) => StatusCode::NOT_FOUND.into_response(),
+        _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 
@@ -581,174 +704,8 @@ async fn handle_fleet_report(State(state): State<ReadState>) -> Html<String> {
     Html(render_fleet_html(&nodes, state.stale_after_secs))
 }
 
-/// Render a self-contained WCAG 2.2 AA HTML Fleet Overview dashboard for all reporting nodes.
-pub fn render_fleet_html(nodes: &[FleetNodeReport], stale_after_secs: i64) -> String {
-    let now = Utc::now().timestamp();
-    let online_count = nodes
-        .iter()
-        .filter(|n| now.saturating_sub(n.reported_at) <= stale_after_secs)
-        .count();
-    let total_critical: usize = nodes.iter().map(|n| n.critical_cves).sum();
-    let total_kev: usize = nodes.iter().map(|n| n.kev_cves).sum();
-    let total_eol: usize = nodes.iter().map(|n| n.eol_issues).sum();
-
-    let mut html = String::with_capacity(16 * 1024);
-    let _ = write!(
-        html,
-        r##"<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light dark">
-<title>Sentinel-Monitor Fleet Dashboard</title>
-<style>
-:root {{
-  --bg: light-dark(#f6f8fa, #0d1117);
-  --surface: light-dark(#ffffff, #161b22);
-  --surface-alt: light-dark(#f0f3f7, #1f2630);
-  --border: light-dark(#d0d7de, #30363d);
-  --control-border: light-dark(#767676, #8b949e);
-  --text: light-dark(#1f2328, #e6edf3);
-  --muted: light-dark(#59636e, #8b949e);
-  --accent: light-dark(#0969da, #58a6ff);
-  --accent-solid-bg: light-dark(#0969da, #1f6feb);
-  --accent-solid-fg: #ffffff;
-  color-scheme: light dark;
-  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-}}
-* {{ box-sizing: border-box; }}
-body {{ margin: 0; background: var(--bg); color: var(--text); line-height: 1.5; }}
-.container {{ max-inline-size: 1320px; margin-inline: auto; padding: 1.5rem 1.25rem 3rem; }}
-header {{ border-bottom: 1px solid var(--border); padding-bottom: 1rem; margin-bottom: 1.5rem; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 1rem; }}
-h1 {{ margin: 0; font-size: 1.6rem; }}
-.meta {{ color: var(--muted); font-size: 0.9rem; }}
-.kpi-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 0.9rem; margin-bottom: 1.5rem; }}
-.card {{ background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 1rem 1.1rem; }}
-.kpi-label {{ font-size: 0.8rem; text-transform: uppercase; color: var(--muted); }}
-.kpi-value {{ font-size: 1.55rem; font-weight: 700; margin-top: 0.25rem; }}
-.badge {{ display: inline-block; padding: 0.14rem 0.55rem; border: 1px solid transparent; border-radius: 999px; font-size: 0.75rem; font-weight: 700; white-space: nowrap; }}
-.st-ok {{ background: #1a7f37; color: #ffffff; }}
-.st-fail {{ background: #cf222e; color: #ffffff; }}
-.st-warn {{ background: #8a6800; color: #ffffff; }}
-.st-kev {{ background: #8250df; color: #ffffff; }}
-.table-wrapper {{ overflow: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); content-visibility: auto; contain-intrinsic-size: auto 320px; }}
-table {{ width: 100%; border-collapse: separate; border-spacing: 0; font-size: 0.88rem; }}
-th, td {{ text-align: left; padding: 0.6rem 0.85rem; border-bottom: 1px solid var(--border); white-space: nowrap; }}
-th {{ background: var(--surface-alt); font-weight: 600; }}
-tbody tr:last-child td {{ border-bottom: none; }}
-tbody tr:hover {{ background: var(--surface-alt); }}
-.toolbar {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 0.9rem; margin-bottom: 0.5rem; }}
-.search-bar {{ display: flex; flex-direction: column; gap: 0.25rem; flex: 1 1 280px; max-inline-size: 420px; }}
-.search-bar input {{ padding: 0.5rem 0.75rem; border: 1px solid var(--control-border); border-radius: 8px; background: var(--surface); color: var(--text); font-size: 0.92rem; }}
-.refresh-controls {{ display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }}
-.ctrl-btn {{ padding: 0.48rem 0.8rem; border: 1px solid var(--control-border); border-radius: 8px; background: var(--surface); color: var(--text); font-size: 0.85rem; font-weight: 600; cursor: pointer; }}
-.ctrl-btn[aria-pressed="true"] {{ background: var(--accent-solid-bg); color: var(--accent-solid-fg); border-color: var(--accent-solid-bg); }}
-.ctrl-btn:disabled {{ opacity: 0.6; cursor: wait; }}
-.filter-status {{ margin: 0 0 0.65rem; font-size: 0.85rem; color: var(--muted); }}
-.empty-cell {{ text-align: center; color: var(--muted); font-style: italic; padding: 1rem; }}
-.skip-link {{ position: absolute; inset-block-start: -100px; inset-inline-start: 1rem; z-index: 100; padding: 0.55rem 0.9rem; border-radius: 8px; background: #0969da; color: #ffffff; font-weight: 700; text-decoration: none; }}
-.skip-link:focus-visible {{ inset-block-start: 0.75rem; }}
-a:focus-visible, button:focus-visible, input:focus-visible, .table-wrapper:focus-visible, #main-content:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; box-shadow: 0 0 0 4px var(--surface); }}
-</style>
-</head>
-<body>
-<a class="skip-link" href="#main-content">Skip to main content</a>
-<div class="container">
-<header>
-  <div>
-    <h1>Sentinel-Monitor Fleet Dashboard</h1>
-    <div class="meta">Updated <span id="fleet-generated-at">{generated_at}</span> | Sentinel-Monitor Hub v{version}</div>
-  </div>
-  <div id="header-online" class="meta">{online}/{total} nodes online</div>
-</header>
-<main id="main-content" tabindex="-1">
-<div class="kpi-grid">
-  <div class="card"><div class="kpi-label">Fleet Nodes</div><div id="kpi-nodes" class="kpi-value">{online} / {total}</div></div>
-  <div class="card"><div class="kpi-label">Total Critical CVEs</div><div id="kpi-critical" class="kpi-value">{total_critical}</div></div>
-  <div class="card"><div class="kpi-label">Total CISA KEV</div><div id="kpi-kev" class="kpi-value">{total_kev}</div></div>
-  <div class="card"><div class="kpi-label">Total EOL / Outdated</div><div id="kpi-eol" class="kpi-value">{total_eol}</div></div>
-</div>
-<div class="toolbar">
-  <div class="search-bar">
-    <label for="fleet-search"><strong>Filter servers</strong></label>
-    <input id="fleet-search" type="search" placeholder="Filter by hostname, tag, or status...">
-  </div>
-  <div id="fleet-live-controls" class="refresh-controls" hidden>
-    <button id="fleet-refresh-now" class="ctrl-btn" type="button">Refresh now</button>
-    <button id="fleet-autorefresh-toggle" class="ctrl-btn" type="button" aria-pressed="true">Auto-refresh: ON (30s)</button>
-  </div>
-</div>
-<p id="fleet-filter-status" class="filter-status" role="status" aria-live="polite" aria-atomic="true">Showing {total} of {total} servers.</p>
-<div id="fleet-table-region" tabindex="0" role="region" aria-label="Fleet servers table" class="table-wrapper">
-<table id="fleet-table">
-<thead><tr><th scope="col">Status</th><th scope="col">Hostname</th><th scope="col">Tags</th><th scope="col">CPU / RAM / Disk</th><th scope="col">Uptime</th><th scope="col">CRIT / HIGH / KEV</th><th scope="col">EOL Issues</th><th scope="col">DB / EP Failed</th><th scope="col">Version</th></tr></thead>
-<tbody>
-"##,
-        generated_at = escape_html(&Utc::now().to_rfc3339()),
-        version = escape_html(env!("CARGO_PKG_VERSION")),
-        online = online_count,
-        total = nodes.len(),
-        total_critical = total_critical,
-        total_kev = total_kev,
-        total_eol = total_eol,
-    );
-
-    for n in nodes {
-        let stale = now.saturating_sub(n.reported_at) > stale_after_secs;
-        let (st_cls, st_lbl) = if stale {
-            ("st-fail", "STALE")
-        } else {
-            ("st-ok", "ONLINE")
-        };
-        let tags = if n.tags.is_empty() {
-            "-".to_string()
-        } else {
-            n.tags.join(", ")
-        };
-        let kev_tag = if n.kev_cves > 0 {
-            format!(" <span class=\"badge st-kev\">KEV {}</span>", n.kev_cves)
-        } else {
-            String::new()
-        };
-        let crit_badge = if n.critical_cves > 0 {
-            format!(
-                "<span class=\"badge st-fail\">C:{}</span> ",
-                n.critical_cves
-            )
-        } else {
-            "C:0 ".to_string()
-        };
-        let eol_badge = if n.eol_issues > 0 {
-            format!("<span class=\"badge st-warn\">{}</span>", n.eol_issues)
-        } else {
-            "0".to_string()
-        };
-        let _ = writeln!(
-            html,
-            "<tr><td><span class=\"badge {st_cls}\">{st_lbl}</span></td><td><strong><code>{host}</code></strong></td><td>{tags}</td><td>{cpu:.1}% / {ram} / {disk:.1}%</td><td>{uptime}</td><td>{crit_badge}H:{high}{kev_tag}</td><td>{eol_badge}</td><td>{dbf} / {epf}</td><td><code>{ver}</code></td></tr>",
-            st_cls = st_cls,
-            st_lbl = st_lbl,
-            host = escape_html(&n.hostname),
-            tags = escape_html(&tags),
-            cpu = n.cpu_usage_percent,
-            ram = escape_html(&format_memory_pair(n.ram_used_bytes, n.ram_total_bytes)),
-            disk = n.disk_max_used_percent,
-            uptime = escape_html(&format_uptime(n.uptime_secs)),
-            crit_badge = crit_badge,
-            high = n.high_cves,
-            kev_tag = kev_tag,
-            eol_badge = eol_badge,
-            dbf = n.databases_unhealthy,
-            epf = n.endpoints_unhealthy,
-            ver = escape_html(&n.sentinel_version),
-        );
-    }
-
-    html.push_str(
-        r#"<tr id="fleet-empty-row" hidden><td colspan="9" class="empty-cell">No servers match the active filter.</td></tr>
-</tbody></table></div></main></div>
-<script>
+/// Inline client-side script embedded in the Fleet Overview dashboard (`/report`).
+const FLEET_OVERVIEW_SCRIPT: &str = r#"
 (() => {
   const REFRESH_MS = 30000;
   const input = document.getElementById('fleet-search');
@@ -813,20 +770,36 @@ a:focus-visible, button:focus-visible, input:focus-visible, .table-wrapper:focus
     return span;
   }
 
+  function makeSlot(childOrText, extraClass) {
+    const slot = document.createElement('span');
+    slot.className = extraClass ? `cve-slot ${extraClass}` : 'cve-slot';
+    if (typeof childOrText === 'string') {
+      slot.textContent = childOrText;
+    } else if (childOrText) {
+      slot.appendChild(childOrText);
+    }
+    return slot;
+  }
+
   function renderNodeRow(n) {
     const tr = document.createElement('tr');
     const isOnline = n.status === 'online';
+    const host = n.hostname || '-';
 
     const tdStatus = document.createElement('td');
     tdStatus.appendChild(makeBadge(isOnline ? 'st-ok' : 'st-fail', isOnline ? 'ONLINE' : 'STALE'));
     tr.appendChild(tdStatus);
 
     const tdHost = document.createElement('td');
+    const link = document.createElement('a');
+    link.className = 'host-link';
+    link.href = `/report/node/${encodeURIComponent(host)}`;
     const strong = document.createElement('strong');
     const codeHost = document.createElement('code');
-    codeHost.textContent = n.hostname || '-';
+    codeHost.textContent = host;
     strong.appendChild(codeHost);
-    tdHost.appendChild(strong);
+    link.appendChild(strong);
+    tdHost.appendChild(link);
     tr.appendChild(tdHost);
 
     const tdTags = document.createElement('td');
@@ -845,19 +818,23 @@ a:focus-visible, button:focus-visible, input:focus-visible, .table-wrapper:focus
     tr.appendChild(tdUptime);
 
     const tdCves = document.createElement('td');
+    const grid = document.createElement('span');
+    grid.className = 'cve-grid';
     const crit = Number(n.critical_cves || 0);
     const high = Number(n.high_cves || 0);
     const kev = Number(n.kev_cves || 0);
-    if (crit > 0) {
-      tdCves.appendChild(makeBadge('st-fail', `C:${crit}`));
-      tdCves.appendChild(document.createTextNode(` H:${high}`));
-    } else {
-      tdCves.appendChild(document.createTextNode(`C:0 H:${high}`));
-    }
-    if (kev > 0) {
-      tdCves.appendChild(document.createTextNode(' '));
-      tdCves.appendChild(makeBadge('st-kev', `KEV ${kev}`));
-    }
+    grid.appendChild(
+      crit > 0
+        ? makeSlot(makeBadge('st-fail', `C:${crit}`))
+        : makeSlot('C:0', 'cve-zero')
+    );
+    grid.appendChild(makeSlot(`H:${high}`, high === 0 ? 'cve-zero' : ''));
+    grid.appendChild(
+      kev > 0
+        ? makeSlot(makeBadge('st-kev', `KEV ${kev}`))
+        : makeSlot('', 'cve-zero')
+    );
+    tdCves.appendChild(grid);
     tr.appendChild(tdCves);
 
     const tdEol = document.createElement('td');
@@ -971,9 +948,519 @@ a:focus-visible, button:focus-visible, input:focus-visible, .table-wrapper:focus
 
   scheduleNext();
 })();
-</script>
-</body></html>"#,
+"#;
+
+/// Render a self-contained WCAG 2.2 AA HTML Fleet Overview dashboard for all reporting nodes.
+pub fn render_fleet_html(nodes: &[FleetNodeReport], stale_after_secs: i64) -> String {
+    let now = Utc::now().timestamp();
+    let online_count = nodes
+        .iter()
+        .filter(|n| now.saturating_sub(n.reported_at) <= stale_after_secs)
+        .count();
+    let total_critical: usize = nodes.iter().map(|n| n.critical_cves).sum();
+    let total_kev: usize = nodes.iter().map(|n| n.kev_cves).sum();
+    let total_eol: usize = nodes.iter().map(|n| n.eol_issues).sum();
+
+    let mut html = String::with_capacity(18 * 1024);
+    let _ = write!(
+        html,
+        r##"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Sentinel-Monitor Fleet Dashboard</title>
+<style>
+:root {{
+  --bg: light-dark(#f6f8fa, #0d1117);
+  --surface: light-dark(#ffffff, #161b22);
+  --surface-alt: light-dark(#f0f3f7, #1f2630);
+  --border: light-dark(#d0d7de, #30363d);
+  --control-border: light-dark(#767676, #8b949e);
+  --text: light-dark(#1f2328, #e6edf3);
+  --muted: light-dark(#59636e, #8b949e);
+  --accent: light-dark(#0969da, #58a6ff);
+  --accent-solid-bg: light-dark(#0969da, #1f6feb);
+  --accent-solid-fg: #ffffff;
+  color-scheme: light dark;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}}
+* {{ box-sizing: border-box; }}
+body {{ margin: 0; background: var(--bg); color: var(--text); line-height: 1.5; }}
+.container {{ max-inline-size: 1320px; margin-inline: auto; padding: 1.5rem 1.25rem 3rem; }}
+header {{ border-bottom: 1px solid var(--border); padding-bottom: 1rem; margin-bottom: 1.5rem; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 1rem; }}
+h1 {{ margin: 0; font-size: 1.6rem; }}
+.meta {{ color: var(--muted); font-size: 0.9rem; }}
+.kpi-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 0.9rem; margin-bottom: 1.5rem; }}
+.card {{ background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 1rem 1.1rem; }}
+.kpi-label {{ font-size: 0.8rem; text-transform: uppercase; color: var(--muted); }}
+.kpi-value {{ font-size: 1.55rem; font-weight: 700; margin-top: 0.25rem; }}
+.badge {{ display: inline-block; padding: 0.14rem 0.55rem; border: 1px solid transparent; border-radius: 999px; font-size: 0.75rem; font-weight: 700; white-space: nowrap; }}
+.st-ok {{ background: #1a7f37; color: #ffffff; }}
+.st-fail {{ background: #cf222e; color: #ffffff; }}
+.st-warn {{ background: #8a6800; color: #ffffff; }}
+.st-kev {{ background: #8250df; color: #ffffff; }}
+.table-wrapper {{ overflow: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); content-visibility: auto; contain-intrinsic-size: auto 320px; }}
+table {{ width: 100%; border-collapse: separate; border-spacing: 0; font-size: 0.88rem; }}
+th, td {{ text-align: left; padding: 0.6rem 0.85rem; border-bottom: 1px solid var(--border); white-space: nowrap; }}
+th {{ background: var(--surface-alt); font-weight: 600; }}
+tbody tr:last-child td {{ border-bottom: none; }}
+tbody tr:hover {{ background: var(--surface-alt); }}
+.host-link {{ color: var(--text); text-decoration: none; }}
+.host-link:hover {{ color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }}
+.cve-grid {{ display: inline-grid; grid-template-columns: 3.7rem 4.1rem 4.6rem; align-items: center; gap: 0.35rem; font-variant-numeric: tabular-nums; }}
+.cve-slot {{ display: inline-flex; align-items: center; }}
+.cve-zero {{ color: var(--muted); }}
+.toolbar {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 0.9rem; margin-bottom: 0.5rem; }}
+.search-bar {{ display: flex; flex-direction: column; gap: 0.25rem; flex: 1 1 280px; max-inline-size: 420px; }}
+.search-bar input {{ padding: 0.5rem 0.75rem; border: 1px solid var(--control-border); border-radius: 8px; background: var(--surface); color: var(--text); font-size: 0.92rem; }}
+.refresh-controls {{ display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }}
+.ctrl-btn {{ padding: 0.48rem 0.8rem; border: 1px solid var(--control-border); border-radius: 8px; background: var(--surface); color: var(--text); font-size: 0.85rem; font-weight: 600; cursor: pointer; }}
+.ctrl-btn[aria-pressed="true"] {{ background: var(--accent-solid-bg); color: var(--accent-solid-fg); border-color: var(--accent-solid-bg); }}
+.ctrl-btn:disabled {{ opacity: 0.6; cursor: wait; }}
+.filter-status {{ margin: 0 0 0.65rem; font-size: 0.85rem; color: var(--muted); }}
+.empty-cell {{ text-align: center; color: var(--muted); font-style: italic; padding: 1rem; }}
+.skip-link {{ position: absolute; inset-block-start: -100px; inset-inline-start: 1rem; z-index: 100; padding: 0.55rem 0.9rem; border-radius: 8px; background: #0969da; color: #ffffff; font-weight: 700; text-decoration: none; }}
+.skip-link:focus-visible {{ inset-block-start: 0.75rem; }}
+a:focus-visible, button:focus-visible, input:focus-visible, .table-wrapper:focus-visible, #main-content:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; box-shadow: 0 0 0 4px var(--surface); }}
+</style>
+</head>
+<body>
+<a class="skip-link" href="#main-content">Skip to main content</a>
+<div class="container">
+<header>
+  <div>
+    <h1>Sentinel-Monitor Fleet Dashboard</h1>
+    <div class="meta">Updated <span id="fleet-generated-at">{generated_at}</span> | Sentinel-Monitor Hub v{version}</div>
+  </div>
+  <div id="header-online" class="meta">{online}/{total} nodes online</div>
+</header>
+<main id="main-content" tabindex="-1">
+<div class="kpi-grid">
+  <div class="card"><div class="kpi-label">Fleet Nodes</div><div id="kpi-nodes" class="kpi-value">{online} / {total}</div></div>
+  <div class="card"><div class="kpi-label">Total Critical CVEs</div><div id="kpi-critical" class="kpi-value">{total_critical}</div></div>
+  <div class="card"><div class="kpi-label">Total CISA KEV</div><div id="kpi-kev" class="kpi-value">{total_kev}</div></div>
+  <div class="card"><div class="kpi-label">Total EOL / Outdated</div><div id="kpi-eol" class="kpi-value">{total_eol}</div></div>
+</div>
+<div class="toolbar">
+  <div class="search-bar">
+    <label for="fleet-search"><strong>Filter servers</strong></label>
+    <input id="fleet-search" type="search" placeholder="Filter by hostname, tag, or status...">
+  </div>
+  <div id="fleet-live-controls" class="refresh-controls" hidden>
+    <button id="fleet-refresh-now" class="ctrl-btn" type="button">Refresh now</button>
+    <button id="fleet-autorefresh-toggle" class="ctrl-btn" type="button" aria-pressed="true">Auto-refresh: ON (30s)</button>
+  </div>
+</div>
+<p id="fleet-filter-status" class="filter-status" role="status" aria-live="polite" aria-atomic="true">Showing {total} of {total} servers. Click any hostname for its full report.</p>
+<div id="fleet-table-region" tabindex="0" role="region" aria-label="Fleet servers table" class="table-wrapper">
+<table id="fleet-table">
+<thead><tr><th scope="col">Status</th><th scope="col">Hostname</th><th scope="col">Tags</th><th scope="col">CPU / RAM / Disk</th><th scope="col">Uptime</th><th scope="col">CRIT / HIGH / KEV</th><th scope="col">EOL Issues</th><th scope="col">DB / EP Failed</th><th scope="col">Version</th></tr></thead>
+<tbody>
+"##,
+        generated_at = escape_html(&Utc::now().to_rfc3339()),
+        version = escape_html(env!("CARGO_PKG_VERSION")),
+        online = online_count,
+        total = nodes.len(),
+        total_critical = total_critical,
+        total_kev = total_kev,
+        total_eol = total_eol,
     );
+
+    for n in nodes {
+        let stale = now.saturating_sub(n.reported_at) > stale_after_secs;
+        let (st_cls, st_lbl) = if stale {
+            ("st-fail", "STALE")
+        } else {
+            ("st-ok", "ONLINE")
+        };
+        let tags = if n.tags.is_empty() {
+            "-".to_string()
+        } else {
+            n.tags.join(", ")
+        };
+        let crit_slot = if n.critical_cves > 0 {
+            format!(
+                "<span class=\"cve-slot\"><span class=\"badge st-fail\">C:{}</span></span>",
+                n.critical_cves
+            )
+        } else {
+            "<span class=\"cve-slot cve-zero\">C:0</span>".to_string()
+        };
+        let high_slot = if n.high_cves > 0 {
+            format!("<span class=\"cve-slot\">H:{}</span>", n.high_cves)
+        } else {
+            "<span class=\"cve-slot cve-zero\">H:0</span>".to_string()
+        };
+        let kev_slot = if n.kev_cves > 0 {
+            format!(
+                "<span class=\"cve-slot\"><span class=\"badge st-kev\">KEV {}</span></span>",
+                n.kev_cves
+            )
+        } else {
+            "<span class=\"cve-slot cve-zero\"></span>".to_string()
+        };
+        let eol_badge = if n.eol_issues > 0 {
+            format!("<span class=\"badge st-warn\">{}</span>", n.eol_issues)
+        } else {
+            "0".to_string()
+        };
+        let escaped_host = escape_html(&n.hostname);
+        let _ = writeln!(
+            html,
+            "<tr><td><span class=\"badge {st_cls}\">{st_lbl}</span></td><td><a class=\"host-link\" href=\"/report/node/{host_href}\"><strong><code>{host}</code></strong></a></td><td>{tags}</td><td>{cpu:.1}% / {ram} / {disk:.1}%</td><td>{uptime}</td><td><span class=\"cve-grid\">{crit_slot}{high_slot}{kev_slot}</span></td><td>{eol_badge}</td><td>{dbf} / {epf}</td><td><code>{ver}</code></td></tr>",
+            st_cls = st_cls,
+            st_lbl = st_lbl,
+            host_href = escaped_host,
+            host = escaped_host,
+            tags = escape_html(&tags),
+            cpu = n.cpu_usage_percent,
+            ram = escape_html(&format_memory_pair(n.ram_used_bytes, n.ram_total_bytes)),
+            disk = n.disk_max_used_percent,
+            uptime = escape_html(&format_uptime(n.uptime_secs)),
+            crit_slot = crit_slot,
+            high_slot = high_slot,
+            kev_slot = kev_slot,
+            eol_badge = eol_badge,
+            dbf = n.databases_unhealthy,
+            epf = n.endpoints_unhealthy,
+            ver = escape_html(&n.sentinel_version),
+        );
+    }
+
+    html.push_str(
+        "<tr id=\"fleet-empty-row\" hidden><td colspan=\"9\" class=\"empty-cell\">No servers match the active filter.</td></tr>\n\
+         </tbody></table></div></main></div>\n<script>",
+    );
+    html.push_str(FLEET_OVERVIEW_SCRIPT);
+    html.push_str("</script>\n</body></html>");
+
+    html
+}
+
+/// Render a full, interactive, WCAG 2.2 AA per-host report for a single server in the Fleet Hub.
+pub fn render_fleet_node_html(node: &FleetNodeReport, stale_after_secs: i64) -> String {
+    let now = Utc::now().timestamp();
+    let stale = now.saturating_sub(node.reported_at) > stale_after_secs;
+    let (st_cls, st_lbl) = if stale {
+        ("st-fail", "STALE")
+    } else {
+        ("st-ok", "ONLINE")
+    };
+    let reported_iso = chrono::DateTime::from_timestamp(node.reported_at, 0)
+        .map(|dt| dt.to_rfc3339())
+        .unwrap_or_else(|| node.reported_at.to_string());
+    let tags = if node.tags.is_empty() {
+        "none".to_string()
+    } else {
+        node.tags.join(", ")
+    };
+
+    let mut html = String::with_capacity(28 * 1024);
+    let _ = write!(
+        html,
+        r##"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>{host} | Sentinel-Monitor Fleet Report</title>
+<style>
+:root {{
+  --bg: light-dark(#f6f8fa, #0d1117);
+  --surface: light-dark(#ffffff, #161b22);
+  --surface-alt: light-dark(#f0f3f7, #1f2630);
+  --border: light-dark(#d0d7de, #30363d);
+  --control-border: light-dark(#767676, #8b949e);
+  --text: light-dark(#1f2328, #e6edf3);
+  --muted: light-dark(#59636e, #8b949e);
+  --accent: light-dark(#0969da, #58a6ff);
+  --accent-solid-bg: light-dark(#0969da, #1d64c8);
+  --accent-solid-fg: #ffffff;
+  color-scheme: light dark;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}}
+* {{ box-sizing: border-box; }}
+body {{ margin: 0; background: var(--bg); color: var(--text); line-height: 1.5; }}
+.container {{ max-inline-size: 1320px; margin-inline: auto; padding: 1.5rem 1.25rem 3rem; }}
+header {{ border-bottom: 1px solid var(--border); padding-bottom: 1rem; margin-bottom: 1.4rem; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 1rem; }}
+h1 {{ margin: 0.25rem 0 0; font-size: 1.55rem; display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; }}
+h2 {{ margin: 1.8rem 0 0.75rem; font-size: 1.15rem; }}
+.meta {{ color: var(--muted); font-size: 0.88rem; }}
+.back-link {{ display: inline-block; padding: 0.42rem 0.8rem; border: 1px solid var(--control-border); border-radius: 8px; background: var(--surface); color: var(--text); text-decoration: none; font-size: 0.88rem; font-weight: 600; }}
+.back-link:hover {{ border-color: var(--accent); color: var(--accent); }}
+.kpi-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 0.85rem; margin-bottom: 1.4rem; }}
+.card {{ background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 0.95rem 1.05rem; }}
+.kpi-label {{ font-size: 0.78rem; text-transform: uppercase; color: var(--muted); }}
+.kpi-value {{ font-size: 1.38rem; font-weight: 700; margin-top: 0.2rem; }}
+.kpi-sub {{ font-size: 0.82rem; color: var(--muted); margin-top: 0.15rem; }}
+.badge {{ display: inline-block; padding: 0.14rem 0.55rem; border: 1px solid transparent; border-radius: 999px; font-size: 0.74rem; font-weight: 700; white-space: nowrap; }}
+.st-ok, .st-current {{ background: #1a7f37; color: #ffffff; }}
+.st-fail, .sev-critical, .st-eol {{ background: #cf222e; color: #ffffff; }}
+.sev-high, .st-eol_soon {{ background: #b84a00; color: #ffffff; }}
+.sev-medium, .st-outdated, .st-warn {{ background: #8a6800; color: #ffffff; }}
+.sev-low {{ background: #1d64c8; color: #ffffff; }}
+.st-kev {{ background: #8250df; color: #ffffff; }}
+.st-ai {{ background: #0969da; color: #ffffff; }}
+.st-unknown {{ background: #59636e; color: #ffffff; }}
+.table-wrapper {{ overflow: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }}
+table {{ width: 100%; border-collapse: separate; border-spacing: 0; font-size: 0.86rem; }}
+th, td {{ text-align: left; padding: 0.55rem 0.8rem; border-bottom: 1px solid var(--border); vertical-align: top; }}
+th {{ background: var(--surface-alt); font-weight: 600; white-space: nowrap; }}
+tbody tr:last-child td {{ border-bottom: none; }}
+tbody tr:hover {{ background: var(--surface-alt); }}
+.nowrap {{ white-space: nowrap; }}
+.adv-link {{ color: var(--accent); text-decoration: none; font-weight: 600; }}
+.adv-link:hover {{ text-decoration: underline; }}
+.toolbar {{ display: flex; flex-wrap: wrap; gap: 0.65rem; align-items: flex-end; margin-bottom: 0.55rem; }}
+.search-group {{ display: flex; flex-direction: column; gap: 0.25rem; flex: 1 1 260px; max-inline-size: 420px; }}
+.search-group input {{ padding: 0.48rem 0.75rem; border: 1px solid var(--control-border); border-radius: 8px; background: var(--surface); color: var(--text); font-size: 0.9rem; }}
+.filter-group {{ display: flex; flex-wrap: wrap; gap: 0.4rem; }}
+.filter-btn {{ padding: 0.42rem 0.75rem; border: 1px solid var(--control-border); border-radius: 8px; background: var(--surface); color: var(--text); font-size: 0.82rem; font-weight: 600; cursor: pointer; }}
+.filter-btn[aria-pressed="true"] {{ background: var(--accent-solid-bg); color: var(--accent-solid-fg); border-color: var(--accent-solid-bg); }}
+.filter-status {{ margin: 0 0 0.6rem; font-size: 0.84rem; color: var(--muted); }}
+.empty-cell {{ text-align: center; color: var(--muted); font-style: italic; padding: 1rem; }}
+.skip-link {{ position: absolute; inset-block-start: -100px; inset-inline-start: 1rem; z-index: 100; padding: 0.55rem 0.9rem; border-radius: 8px; background: #0969da; color: #ffffff; font-weight: 700; text-decoration: none; }}
+.skip-link:focus-visible {{ inset-block-start: 0.75rem; }}
+a:focus-visible, button:focus-visible, input:focus-visible, .table-wrapper:focus-visible, #main-content:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; box-shadow: 0 0 0 4px var(--surface); }}
+</style>
+</head>
+<body>
+<a class="skip-link" href="#main-content">Skip to main content</a>
+<div class="container">
+<header>
+  <div>
+    <a class="back-link" href="/report">&larr; Back to Fleet Dashboard</a>
+    <h1><code>{host}</code> <span class="badge {st_cls}">{st_lbl}</span></h1>
+    <div class="meta">Last reported {reported_iso} | Tags: {tags} | Sentinel-Monitor v{ver}</div>
+  </div>
+</header>
+<main id="main-content" tabindex="-1">
+<div class="kpi-grid">
+  <div class="card"><div class="kpi-label">CPU Usage</div><div class="kpi-value">{cpu:.1}%</div><div class="kpi-sub">Load avg 1m: {load:.2}</div></div>
+  <div class="card"><div class="kpi-label">Memory</div><div class="kpi-value">{ram_pct:.1}%</div><div class="kpi-sub">{ram_pair}</div></div>
+  <div class="card"><div class="kpi-label">Max Disk Usage</div><div class="kpi-value">{disk:.1}%</div><div class="kpi-sub">Listening ports: {ports}</div></div>
+  <div class="card"><div class="kpi-label">Uptime</div><div class="kpi-value">{uptime}</div><div class="kpi-sub">Endpoints: {ep_ok}/{ep_tot} | DBs: {db_ok}/{db_tot}</div></div>
+  <div class="card"><div class="kpi-label">Critical / High CVEs</div><div class="kpi-value">{crit} / {high}</div><div class="kpi-sub">Medium: {med} | Low: {low}</div></div>
+  <div class="card"><div class="kpi-label">CISA KEV / EOL Issues</div><div class="kpi-value">{kev} / {eol}</div><div class="kpi-sub">Tracked findings: {shown_cves}</div></div>
+</div>
+"##,
+        host = escape_html(&node.hostname),
+        st_cls = st_cls,
+        st_lbl = st_lbl,
+        reported_iso = escape_html(&reported_iso),
+        tags = escape_html(&tags),
+        ver = escape_html(&node.sentinel_version),
+        cpu = node.cpu_usage_percent,
+        load = node.load_avg_1m,
+        ram_pct = node.ram_usage_percent(),
+        ram_pair = escape_html(&format_memory_pair(
+            node.ram_used_bytes,
+            node.ram_total_bytes
+        )),
+        disk = node.disk_max_used_percent,
+        ports = node.listening_ports_count,
+        uptime = escape_html(&format_uptime(node.uptime_secs)),
+        ep_ok = node
+            .endpoints_total
+            .saturating_sub(node.endpoints_unhealthy),
+        ep_tot = node.endpoints_total,
+        db_ok = node
+            .databases_total
+            .saturating_sub(node.databases_unhealthy),
+        db_tot = node.databases_total,
+        crit = node.critical_cves,
+        high = node.high_cves,
+        med = node.medium_cves,
+        low = node.low_cves,
+        kev = node.kev_cves,
+        eol = node.eol_issues,
+        shown_cves = node.top_cves.len(),
+    );
+
+    if !node.endpoints.is_empty() {
+        html.push_str(
+            "<section aria-labelledby=\"ep-heading\"><h2 id=\"ep-heading\">Endpoints</h2>\
+             <div tabindex=\"0\" role=\"region\" aria-labelledby=\"ep-heading\" class=\"table-wrapper\">\
+             <table><thead><tr><th scope=\"col\">Status</th><th scope=\"col\">Name</th><th scope=\"col\">URL</th><th scope=\"col\">HTTP</th><th scope=\"col\">Latency</th><th scope=\"col\">TLS Cert</th><th scope=\"col\">Details</th></tr></thead><tbody>",
+        );
+        for ep in &node.endpoints {
+            let (cls, lbl) = if ep.healthy {
+                ("st-ok", "OK")
+            } else {
+                ("st-fail", "FAIL")
+            };
+            let tls = match ep.tls_cert_days_remaining {
+                Some(d) if d <= 0 => format!("EXPIRED ({d}d)"),
+                Some(d) => format!("{d}d left"),
+                None => "-".to_string(),
+            };
+            let _ = writeln!(
+                html,
+                "<tr><td><span class=\"badge {cls}\">{lbl}</span></td><td><strong>{name}</strong></td><td><code>{url}</code></td><td>{code}</td><td>{lat}ms</td><td>{tls}</td><td>{err}</td></tr>",
+                name = escape_html(&ep.name),
+                url = escape_html(&ep.url),
+                code = ep.status_code.map(|c| c.to_string()).unwrap_or_else(|| "-".to_string()),
+                lat = ep.latency_ms,
+                tls = escape_html(&tls),
+                err = escape_html(ep.error_message.as_deref().unwrap_or("healthy")),
+            );
+        }
+        html.push_str("</tbody></table></div></section>");
+    }
+
+    if !node.databases.is_empty() {
+        html.push_str(
+            "<section aria-labelledby=\"db-heading\"><h2 id=\"db-heading\">Databases</h2>\
+             <div tabindex=\"0\" role=\"region\" aria-labelledby=\"db-heading\" class=\"table-wrapper\">\
+             <table><thead><tr><th scope=\"col\">Status</th><th scope=\"col\">Name</th><th scope=\"col\">Engine / Version</th><th scope=\"col\">Latency</th><th scope=\"col\">Connections</th><th scope=\"col\">Slow</th><th scope=\"col\">Size</th><th scope=\"col\">Details</th></tr></thead><tbody>",
+        );
+        for db in &node.databases {
+            let (cls, lbl) = if db.healthy {
+                ("st-ok", "OK")
+            } else {
+                ("st-fail", "FAIL")
+            };
+            let conns = match (db.threads_connected, db.max_connections) {
+                (Some(a), Some(m)) => format!("{a}/{m}"),
+                (Some(a), None) => a.to_string(),
+                _ => "-".to_string(),
+            };
+            let size = db
+                .database_size_bytes
+                .map(|b| format!("{:.1} MiB", b as f64 / (1024.0 * 1024.0)))
+                .unwrap_or_else(|| "-".to_string());
+            let _ = writeln!(
+                html,
+                "<tr><td><span class=\"badge {cls}\">{lbl}</span></td><td><strong>{name}</strong></td><td>{eng} / {ver}</td><td>{lat}ms</td><td>{conns}</td><td>{slow}</td><td>{size}</td><td>{err}</td></tr>",
+                name = escape_html(&db.name),
+                eng = escape_html(&db.engine),
+                ver = escape_html(db.server_version.as_deref().unwrap_or("-")),
+                lat = db.latency_ms,
+                conns = escape_html(&conns),
+                slow = db.slow_queries.map(|s| s.to_string()).unwrap_or_else(|| "-".to_string()),
+                size = escape_html(&size),
+                err = escape_html(db.error_message.as_deref().unwrap_or("healthy")),
+            );
+        }
+        html.push_str("</tbody></table></div></section>");
+    }
+
+    html.push_str("<section aria-labelledby=\"eol-heading\"><h2 id=\"eol-heading\">OS &amp; Runtime Lifecycle (EOL / Outdated)</h2>");
+    if node.eol_findings.is_empty() {
+        html.push_str("<p class=\"meta\">No EOL or runtime lifecycle records reported.</p>");
+    } else {
+        html.push_str(
+            "<div tabindex=\"0\" role=\"region\" aria-labelledby=\"eol-heading\" class=\"table-wrapper\">\
+             <table><thead><tr><th scope=\"col\">Status</th><th scope=\"col\">Product</th><th scope=\"col\">Installed</th><th scope=\"col\">Latest in Cycle</th><th scope=\"col\">EOL Date</th><th scope=\"col\">Summary</th></tr></thead><tbody>",
+        );
+        for eol in &node.eol_findings {
+            let st_cls = match eol.status {
+                EolStatus::Eol => "st-eol",
+                EolStatus::EolSoon => "st-eol_soon",
+                EolStatus::Outdated => "st-outdated",
+                EolStatus::Current => "st-current",
+                EolStatus::Unknown => "st-unknown",
+            };
+            let _ = writeln!(
+                html,
+                "<tr><td><span class=\"badge {st_cls}\">{st_lbl}</span></td><td><strong>{prod}</strong></td><td><code>{inst}</code></td><td><code>{latest}</code></td><td class=\"nowrap\">{eol_date}</td><td>{summary}</td></tr>",
+                st_lbl = escape_html(eol.status.as_str()),
+                prod = escape_html(&eol.product),
+                inst = escape_html(&eol.installed_version),
+                latest = escape_html(eol.latest_in_cycle.as_deref().unwrap_or("-")),
+                eol_date = escape_html(eol.eol_date.as_deref().unwrap_or("-")),
+                summary = escape_html(&eol.summary),
+            );
+        }
+        html.push_str("</tbody></table></div>");
+    }
+    html.push_str("</section>");
+
+    let _ = write!(
+        html,
+        r##"<section aria-labelledby="cve-heading">
+<h2 id="cve-heading">Security Findings &amp; CVEs (<span id="cve-visible-count">{total_cves}</span> shown)</h2>
+<div class="toolbar">
+  <div class="search-group">
+    <label for="cve-search"><strong>Filter security findings</strong></label>
+    <input id="cve-search" type="search" placeholder="Search CVE ID, package, ecosystem, or summary...">
+  </div>
+  <div class="filter-group" role="group" aria-label="Filter by severity">
+    <button type="button" class="filter-btn" data-sev="ALL" aria-pressed="true">All ({total_cves})</button>
+    <button type="button" class="filter-btn" data-sev="CRITICAL" aria-pressed="false">Critical ({crit})</button>
+    <button type="button" class="filter-btn" data-sev="HIGH" aria-pressed="false">High ({high})</button>
+    <button type="button" class="filter-btn" data-sev="MEDIUM" aria-pressed="false">Medium ({med})</button>
+    <button type="button" class="filter-btn" data-sev="LOW" aria-pressed="false">Low ({low})</button>
+    <button type="button" class="filter-btn" data-sev="KEV" aria-pressed="false">KEV ({kev})</button>
+  </div>
+</div>
+<p id="cve-filter-status" class="filter-status" role="status" aria-live="polite" aria-atomic="true">Showing {total_cves} of {total_cves} findings.</p>
+<div tabindex="0" role="region" aria-labelledby="cve-heading" class="table-wrapper">
+<table id="cve-table">
+<thead><tr><th scope="col">Severity</th><th scope="col">Advisory / CVE</th><th scope="col">Package</th><th scope="col">Version</th><th scope="col">Ecosystem</th><th scope="col">Summary</th></tr></thead>
+<tbody>
+"##,
+        total_cves = node.top_cves.len(),
+        crit = node.critical_cves,
+        high = node.high_cves,
+        med = node.medium_cves,
+        low = node.low_cves,
+        kev = node.kev_cves,
+    );
+
+    for f in &node.top_cves {
+        let sev_upper = f.severity.to_ascii_uppercase();
+        let sev_cls = match sev_upper.as_str() {
+            "CRITICAL" => "sev-critical",
+            "HIGH" => "sev-high",
+            "MEDIUM" => "sev-medium",
+            "LOW" => "sev-low",
+            _ => "st-unknown",
+        };
+        let kev_badge = if f.in_kev {
+            " <span class=\"badge st-kev\" title=\"CISA Known Exploited Vulnerability\">KEV</span>"
+        } else {
+            ""
+        };
+        let ai_badge = if f.ai_watchlist_match {
+            " <span class=\"badge st-ai\" title=\"Matches AI/MCP/supply-chain watchlist\">AI</span>"
+        } else {
+            ""
+        };
+        let escaped_id = escape_html(&f.cve_id);
+        let id_cell = match advisory_reference_url(&f.cve_id) {
+            Some(url) => format!(
+                "<a class=\"adv-link\" href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\"><code>{}</code></a>",
+                escape_html(&url),
+                escaped_id
+            ),
+            None => format!("<code>{escaped_id}</code>"),
+        };
+        let _ = writeln!(
+            html,
+            "<tr data-sev=\"{sev}\" data-kev=\"{kev_flag}\"><td class=\"nowrap\"><span class=\"badge {sev_cls}\">{sev}</span>{kev_badge}{ai_badge}</td><td class=\"nowrap\">{id_cell}</td><td><strong>{pkg}</strong></td><td class=\"nowrap\"><code>{ver}</code></td><td class=\"nowrap\">{eco}</td><td>{summary}</td></tr>",
+            sev = escape_html(&sev_upper),
+            kev_flag = if f.in_kev { "1" } else { "0" },
+            sev_cls = sev_cls,
+            kev_badge = kev_badge,
+            ai_badge = ai_badge,
+            id_cell = id_cell,
+            pkg = escape_html(&f.package_name),
+            ver = escape_html(&f.package_version),
+            eco = escape_html(&f.ecosystem),
+            summary = escape_html(&f.summary),
+        );
+    }
+
+    html.push_str(
+        "<tr id=\"cve-empty-row\" hidden><td colspan=\"6\" class=\"empty-cell\">No security findings match the active filter.</td></tr>\n\
+         </tbody></table></div></section></main></div>\n<script>",
+    );
+    html.push_str(REPORT_INLINE_SCRIPT);
+    html.push_str("</script>\n</body></html>");
 
     html
 }
@@ -991,13 +1478,9 @@ async fn hub_auth_middleware(
     let now = Instant::now();
 
     {
-        let limiter = auth.rate_limiter.lock().expect("hub auth limiter poisoned");
-        if let Some((start, count)) = limiter.get(&client_ip) {
-            if now.duration_since(*start) < AUTH_FAIL_WINDOW
-                && *count >= MAX_AUTH_FAILURES_PER_WINDOW
-            {
-                return Err(StatusCode::TOO_MANY_REQUESTS);
-            }
+        let mut limiter = auth.rate_limiter.lock().expect("hub auth limiter poisoned");
+        if limiter.is_throttled(client_ip, now) {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
         }
     }
 
@@ -1010,21 +1493,13 @@ async fn hub_auth_middleware(
     match provided {
         Some(token) if auth.verify(token) => {
             if let Ok(mut limiter) = auth.rate_limiter.lock() {
-                limiter.remove(&client_ip);
+                limiter.clear(client_ip);
             }
             Ok(next.run(req).await)
         }
         _ => {
             if let Ok(mut limiter) = auth.rate_limiter.lock() {
-                if limiter.len() >= MAX_TRACKED_IPS && !limiter.contains_key(&client_ip) {
-                    limiter.retain(|_, (s, _)| now.duration_since(*s) < AUTH_FAIL_WINDOW);
-                }
-                let entry = limiter.entry(client_ip).or_insert((now, 0));
-                if now.duration_since(entry.0) >= AUTH_FAIL_WINDOW {
-                    *entry = (now, 1);
-                } else {
-                    entry.1 = entry.1.saturating_add(1);
-                }
+                limiter.record_failure(client_ip, now);
             }
             Err(StatusCode::UNAUTHORIZED)
         }
@@ -1151,16 +1626,46 @@ mod tests {
         assert!(nodes_resp["nodes"][0]["uptime"].as_str().is_some());
         assert!(nodes_resp["nodes"][0]["ram_pair"].as_str().is_some());
 
-        let html = client
+        let report_resp = client
             .get(format!("http://{addr}/report"))
             .header("Authorization", "Bearer hub-read-token")
             .send()
             .await
-            .unwrap()
-            .text()
-            .await
             .unwrap();
-        assert!(html.contains("web-node-01"));
+        assert_eq!(report_resp.status(), StatusCode::OK);
+        assert_eq!(
+            report_resp
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .unwrap(),
+            "nosniff"
+        );
+        assert_eq!(
+            report_resp.headers().get(header::X_FRAME_OPTIONS).unwrap(),
+            "DENY"
+        );
+        assert_eq!(
+            report_resp.headers().get(header::REFERRER_POLICY).unwrap(),
+            "no-referrer"
+        );
+        assert_eq!(
+            report_resp.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        let csp = report_resp
+            .headers()
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(csp.contains(&csp_sha256_source(FLEET_OVERVIEW_SCRIPT)));
+        assert!(csp.contains(&csp_sha256_source(REPORT_INLINE_SCRIPT)));
+        assert!(!csp.contains("script-src 'unsafe-inline'"));
+
+        let html = report_resp.text().await.unwrap();
+        assert!(html.contains("/report/node/web-node-01"));
+        assert!(html.contains("class=\"cve-grid\""));
         assert!(html.contains("KEV 1"));
         assert!(
             html.contains("<a class=\"skip-link\" href=\"#main-content\">Skip to main content</a>")
@@ -1172,6 +1677,52 @@ mod tests {
         assert!(html.contains("id=\"fleet-autorefresh-toggle\""));
         assert!(html.contains("visibilitychange"));
         assert!(html.contains("contentvisibilityautostatechange"));
+
+        // 3b. Query per-node JSON and per-node full HTML detail report
+        let node_json: serde_json::Value = client
+            .get(format!("http://{addr}/api/v1/nodes/web-node-01"))
+            .header("Authorization", "Bearer hub-read-token")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(node_json["hostname"], "web-node-01");
+        assert_eq!(node_json["top_cves"][0]["cve_id"], "CVE-2024-38474");
+
+        let node_html = client
+            .get(format!("http://{addr}/report/node/web-node-01"))
+            .header("Authorization", "Bearer hub-read-token")
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(node_html.contains("Back to Fleet Dashboard"));
+        assert!(node_html.contains("CVE-2024-38474"));
+        assert!(node_html.contains("php 8.1 is EOL"));
+        assert!(node_html.contains("id=\"cve-search\""));
+
+        // 3c. Reject invalid hostname and out-of-window replay/future timestamps
+        let mut future_report = report.clone();
+        future_report.reported_at = Utc::now().timestamp() + 3_600;
+        assert!(push_node_report(&client, &good_cfg, &future_report)
+            .await
+            .is_err());
+
+        let mut old_report = report.clone();
+        old_report.reported_at = Utc::now().timestamp() - 200_000;
+        assert!(push_node_report(&client, &good_cfg, &old_report)
+            .await
+            .is_err());
+
+        let mut bad_host = report.clone();
+        bad_host.hostname = "../etc/passwd".to_string();
+        assert!(push_node_report(&client, &good_cfg, &bad_host)
+            .await
+            .is_err());
 
         // 4. Verify Fleet MCP tools/list exposes all 4 read-only fleet tools
         let mcp_url = format!("http://{addr}/mcp");
@@ -1236,5 +1787,16 @@ mod tests {
 
         ct.cancel();
         let _ = task.await;
+    }
+
+    #[test]
+    fn hub_rate_limiter_evicts_oldest_entry_when_full_of_fresh_ips() {
+        let mut limiter = HubRateLimiter::default();
+        let base = Instant::now();
+        for i in 0..(MAX_TRACKED_IPS + 50) {
+            let ip = IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + i as u32));
+            limiter.record_failure(ip, base + Duration::from_millis(i as u64));
+        }
+        assert_eq!(limiter.entries.len(), MAX_TRACKED_IPS);
     }
 }

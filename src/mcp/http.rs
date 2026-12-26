@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use axum::{
     extract::{ConnectInfo, Request, State},
-    http::{header, StatusCode},
+    http::{header, HeaderName, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{Html, Response},
     routing::get,
@@ -116,6 +116,28 @@ impl AuthRateLimiter {
     }
 }
 
+/// Shared Axum middleware attaching strict defensive security headers to every HTTP response.
+pub async fn security_headers_middleware(
+    State(csp): State<HeaderValue>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(HeaderName::from_static("content-security-policy"), csp);
+    resp
+}
+
 /// Build the Axum router serving `/mcp` (Streamable HTTP with Bearer auth),
 /// `/report` (live HTML report with Bearer auth), and `/healthz` (lightweight liveness probe).
 pub fn build_http_router(
@@ -133,6 +155,11 @@ pub fn build_http_router(
         );
 
     let auth_state = AuthState::new(&bearer_token);
+    let csp = HeaderValue::from_str(&format!(
+        "default-src 'none'; style-src 'unsafe-inline'; script-src {}; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        report::csp_sha256_source(report::REPORT_INLINE_SCRIPT)
+    ))
+    .expect("valid CSP header value");
 
     let protected_mcp = Router::new()
         .route_service("/mcp", mcp_service)
@@ -148,6 +175,10 @@ pub fn build_http_router(
     Router::new()
         .route("/healthz", get(|| async { StatusCode::OK }))
         .merge(protected_mcp)
+        .layer(middleware::from_fn_with_state(
+            csp,
+            security_headers_middleware,
+        ))
 }
 
 /// Start the Streamable HTTP MCP server bound to `bind_address` until `ct` is cancelled.
@@ -341,6 +372,33 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            throttled
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .unwrap(),
+            "nosniff"
+        );
+        assert_eq!(
+            throttled.headers().get(header::X_FRAME_OPTIONS).unwrap(),
+            "DENY"
+        );
+        assert_eq!(
+            throttled.headers().get(header::REFERRER_POLICY).unwrap(),
+            "no-referrer"
+        );
+        assert_eq!(
+            throttled.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        let csp = throttled
+            .headers()
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(csp.contains("script-src 'sha256-"));
+        assert!(!csp.contains("script-src 'unsafe-inline'"));
 
         ct.cancel();
         let _ = task.await;

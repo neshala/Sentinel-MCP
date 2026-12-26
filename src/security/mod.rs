@@ -63,6 +63,7 @@ impl SecurityScanner {
     pub fn new(config: Config, storage: Storage) -> Result<Self, reqwest::Error> {
         let client = Client::builder()
             .user_agent(concat!("sentinel-monitor/", env!("CARGO_PKG_VERSION")))
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         Ok(Self {
             config,

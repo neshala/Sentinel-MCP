@@ -1,12 +1,98 @@
 use std::fmt::Write;
 
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::logs::LogQueryResult;
 use crate::models::{
     format_memory_pair, format_uptime, AlertRecord, CveFinding, DatabaseCheckResult,
     EndpointCheckResult, EolCheckResult, EolStatus, SystemSnapshot,
 };
+
+/// Inline client-side script embedded in standalone and per-node HTML reports for CVE filtering.
+pub const REPORT_INLINE_SCRIPT: &str = r#"
+(() => {
+  const input = document.getElementById('cve-search');
+  const buttons = Array.from(document.querySelectorAll('.filter-btn'));
+  const rows = Array.from(document.querySelectorAll('#cve-table tbody tr[data-sev]'));
+  const emptyRow = document.getElementById('cve-empty-row');
+  const counter = document.getElementById('cve-visible-count');
+  const statusEl = document.getElementById('cve-filter-status');
+  if (!input || !rows.length) return;
+  let activeSev = 'ALL';
+  let statusTimer = null;
+
+  function announceStatus(shown) {
+    if (!statusEl) return;
+    if (shown === 0) {
+      statusEl.textContent = 'No security findings match the active filter.';
+    } else {
+      statusEl.textContent = `Showing ${shown} of ${rows.length} findings.`;
+    }
+  }
+
+  function applyFilter(immediateStatus) {
+    const q = input.value.trim().toLowerCase();
+    let shown = 0;
+    for (const row of rows) {
+      const sev = row.dataset.sev || '';
+      const isKev = row.dataset.kev === '1';
+      const sevOk = activeSev === 'ALL' || (activeSev === 'KEV' ? isKev : sev === activeSev);
+      const textOk = !q || row.textContent.toLowerCase().includes(q);
+      const visible = sevOk && textOk;
+      row.hidden = !visible;
+      if (visible) shown++;
+    }
+    if (emptyRow) emptyRow.hidden = shown !== 0;
+    if (counter) counter.textContent = String(shown);
+    if (statusTimer) clearTimeout(statusTimer);
+    if (immediateStatus) {
+      announceStatus(shown);
+    } else {
+      statusTimer = setTimeout(() => announceStatus(shown), 150);
+    }
+  }
+
+  input.addEventListener('input', () => applyFilter(false));
+  for (const btn of buttons) {
+    btn.addEventListener('click', () => {
+      activeSev = btn.dataset.sev || 'ALL';
+      for (const b of buttons) b.setAttribute('aria-pressed', String(b === btn));
+      applyFilter(true);
+    });
+  }
+})();
+"#;
+
+/// Compute a strict Content-Security-Policy `'sha256-...'` source token for an inline `<script>`.
+pub fn csp_sha256_source(script_body: &str) -> String {
+    let digest = Sha256::digest(script_body.as_bytes());
+    format!("'sha256-{}'", base64_encode(&digest))
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
 
 /// Complete point-in-time host, database, security, EOL, alert, and redacted log report.
 #[derive(Debug, Clone, Serialize)]
@@ -814,71 +900,14 @@ code {{
     html.push_str("</section>");
 
     // Minimal vanilla JS for instant CVE table search + severity filtering with debounced ARIA status updates
-    html.push_str(
-        r#"</main>
-</div>
-<script>
-(() => {
-  const input = document.getElementById('cve-search');
-  const buttons = Array.from(document.querySelectorAll('.filter-btn'));
-  const rows = Array.from(document.querySelectorAll('#cve-table tbody tr[data-sev]'));
-  const emptyRow = document.getElementById('cve-empty-row');
-  const counter = document.getElementById('cve-visible-count');
-  const statusEl = document.getElementById('cve-filter-status');
-  if (!input || !rows.length) return;
-  let activeSev = 'ALL';
-  let statusTimer = null;
-
-  function announceStatus(shown) {
-    if (!statusEl) return;
-    if (shown === 0) {
-      statusEl.textContent = 'No security findings match the active filter.';
-    } else {
-      statusEl.textContent = `Showing ${shown} of ${rows.length} findings.`;
-    }
-  }
-
-  function applyFilter(immediateStatus) {
-    const q = input.value.trim().toLowerCase();
-    let shown = 0;
-    for (const row of rows) {
-      const sev = row.dataset.sev || '';
-      const isKev = row.dataset.kev === '1';
-      const sevOk = activeSev === 'ALL' || (activeSev === 'KEV' ? isKev : sev === activeSev);
-      const textOk = !q || row.textContent.toLowerCase().includes(q);
-      const visible = sevOk && textOk;
-      row.hidden = !visible;
-      if (visible) shown++;
-    }
-    if (emptyRow) emptyRow.hidden = shown !== 0;
-    if (counter) counter.textContent = String(shown);
-    if (statusTimer) clearTimeout(statusTimer);
-    if (immediateStatus) {
-      announceStatus(shown);
-    } else {
-      statusTimer = setTimeout(() => announceStatus(shown), 150);
-    }
-  }
-
-  input.addEventListener('input', () => applyFilter(false));
-  for (const btn of buttons) {
-    btn.addEventListener('click', () => {
-      activeSev = btn.dataset.sev || 'ALL';
-      for (const b of buttons) b.setAttribute('aria-pressed', String(b === btn));
-      applyFilter(true);
-    });
-  }
-})();
-</script>
-</body>
-</html>
-"#,
-    );
+    html.push_str("</main>\n</div>\n<script>");
+    html.push_str(REPORT_INLINE_SCRIPT);
+    html.push_str("</script>\n</body>\n</html>\n");
 
     html
 }
 
-fn advisory_reference_url(id: &str) -> Option<String> {
+pub fn advisory_reference_url(id: &str) -> Option<String> {
     let trimmed = id.trim();
     if trimmed.starts_with("CVE-") {
         Some(format!("https://nvd.nist.gov/vuln/detail/{trimmed}"))

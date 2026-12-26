@@ -110,11 +110,21 @@ cmd_open() {
     local token out_file
     token="$(read_hub_token hub_bearer_token)"
     [ -n "$token" ] || die "Could not read hub_bearer_token from $HUB_SSH"
-    out_file="${1:-/tmp/sentinel-fleet-report.html}"
-
-    ssh "${SSH_OPTS[@]}" "$HUB_SSH" \
-        "curl -fsS -H 'Authorization: Bearer ${token}' 'http://${HUB_BIND}/report'" > "$out_file"
-    chmod 600 "$out_file"
+    if [ -n "${1:-}" ]; then
+        out_file="$1"
+        if [ -L "$out_file" ]; then
+            die "Refusing to write to symlink: $out_file"
+        fi
+        (
+            umask 077
+            ssh "${SSH_OPTS[@]}" "$HUB_SSH" \
+                "curl -fsS -H 'Authorization: Bearer ${token}' 'http://${HUB_BIND}/report'" > "$out_file"
+        )
+    else
+        out_file="$(umask 077 && mktemp -t sentinel-fleet-report.XXXXXX.html)"
+        ssh "${SSH_OPTS[@]}" "$HUB_SSH" \
+            "curl -fsS -H 'Authorization: Bearer ${token}' 'http://${HUB_BIND}/report'" > "$out_file"
+    fi
     echo "Saved static Fleet HTML snapshot to $out_file"
     open_browser "$out_file"
 }
@@ -169,7 +179,19 @@ import urllib.request
 TOKEN = os.environ["SENTINEL_HUB_TOKEN"]
 UPSTREAM = os.environ["SENTINEL_UPSTREAM"]
 PORT = int(os.environ["SENTINEL_WEB_PORT"])
-ALLOWED_PATHS = {"/", "/report", "/api/v1/nodes", "/healthz"}
+ALLOWED_EXACT = {"/", "/report", "/api/v1/nodes", "/healthz"}
+ALLOWED_PREFIXES = ("/report/node/", "/api/v1/nodes/")
+
+def is_allowed_path(path: str) -> bool:
+    if path in ALLOWED_EXACT:
+        return True
+    if ".." in path or "\\" in path:
+        return False
+    for prefix in ALLOWED_PREFIXES:
+        if path.startswith(prefix):
+            tail = path[len(prefix):]
+            return bool(tail) and "/" not in tail
+    return False
 
 FALLBACK_AUTOREFRESH = """
 <script>
@@ -215,7 +237,7 @@ class LoopbackProxy(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split("?", 1)[0]
-        if path not in ALLOWED_PATHS:
+        if not is_allowed_path(path):
             self.send_error(404, "Not Found")
             return
         if path == "/":
@@ -283,9 +305,23 @@ cmd_hub_action() {
     esac
 }
 
+resolve_release_tag() {
+    if [ -n "${SENTINEL_VERSION:-}" ]; then
+        echo "$SENTINEL_VERSION"
+        return
+    fi
+    local tag
+    tag="$(curl -fsSL "https://api.github.com/repos/neshala/sentinel-monitor/releases/latest" \
+        | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+        | head -n 1)"
+    [ -n "$tag" ] || die "Could not determine latest release tag from GitHub API (set SENTINEL_VERSION=vX.Y.Z)."
+    echo "$tag"
+}
+
 remote_agent_action() {
     local host="$1"
     local action="$2"
+    local ref="${3:-}"
     printf '[%-16s] %s ... ' "$host" "$action"
     if ssh "${SSH_OPTS[@]}" "$host" "
         set -e
@@ -317,7 +353,7 @@ remote_agent_action() {
                 fi
                 ;;
             upgrade)
-                curl -fsSL https://raw.githubusercontent.com/neshala/sentinel-monitor/main/scripts/install.sh | sh >/dev/null
+                SENTINEL_VERSION='${ref}' curl -fsSL \"https://raw.githubusercontent.com/neshala/sentinel-monitor/${ref}/scripts/install.sh\" | SENTINEL_VERSION='${ref}' sh >/dev/null
                 if [ \"\$has_sd\" -eq 1 ]; then
                     systemctl --user restart sentinel-monitor
                 else
@@ -347,17 +383,18 @@ cmd_onboard() {
     require_hub
     local host="${1:-}"
     [ -n "$host" ] || die "Usage: $0 onboard <ssh-host>"
-    local ingest_tok hmac_sec
+    local ingest_tok hmac_sec ref
     ingest_tok="$(read_hub_token hub_ingest_token)"
     hmac_sec="$(read_hub_token hub_hmac_secret)"
     [ -n "$ingest_tok" ] || die "Could not read hub_ingest_token from $HUB_SSH"
+    ref="$(resolve_release_tag)"
 
-    echo "Onboarding $host -> Hub http://${HUB_BIND}/api/v1/ingest ..."
+    echo "Onboarding $host (${ref}) -> Hub http://${HUB_BIND}/api/v1/ingest ..."
     ssh "${SSH_OPTS[@]}" "$host" "
         set -eu
         curl -fsS --max-time 4 http://${HUB_BIND}/healthz >/dev/null || { echo 'Cannot reach Hub at http://${HUB_BIND}/healthz' >&2; exit 1; }
         if [ ! -x \"\$HOME/.local/bin/sentinel-monitor\" ]; then
-            curl -fsSL https://raw.githubusercontent.com/neshala/sentinel-monitor/main/scripts/install.sh | sh
+            curl -fsSL \"https://raw.githubusercontent.com/neshala/sentinel-monitor/${ref}/scripts/install.sh\" | SENTINEL_VERSION='${ref}' sh
         fi
         CFG_DIR=\"\$HOME/.config/sentinel-monitor\"
         DATA_DIR=\"\$HOME/.local/share/sentinel-monitor\"
@@ -404,7 +441,7 @@ EOF
         if systemctl --user status >/dev/null 2>&1; then
             mkdir -p \"\$HOME/.config/systemd/user\"
             if [ ! -f \"\$HOME/.config/systemd/user/sentinel-monitor.service\" ]; then
-                curl -fsSL https://raw.githubusercontent.com/neshala/sentinel-monitor/main/deploy/sentinel-monitor.service -o \"\$HOME/.config/systemd/user/sentinel-monitor.service\"
+                curl -fsSL \"https://raw.githubusercontent.com/neshala/sentinel-monitor/${ref}/deploy/sentinel-monitor.service\" -o \"\$HOME/.config/systemd/user/sentinel-monitor.service\"
             fi
             sed -i \"s|%h|\$HOME|g\" \"\$HOME/.config/systemd/user/sentinel-monitor.service\"
             systemctl --user daemon-reload
@@ -468,9 +505,15 @@ case "$cmd" in
         done < <(resolve_targets "$@")
         cmd_hub_action stop
         ;;
-    start|stop|restart|upgrade)
+    start|stop|restart)
         while IFS= read -r host; do
             remote_agent_action "$host" "$cmd"
+        done < <(resolve_targets "$@")
+        ;;
+    upgrade)
+        tag="$(resolve_release_tag)"
+        while IFS= read -r host; do
+            remote_agent_action "$host" upgrade "$tag"
         done < <(resolve_targets "$@")
         ;;
     onboard) cmd_onboard "$@" ;;

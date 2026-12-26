@@ -19,11 +19,21 @@ db-01.example.com  ansible_user=deploy
 ansible-playbook -i inventory.ini deploy/ansible/playbook.yml
 ```
 
-3. Optional: connect every agent to your central `sentinel-monitor hub`:
+3. Optional: connect every agent to your central `sentinel-monitor hub`. Store Hub secrets in an encrypted **Ansible Vault** file (or pass them via environment variables) rather than plaintext `-e` CLI flags so tokens never appear in shell history or process listings:
 
 ```bash
+# Example using Ansible Vault vars file (recommended):
 ansible-playbook -i inventory.ini deploy/ansible/playbook.yml \
-  -e sentinel_hub_url="https://hub.example.com:8790/api/v1/ingest" \
-  -e sentinel_hub_token="YOUR_INGEST_TOKEN" \
-  -e sentinel_hub_hmac_secret="YOUR_HMAC_SECRET"
+  --ask-vault-pass -e @fleet-secrets.vault.yml
+
+# Or via environment variables (no secrets in argv):
+export SENTINEL_HUB_URL="https://hub.example.com:8790/api/v1/ingest"
+export SENTINEL_HUB_TOKEN="..."
+export SENTINEL_HUB_HMAC_SECRET="..."
+ansible-playbook -i inventory.ini deploy/ansible/playbook.yml \
+  -e 'sentinel_hub_url={{ lookup("env", "SENTINEL_HUB_URL") }}' \
+  -e 'sentinel_hub_token={{ lookup("env", "SENTINEL_HUB_TOKEN") }}' \
+  -e 'sentinel_hub_hmac_secret={{ lookup("env", "SENTINEL_HUB_HMAC_SECRET") }}'
 ```
+
+The playbook pins `install.sh` to `sentinel_version` (default `v0.5.2`), writes `config.toml` with mode `0600`, and sets `no_log: true` on tasks handling Hub credentials.

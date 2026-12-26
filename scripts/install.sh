@@ -84,8 +84,12 @@ echo "Verifying SHA-256 checksum..."
             exit 1
         fi
         echo "${ARCHIVE}: OK"
+    elif [ "${SENTINEL_ALLOW_UNVERIFIED:-0}" = "1" ]; then
+        echo "Warning: neither sha256sum nor shasum found; proceeding because SENTINEL_ALLOW_UNVERIFIED=1 is set." >&2
     else
-        echo "Warning: neither sha256sum nor shasum found; skipping checksum verification." >&2
+        echo "Error: neither sha256sum nor shasum found in PATH; refusing unverified install." >&2
+        echo "Install coreutils/shasum, or set SENTINEL_ALLOW_UNVERIFIED=1 to override explicitly." >&2
+        exit 1
     fi
 )
 

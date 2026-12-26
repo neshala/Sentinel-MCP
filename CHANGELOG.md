@@ -2,6 +2,23 @@
 
 All notable changes to Sentinel-Monitor are documented in this file.
 
+## [0.5.2] - 2026-12-26
+
+### Added
+- **Clickable Per-Host Fleet Reports (`GET /report/node/{hostname}` & `GET /api/v1/nodes/{hostname}`):** Click any hostname in the Fleet Dashboard to open a full, interactive, WCAG 2.2 AA per-host report with KPI cards, endpoints/TLS status, database health, EOL/outdated runtimes, and filterable CVE & CISA KEV tables with direct advisory links.
+- **Zero-Overhead Live Fleet Auto-Refresh:** Fleet HTML Dashboard automatically refreshes every 30 seconds via `GET /api/v1/nodes` without page flicker, pausing automatically when the tab is hidden (`document.hidden`) or off-screen (`contentvisibilityautostatechange`), with manual **Refresh now** and **Auto-refresh: ON/PAUSED** controls.
+- **Generic Non-Root Fleet Control Helper (`scripts/sentinel-fleet.sh`):** Manage a multi-server Hub and agent fleet over SSH (`status`, `web` live loopback dashboard proxy, `open`, `tunnel`, `all-start`, `all-stop`, `start`/`stop`/`restart`, `upgrade`, `onboard`) using external `~/.config/sentinel-fleet.env` with zero secrets in git.
+
+### Improved
+- **Aligned `CRIT / HIGH / KEV` Columns:** Fixed-width tabular CSS grid slots align Critical, High, and KEV badges vertically across every server row on the Fleet Dashboard.
+- **Accurate Startup CPU Metrics:** Delayed the initial background security scan by 3 seconds on daemon startup so the first CPU measurement is no longer skewed by startup `rpm`/`dnf`/runtime inventory subprocesses.
+
+### Security
+- **Verified Local NFS SQLite Fallback & Private Sidecars:** Prefer `$XDG_RUNTIME_DIR` or `lstat`-verified `0700` owner-only local fallback directories, pre-create SQLite `.db` files with `0600` + `O_NOFOLLOW`, enforce `0600` on `-wal`/`-shm` sidecars, and eliminate `0644` TOCTOU windows when writing HTML/JSON reports.
+- **Strict HTTP Security Headers & Hash-Pinned CSP:** Added `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, and SHA-256 script-hash `Content-Security-Policy` middleware across both agent HTTP MCP and Fleet Hub routers.
+- **Fleet Hub Rate-Limiter Eviction & Anti-Replay Ingest:** Bounded Hub failed-auth rate limiter with oldest-entry eviction under fresh-IP floods; validated hostnames, enforced timestamp freshness windows, capped total tracked nodes (`MAX_FLEET_NODES`), and switched `upsert_fleet_node` to monotonic `last_seen_at` ordering.
+- **Redirect, Installer & Ansible Hardening:** Disabled HTTP redirects (`Policy::none()`) on `SecurityScanner` to prevent NVD `apiKey` leakage; made `scripts/install.sh` fail closed when checksum tools are absent; pinned Ansible `install.sh` downloads to version tags with `no_log: true` and `mode: "0600"`; and hardened `scripts/sentinel-fleet.sh` with `umask 077` + `mktemp` and pinned release tags.
+
 ## [0.5.1] - 2026-12-26
 
 ### Added
