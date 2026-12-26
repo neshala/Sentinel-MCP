@@ -11,7 +11,7 @@ use tracing::warn;
 
 use crate::models::{
     AlertRecord, CveFinding, DatabaseCheckResult, EndpointCheckResult, EolCheckResult,
-    FleetAlertEvent, FleetNodeReport, SystemSnapshot,
+    FleetAlertEvent, FleetNodeReport, FleetNodeSummary, ListeningPort, SystemSnapshot,
 };
 
 const READ_POOL_SIZE: usize = 3;
@@ -238,6 +238,25 @@ impl Storage {
             top_memory_processes: serde_json::from_str(&top_mem_json)?,
             listening_ports: serde_json::from_str(&ports_json)?,
         }))
+    }
+
+    /// Fetch only the latest listening ports JSON column, skipping disk/process deserialization.
+    pub fn latest_listening_ports(&self) -> Result<Option<Vec<ListeningPort>>, StorageError> {
+        let raw: Option<String> = self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(
+                r#"
+                SELECT listening_ports_json
+                FROM system_snapshots
+                ORDER BY recorded_at DESC, id DESC
+                LIMIT 1
+                "#,
+            )?;
+            Ok(stmt.query_row([], |r| r.get::<_, String>(0)).optional()?)
+        })?;
+        match raw {
+            Some(json_str) => Ok(Some(serde_json::from_str(&json_str)?)),
+            None => Ok(None),
+        }
     }
 
     /// Store a batch of endpoint check outcomes collected at `recorded_at`.
@@ -986,6 +1005,44 @@ impl Storage {
         })
     }
 
+    /// List lightweight per-node health/security counters without deserializing full `payload_json`.
+    pub fn list_fleet_node_summaries(&self) -> Result<Vec<FleetNodeSummary>, StorageError> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(
+                r#"
+                SELECT
+                    hostname,
+                    last_seen_at,
+                    COALESCE(CAST(json_extract(payload_json, '$.endpoints_unhealthy') AS INTEGER), 0),
+                    COALESCE(CAST(json_extract(payload_json, '$.databases_unhealthy') AS INTEGER), 0),
+                    COALESCE(CAST(json_extract(payload_json, '$.critical_cves') AS INTEGER), 0),
+                    COALESCE(CAST(json_extract(payload_json, '$.high_cves') AS INTEGER), 0),
+                    COALESCE(CAST(json_extract(payload_json, '$.kev_cves') AS INTEGER), 0),
+                    COALESCE(CAST(json_extract(payload_json, '$.eol_issues') AS INTEGER), 0)
+                FROM fleet_nodes
+                ORDER BY hostname ASC
+                "#,
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(FleetNodeSummary {
+                    hostname: r.get(0)?,
+                    reported_at: r.get(1)?,
+                    endpoints_unhealthy: r.get::<_, i64>(2)?.max(0) as usize,
+                    databases_unhealthy: r.get::<_, i64>(3)?.max(0) as usize,
+                    critical_cves: r.get::<_, i64>(4)?.max(0) as usize,
+                    high_cves: r.get::<_, i64>(5)?.max(0) as usize,
+                    kev_cves: r.get::<_, i64>(6)?.max(0) as usize,
+                    eol_issues: r.get::<_, i64>(7)?.max(0) as usize,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
     /// List all fleet nodes known to this Hub ordered by hostname.
     pub fn list_fleet_nodes(&self) -> Result<Vec<FleetNodeReport>, StorageError> {
         let payloads: Vec<String> = self.with_reader(|conn| {
@@ -1722,5 +1779,12 @@ mod tests {
         let stored = storage.get_fleet_node("node-a").unwrap().unwrap();
         assert_eq!(stored.reported_at, 2_000);
         assert!((stored.cpu_usage_percent - 12.0).abs() < 0.01);
+
+        let summaries = storage.list_fleet_node_summaries().unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].hostname, "node-a");
+        assert_eq!(summaries[0].reported_at, 2_000);
+        assert_eq!(summaries[0].critical_cves, 1);
+        assert_eq!(summaries[0].high_cves, 2);
     }
 }

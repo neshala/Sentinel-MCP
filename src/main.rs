@@ -480,6 +480,7 @@ async fn cmd_run(path: &Path) -> Result<()> {
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(poll_interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut last_pruned: Option<std::time::Instant> = None;
 
             loop {
                 tokio::select! {
@@ -487,6 +488,12 @@ async fn cmd_run(path: &Path) -> Result<()> {
                     _ = ticker.tick() => {
                         let (snapshot, endpoint_results, db_results) = collector.collect_once().await;
                         let ts = snapshot.recorded_at;
+                        let should_prune = last_pruned
+                            .map(|prev| prev.elapsed() >= Duration::from_secs(3600))
+                            .unwrap_or(true);
+                        if should_prune {
+                            last_pruned = Some(std::time::Instant::now());
+                        }
                         let cutoff = Utc::now().timestamp().saturating_sub(retention_secs);
 
                         let storage_bg = storage_loop.clone();
@@ -506,8 +513,10 @@ async fn cmd_run(path: &Path) -> Result<()> {
                             if let Err(err) = storage_bg.insert_database_checks(ts, &db_bg) {
                                 error!(error = %err, "failed to persist database checks");
                             }
-                            if let Err(err) = storage_bg.prune_before(cutoff) {
-                                warn!(error = %err, "failed to prune expired records");
+                            if should_prune {
+                                if let Err(err) = storage_bg.prune_before(cutoff) {
+                                    warn!(error = %err, "failed to prune expired records");
+                                }
                             }
 
                             let mut tracker = tracker_bg.lock().expect("log tracker poisoned");

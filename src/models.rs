@@ -293,6 +293,19 @@ pub struct FleetNodeReport {
     pub databases: Vec<DatabaseCheckResult>,
 }
 
+/// Lightweight fleet node counter summary fetched without deserializing full CVE/EOL JSON payloads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FleetNodeSummary {
+    pub hostname: String,
+    pub reported_at: i64,
+    pub endpoints_unhealthy: usize,
+    pub databases_unhealthy: usize,
+    pub critical_cves: usize,
+    pub high_cves: usize,
+    pub kev_cves: usize,
+    pub eol_issues: usize,
+}
+
 /// Persisted fleet-level change or alert event generated on a central Hub (e.g. new KEV/CVE/EOL/outage).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FleetAlertEvent {

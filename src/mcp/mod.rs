@@ -206,8 +206,8 @@ impl SentinelMcpServer {
     )]
     async fn get_open_ports(&self) -> CallToolResult {
         let storage = self.storage.clone();
-        let ports = tokio::task::spawn_blocking(move || match storage.latest_snapshot() {
-            Ok(Some(snap)) => snap.listening_ports,
+        let ports = tokio::task::spawn_blocking(move || match storage.latest_listening_ports() {
+            Ok(Some(ports)) => ports,
             _ => proc_net::collect_listening_ports(),
         })
         .await

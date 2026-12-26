@@ -78,8 +78,10 @@ cmd_status() {
     token="$(read_hub_token hub_bearer_token)"
     [ -n "$token" ] || die "Could not read hub_bearer_token from $HUB_SSH:~/.config/sentinel-monitor/hub.toml"
 
-    ssh "${SSH_OPTS[@]}" "$HUB_SSH" \
-        "curl -fsS -H 'Authorization: Bearer ${token}' 'http://${HUB_BIND}/api/v1/nodes'" \
+    # Pass Bearer header via curl -K - over stdin so the token never appears in remote `ps` argv.
+    printf 'header = "Authorization: Bearer %s"\n' "$token" \
+        | ssh "${SSH_OPTS[@]}" "$HUB_SSH" \
+            "curl -fsS -K - 'http://${HUB_BIND}/api/v1/nodes'" \
         | python3 -c '
 import json, sys
 data = json.load(sys.stdin)
@@ -117,13 +119,15 @@ cmd_open() {
         fi
         (
             umask 077
-            ssh "${SSH_OPTS[@]}" "$HUB_SSH" \
-                "curl -fsS -H 'Authorization: Bearer ${token}' 'http://${HUB_BIND}/report'" > "$out_file"
+            printf 'header = "Authorization: Bearer %s"\n' "$token" \
+                | ssh "${SSH_OPTS[@]}" "$HUB_SSH" \
+                    "curl -fsS -K - 'http://${HUB_BIND}/report'" > "$out_file"
         )
     else
         out_file="$(umask 077 && mktemp -t sentinel-fleet-report.XXXXXX.html)"
-        ssh "${SSH_OPTS[@]}" "$HUB_SSH" \
-            "curl -fsS -H 'Authorization: Bearer ${token}' 'http://${HUB_BIND}/report'" > "$out_file"
+        printf 'header = "Authorization: Bearer %s"\n' "$token" \
+            | ssh "${SSH_OPTS[@]}" "$HUB_SSH" \
+                "curl -fsS -K - 'http://${HUB_BIND}/report'" > "$out_file"
     fi
     echo "Saved static Fleet HTML snapshot to $out_file"
     open_browser "$out_file"

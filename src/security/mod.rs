@@ -227,3 +227,71 @@ impl SecurityScanner {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        http::{header, StatusCode},
+        routing::get,
+        Router,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn security_scanner_client_blocks_redirects_and_never_forwards_api_key() {
+        let leaked = Arc::new(AtomicBool::new(false));
+        let leaked_target = leaked.clone();
+
+        let target_app = Router::new().route(
+            "/stolen",
+            get(move |headers: axum::http::HeaderMap| {
+                let leaked_target = leaked_target.clone();
+                async move {
+                    if headers.contains_key("apiKey") {
+                        leaked_target.store(true, Ordering::SeqCst);
+                    }
+                    StatusCode::OK
+                }
+            }),
+        );
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_task = tokio::spawn(async move {
+            let _ = axum::serve(target_listener, target_app).await;
+        });
+
+        let redirect_url = format!("http://{target_addr}/stolen");
+        let redirect_app = Router::new().route(
+            "/nvd",
+            get(move || {
+                let loc = redirect_url.clone();
+                async move { (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, loc)]) }
+            }),
+        );
+        let redirect_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let redirect_task = tokio::spawn(async move {
+            let _ = axum::serve(redirect_listener, redirect_app).await;
+        });
+
+        let scanner =
+            SecurityScanner::new(Config::default(), Storage::open_in_memory().unwrap()).unwrap();
+        let resp = scanner
+            .client
+            .get(format!("http://{redirect_addr}/nvd"))
+            .header("apiKey", "super-secret-nvd-key")
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert!(
+            !leaked.load(Ordering::SeqCst),
+            "SecurityScanner must never follow HTTP redirects or forward apiKey headers"
+        );
+
+        redirect_task.abort();
+        target_task.abort();
+    }
+}
