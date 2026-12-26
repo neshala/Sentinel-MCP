@@ -4,7 +4,7 @@
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/neshala/sentinel-monitor/main/scripts/install.sh | sh
-#   SENTINEL_VERSION=v0.4.1 curl -fsSL https://raw.githubusercontent.com/neshala/sentinel-monitor/main/scripts/install.sh | sh
+#   SENTINEL_VERSION=v0.4.2 curl -fsSL https://raw.githubusercontent.com/neshala/sentinel-monitor/main/scripts/install.sh | sh
 
 set -eu
 

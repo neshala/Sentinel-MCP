@@ -2,6 +2,30 @@
 
 All notable changes to Sentinel-Monitor are documented in this file.
 
+## [0.4.2] - 2026-12-26
+
+### Security
+- Redact full multi-line log buffers before splitting or applying caller filters (eliminating secret-extraction boolean oracles and multi-line/truncated PEM key leaks).
+- Open log files with Unix `O_NOFOLLOW`, regular-file verification, and bounded `Read::take` reads to prevent symlink disclosure.
+- Enforce caller regex length and DFA/size limits in `query_logs` and execute log queries off Tokio worker threads via `spawn_blocking`.
+- Disable outbound HTTP redirects (`Policy::none()`) on alert channels and endpoint probes, and sanitize `reqwest::Error` with `without_url()` so Telegram bot tokens and webhook secrets never leak to logs.
+- Replace Bearer token verification with fixed-length constant-time HMAC-SHA256 digest checks and bounded per-IP failed-auth rate limiting (`429 Too Many Requests`).
+- Harden `validate_readonly_sql` against MySQL `#` comments and side-effecting SQL functions, and enforce read-only sessions (`SET SESSION TRANSACTION READ ONLY;` / `PGOPTIONS="-c default_transaction_read_only=on"`).
+- Restrict permissions on SQLite databases, generated reports (`0600`), newly created parent directories (`0700`), and systemd service (`UMask=0077`).
+- Pin all GitHub Actions in `ci.yml` and `release.yml` to 40-character commit SHAs with minimal `contents: read` top-level permissions and `persist-credentials: false`.
+
+### Performance
+- Add a 3-connection read-only SQLite pool with `busy_timeout`, offload DB and collector I/O via `spawn_blocking`, and move JSON serialization outside lock guards.
+- Add composite `(name, id DESC)` indexes with recursive CTE loose index scans, SQL `WHERE` pushdown for CVE queries, and transactional batch alert cooldown/history operations.
+- Parallelize security scan stages (`tokio::join!`) and OSV/EOL HTTP fetches (`JoinSet` + `Semaphore`), merge MySQL size lookup, cache DB binary paths, and run custom SQL checks concurrently.
+- Optimize `/proc/net` parsing to skip non-listening sockets before hex decoding with lazy `/proc/<pid>/comm` reads, use minimal `sysinfo` process refresh specifics with bounded `statvfs` timeouts, and pre-filter redaction rules with `RegexSet` + `Cow::Borrowed`.
+
+### Accessibility & UX
+- Resolve all WCAG 2.2 AA findings in standalone HTML reports (4.5:1+ badge/active-button contrast, skip link, `<nav>`/`<main>` landmarks, keyboard-scrollable `.log-box`, visible search `<label>`, ARIA live filter status, and >= 3:1 control borders + `:focus-visible` outlines).
+- Auto-trigger an initial background CVE & EOL scan in `sentinel-monitor tui` on fresh installs with clear in-tab loading indicators.
+- Auto-detect common user-space runtimes by default (`auto_detect_runtimes = true`), add `dnf`/`yum updateinfo` fallback for EL7/EL8/CentOS, and comment out `hostname` in `config.example.toml` so OS hostname is detected automatically.
+- Format uptime with years (e.g. `3y 287d 22h 26m`) and memory with `GiB`/`TiB` across TUI, HTML reports, and CLI `status`.
+
 ## [0.4.1] - 2026-12-26
 
 ### Changed

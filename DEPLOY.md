@@ -7,7 +7,7 @@ Sentinel-Monitor is packaged as a **fully static musl Linux binary** with zero e
 Pick the archive matching your server architecture (`x86_64-unknown-linux-musl` or `aarch64-unknown-linux-musl`) from [GitHub Releases](https://github.com/neshala/sentinel-monitor/releases):
 
 ```bash
-VERSION="v0.4.1"
+VERSION="v0.4.2"
 TARGET="x86_64-unknown-linux-musl"
 
 mkdir -p ~/.local/bin ~/.config/sentinel-monitor ~/.local/share/sentinel-monitor
