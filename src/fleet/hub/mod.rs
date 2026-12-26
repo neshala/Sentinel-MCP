@@ -4,7 +4,7 @@ mod html;
 pub use html::{render_fleet_html, render_fleet_node_html};
 
 use events::detect_fleet_events;
-use html::FLEET_OVERVIEW_SCRIPT;
+use html::{FLEET_OVERVIEW_SCRIPT, NODE_REPORT_SCRIPT, THEME_INIT_SCRIPT};
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -41,7 +41,7 @@ use uuid::Uuid;
 use crate::alerts::channels::compute_hmac_signature;
 use crate::mcp::http::security_headers_middleware;
 use crate::models::{format_memory_pair, format_uptime, FleetNodeReport};
-use crate::report::{csp_sha256_source, REPORT_INLINE_SCRIPT};
+use crate::report::csp_sha256_source;
 use crate::storage::Storage;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -501,9 +501,10 @@ pub fn build_hub_router(
         ));
 
     let csp = HeaderValue::from_str(&format!(
-        "default-src 'none'; style-src 'unsafe-inline'; script-src {} {}; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        "default-src 'none'; style-src 'unsafe-inline'; script-src {} {} {}; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        csp_sha256_source(THEME_INIT_SCRIPT),
         csp_sha256_source(FLEET_OVERVIEW_SCRIPT),
-        csp_sha256_source(REPORT_INLINE_SCRIPT),
+        csp_sha256_source(NODE_REPORT_SCRIPT),
     ))
     .expect("valid Hub CSP header value");
 
@@ -994,8 +995,9 @@ mod tests {
             .to_str()
             .unwrap()
             .to_string();
+        assert!(csp.contains(&csp_sha256_source(THEME_INIT_SCRIPT)));
         assert!(csp.contains(&csp_sha256_source(FLEET_OVERVIEW_SCRIPT)));
-        assert!(csp.contains(&csp_sha256_source(REPORT_INLINE_SCRIPT)));
+        assert!(csp.contains(&csp_sha256_source(NODE_REPORT_SCRIPT)));
         assert!(!csp.contains("script-src 'unsafe-inline'"));
 
         let html = report_resp.text().await.unwrap();
@@ -1127,7 +1129,8 @@ mod tests {
             .to_str()
             .unwrap()
             .to_string();
-        assert!(node_csp.contains(&csp_sha256_source(REPORT_INLINE_SCRIPT)));
+        assert!(node_csp.contains(&csp_sha256_source(THEME_INIT_SCRIPT)));
+        assert!(node_csp.contains(&csp_sha256_source(NODE_REPORT_SCRIPT)));
         assert!(!node_csp.contains("script-src 'unsafe-inline'"));
 
         let node_html = node_html_resp.text().await.unwrap();
@@ -1135,6 +1138,14 @@ mod tests {
         assert!(node_html.contains("CVE-2024-38474"));
         assert!(node_html.contains("php 8.1 is EOL"));
         assert!(node_html.contains("id=\"cve-search\""));
+        assert!(node_html.contains("data-theme=\"dark\""));
+        // Verify Security Findings & CVEs appear BEFORE OS & Runtime EOL on the node detail page
+        let cve_pos = node_html.find("id=\"cve-heading\"").unwrap();
+        let eol_pos = node_html.find("id=\"eol-heading\"").unwrap();
+        assert!(
+            cve_pos < eol_pos,
+            "Security Findings & CVEs section must appear above OS & Runtime EOL"
+        );
 
         // 3c. Reject invalid hostname and out-of-window replay/future timestamps
         let mut future_report = report.clone();

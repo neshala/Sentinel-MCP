@@ -170,21 +170,47 @@ cmd_web() {
         open_browser "$url"
     ) &
 
+    local self_path
+    self_path="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+
     SENTINEL_HUB_TOKEN="$token" \
     SENTINEL_UPSTREAM="http://127.0.0.1:${LOCAL_PORT}" \
     SENTINEL_WEB_PORT="$WEB_PORT" \
+    SENTINEL_HUB_SSH="$HUB_SSH" \
+    SENTINEL_FLEET_HOSTS="$FLEET_HOSTS" \
+    SENTINEL_FLEET_SCRIPT="$self_path" \
     python3 - <<'PY'
+import hmac
 import http.server
+import json
 import os
+import re
+import secrets
 import socketserver
+import subprocess
 import urllib.error
 import urllib.request
 
 TOKEN = os.environ["SENTINEL_HUB_TOKEN"]
 UPSTREAM = os.environ["SENTINEL_UPSTREAM"]
 PORT = int(os.environ["SENTINEL_WEB_PORT"])
+HUB_SSH = os.environ.get("SENTINEL_HUB_SSH", "")
+FLEET_HOSTS = [h for h in os.environ.get("SENTINEL_FLEET_HOSTS", "").split() if h]
+SCRIPT_PATH = os.environ["SENTINEL_FLEET_SCRIPT"]
+CSRF_TOKEN = secrets.token_hex(32)
+
 ALLOWED_EXACT = {"/", "/report", "/api/v1/nodes", "/api/v1/alerts", "/healthz"}
 ALLOWED_PREFIXES = ("/report/node/", "/api/v1/nodes/")
+ALLOWED_ACTIONS = {"all-start", "all-stop", "restart", "start", "stop", "hub-status", "onboard"}
+HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+ALLOWED_ORIGINS = {f"http://127.0.0.1:{PORT}", f"http://localhost:{PORT}"}
+PASSTHROUGH_HEADERS = (
+    "Content-Security-Policy",
+    "X-Content-Type-Options",
+    "X-Frame-Options",
+    "Referrer-Policy",
+)
+
 
 def is_allowed_path(path: str) -> bool:
     if path in ALLOWED_EXACT:
@@ -196,6 +222,7 @@ def is_allowed_path(path: str) -> bool:
             tail = path[len(prefix):]
             return bool(tail) and "/" not in tail
     return False
+
 
 FALLBACK_AUTOREFRESH = """
 <script>
@@ -239,8 +266,43 @@ class LoopbackProxy(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         return
 
+    def _send_json(self, code: int, payload: dict):
+        raw = json.dumps(payload).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _check_loopback_origin(self) -> bool:
+        origin = self.headers.get("Origin")
+        if origin and origin not in ALLOWED_ORIGINS:
+            return False
+        host = self.headers.get("Host", "")
+        if host and host not in {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}:
+            return False
+        return True
+
     def do_GET(self):
         path = self.path.split("?", 1)[0]
+        if path == "/local/control/meta":
+            if not self._check_loopback_origin():
+                self.send_error(403, "Forbidden")
+                return
+            self._send_json(
+                200,
+                {
+                    "enabled": True,
+                    "hub_ssh": HUB_SSH,
+                    "hosts": FLEET_HOSTS,
+                    "csrf_token": CSRF_TOKEN,
+                },
+            )
+            return
+
         if not is_allowed_path(path):
             self.send_error(404, "Not Found")
             return
@@ -263,6 +325,10 @@ class LoopbackProxy(http.server.BaseHTTPRequestHandler):
                 self.send_response(resp.status)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Cache-Control", "no-store")
+                for hdr in PASSTHROUGH_HEADERS:
+                    val = resp.headers.get(hdr)
+                    if val:
+                        self.send_header(hdr, val)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -270,6 +336,98 @@ class LoopbackProxy(http.server.BaseHTTPRequestHandler):
             self.send_error(err.code, str(err.reason))
         except Exception:
             self.send_error(502, "Bad Gateway")
+
+    def do_POST(self):
+        path = self.path.split("?", 1)[0]
+        if path != "/local/control/action":
+            self.send_error(404, "Not Found")
+            return
+        if not self._check_loopback_origin():
+            self._send_json(403, {"ok": False, "output": "Forbidden origin"})
+            return
+        provided_csrf = self.headers.get("X-Fleet-Control-Token", "")
+        if not hmac.compare_digest(provided_csrf, CSRF_TOKEN):
+            self._send_json(403, {"ok": False, "output": "Invalid control CSRF token"})
+            return
+
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        if length <= 0 or length > 8192:
+            self._send_json(400, {"ok": False, "output": "Invalid request body size"})
+            return
+
+        try:
+            req_data = json.loads(self.rfile.read(length).decode("utf-8"))
+        except Exception:
+            self._send_json(400, {"ok": False, "output": "Invalid JSON body"})
+            return
+
+        action = str(req_data.get("action", "")).strip()
+        host = str(req_data.get("host", "")).strip()
+
+        if action not in ALLOWED_ACTIONS:
+            self._send_json(400, {"ok": False, "output": f"Disallowed action: {action}"})
+            return
+
+        cmd = [SCRIPT_PATH, action]
+        if action == "onboard":
+            if not HOST_RE.match(host):
+                self._send_json(400, {"ok": False, "output": "Invalid SSH host alias for onboard."})
+                return
+            cmd.append(host)
+        elif action in {"start", "stop", "restart"}:
+            if host:
+                if host not in FLEET_HOSTS:
+                    self._send_json(400, {"ok": False, "output": f"Unknown fleet host '{host}'."})
+                    return
+                cmd.append(host)
+            elif action != "restart":
+                self._send_json(400, {"ok": False, "output": f"Host is required for '{action}'."})
+                return
+
+        display_cmd = f"my-fleet {action} {host}".strip()
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=180,
+                check=False,
+            )
+            combined = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
+            if action == "onboard" and proc.returncode == 0 and host not in FLEET_HOSTS:
+                FLEET_HOSTS.append(host)
+            self._send_json(
+                200,
+                {
+                    "ok": proc.returncode == 0,
+                    "exit_code": proc.returncode,
+                    "command": display_cmd,
+                    "output": combined or "(completed with no output)",
+                },
+            )
+        except subprocess.TimeoutExpired:
+            self._send_json(
+                504,
+                {
+                    "ok": False,
+                    "exit_code": 124,
+                    "command": display_cmd,
+                    "output": "Command timed out after 180s.",
+                },
+            )
+        except Exception as err:
+            self._send_json(
+                500,
+                {
+                    "ok": False,
+                    "exit_code": 1,
+                    "command": display_cmd,
+                    "output": f"Execution error: {err}",
+                },
+            )
 
 
 class ReusableTCPServer(socketserver.ThreadingTCPServer):

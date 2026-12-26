@@ -12,7 +12,7 @@
   <a href="DEPLOY.md"><img src="https://img.shields.io/badge/linux-x86__64%20%7C%20aarch64%20(musl)-lightgrey?style=flat-square" alt="Platform"></a>
 </p>
 
-**Sentinel-Monitor** is a lightweight (~5 MiB static binary, ~4 MiB RAM), single-binary, **strictly non-root** Linux server monitor and **real-time CVE / security watcher** written in **Rust**.
+**Sentinel-Monitor** is a lightweight (~13 MiB static binary / ~6 MiB compressed, ~11-18 MiB RAM), single-binary, **strictly non-root** Linux server monitor and **real-time CVE / security watcher** written in **Rust**.
 
 > **Built for the era of AI-driven exploits:** Autonomous scanners and AI-assisted attackers weaponize newly disclosed CVEs within hours. Sentinel-Monitor continuously tracks your OS packages, project lockfiles (`Cargo.lock`, `package-lock.json`, `composer.lock`), and server runtimes against **OSV.dev**, **CISA KEV** (Known Exploited Vulnerabilities), distro **DNF security advisories**, **endoflife.date**, and a customizable **AI/MCP supply-chain watchlist**, firing instant deduplicated alerts (Telegram & HMAC-signed Webhooks) the moment a `CRITICAL`, `HIGH`, or actively exploited CVE hits your server, while exposing a **strictly read-only MCP server** for safe AI-assisted triage.
 
@@ -83,8 +83,8 @@ Inspect live CPU/RAM gauges, non-root listening ports, MariaDB/PostgreSQL health
 | Feature | Sentinel-Monitor | Prometheus + Exporters | Netdata | SSH-based MCP Servers |
 | :--- | :---: | :---: | :---: | :---: |
 | **Zero Root / Zero `sudo`** | Yes (strict) | Partial | Often root / caps | Depends on SSH user |
-| **Memory Footprint** | **~4 MiB RAM** | 150-500+ MiB | 100-300+ MiB | Low |
-| **Single Static Binary (musl)** | **Yes (~5 MiB)** | Multi-service stack | Agent + plugins | Usually Node/Python |
+| **Memory Footprint** | **~11-18 MiB RAM** (Hub ~12 MiB) | 150-500+ MiB | 100-300+ MiB | Low |
+| **Single Static Binary (musl)** | **Yes (~13 MiB / ~6 MiB .tar.gz)** | Multi-service stack | Agent + plugins | Usually Node/Python |
 | **Critical CVE + CISA KEV + AI Watchlist Alerts** | **Built-in** | External | External | Manual |
 | **Strictly Read-Only MCP** | **Yes (9 tools, no shell)** | No | No | Arbitrary shell risk |
 | **Mandatory Secret Redaction** | **Built-in pipeline** | Manual | Manual | Rare |

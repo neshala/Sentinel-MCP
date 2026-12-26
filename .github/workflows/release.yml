@@ -117,11 +117,28 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
+      - name: Generate SHA256SUMS.txt and append binary size metrics
         working-directory: release-assets
         run: |
           sha256sum sentinel-monitor-*.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
+          if [ -f ../release-notes.md ]; then
+            {
+              echo ""
+              echo "### Binary Footprint (Measured at Build Time)"
+              echo "| Target | Archive (\`.tar.gz\`) | Unpacked Static Binary |"
+              echo "|---|---:|---:|"
+              for archive in sentinel-monitor-*.tar.gz; do
+                target="${archive#sentinel-monitor-}"
+                target="${target%.tar.gz}"
+                arc_bytes=$(stat -c%s "$archive")
+                bin_bytes=$(tar -xzOf "$archive" sentinel-monitor | wc -c)
+                arc_mib=$(awk -v b="$arc_bytes" 'BEGIN { printf "%.1f MiB", b / 1048576 }')
+                bin_mib=$(awk -v b="$bin_bytes" 'BEGIN { printf "%.1f MiB", b / 1048576 }')
+                echo "| \`${target}\` | ${arc_mib} | ${bin_mib} |"
+              done
+            } >> ../release-notes.md
+          fi
 
       - name: Upload complete release bundle artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
