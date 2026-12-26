@@ -38,15 +38,23 @@ pub fn map_runtime_to_cpe(runtime_name: &str) -> Option<(&'static str, &'static 
     match runtime_name.trim().to_ascii_lowercase().as_str() {
         "php" | "php-fpm" | "php-cli" => Some(("php", "php")),
         "openssl" => Some(("openssl", "openssl")),
+        "openssh" | "ssh" | "sshd" => Some(("openbsd", "openssh")),
+        "curl" => Some(("haxx", "curl")),
         "httpd" | "apache2" | "apache" => Some(("apache", "http_server")),
         "nginx" => Some(("f5", "nginx")),
         "lighttpd" => Some(("lighttpd", "lighttpd")),
+        "haproxy" => Some(("haproxy", "haproxy")),
+        "caddy" => Some(("caddyserver", "caddy")),
         "mariadb" | "mariadbd" => Some(("mariadb", "mariadb")),
         "mysql" | "mysqld" => Some(("oracle", "mysql")),
         "psql" | "postgresql" | "postgres" => Some(("postgresql", "postgresql")),
         "python" | "python3" => Some(("python", "python")),
         "node" | "nodejs" => Some(("nodejs", "node.js")),
+        "go" => Some(("golang", "go")),
+        "ruby" => Some(("ruby-lang", "ruby")),
         "redis" | "redis-server" | "redis-cli" => Some(("redis", "redis")),
+        "memcached" => Some(("memcached", "memcached")),
+        "clickhouse" | "clickhouse-server" => Some(("clickhouse", "clickhouse")),
         "docker" | "dockerd" => Some(("docker", "docker")),
         _ => None,
     }
@@ -117,6 +125,26 @@ struct NvdCveItem {
     descriptions: Vec<NvdDescription>,
     #[serde(default)]
     metrics: NvdMetrics,
+    #[serde(default)]
+    configurations: Vec<NvdConfiguration>,
+}
+
+#[derive(Deserialize)]
+struct NvdConfiguration {
+    #[serde(default)]
+    nodes: Vec<NvdConfigNode>,
+}
+
+#[derive(Deserialize)]
+struct NvdConfigNode {
+    #[serde(default, rename = "cpeMatch")]
+    cpe_match: Vec<NvdCpeMatch>,
+}
+
+#[derive(Deserialize)]
+struct NvdCpeMatch {
+    #[serde(default)]
+    criteria: String,
 }
 
 #[derive(Deserialize)]
@@ -347,6 +375,12 @@ fn parse_nvd_response(
             .map(|d| d.value.as_str())
             .unwrap_or("Upstream runtime vulnerability reported by NVD");
 
+        // Skip Windows-only / macOS-only CVEs on Linux hosts to prevent platform false positives
+        // (e.g. PHP-CGI Windows code-page CVEs like CVE-2024-4577).
+        if is_non_linux_only_cve(&cve.configurations, raw_desc) {
+            continue;
+        }
+
         let summary = truncate_summary(raw_desc, 280);
         let haystack = format!(
             "{} {} {} {}",
@@ -408,6 +442,45 @@ fn extract_nvd_severity(metrics: &NvdMetrics) -> String {
     }
 
     "UNKNOWN".to_string()
+}
+
+/// Returns true when NVD metadata or description clearly scopes a CVE exclusively to
+/// Windows or macOS (not Linux), avoiding false positives on Linux hosts.
+fn is_non_linux_only_cve(configurations: &[NvdConfiguration], description: &str) -> bool {
+    let mut saw_os_cpe = false;
+    let mut saw_non_win_mac_os = false;
+
+    for cfg in configurations {
+        for node in &cfg.nodes {
+            for m in &node.cpe_match {
+                let crit = m.criteria.to_ascii_lowercase();
+                if crit.starts_with("cpe:2.3:o:") {
+                    saw_os_cpe = true;
+                    if !(crit.starts_with("cpe:2.3:o:microsoft:")
+                        || crit.starts_with("cpe:2.3:o:apple:"))
+                    {
+                        saw_non_win_mac_os = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if saw_os_cpe && !saw_non_win_mac_os {
+        return true;
+    }
+
+    let lower = description.to_ascii_lowercase();
+    let mentions_linux_or_unix = lower.contains("linux")
+        || lower.contains("unix")
+        || lower.contains("posix")
+        || lower.contains("freebsd");
+    !mentions_linux_or_unix
+        && (lower.contains("on windows")
+            || lower.contains("windows-only")
+            || lower.contains("windows only")
+            || lower.contains("win32 api")
+            || lower.contains("mariadb on windows"))
 }
 
 fn truncate_summary(input: &str, max_chars: usize) -> String {
@@ -478,16 +551,37 @@ mod tests {
                     "vulnerabilities": [
                         {
                             "cve": {
-                                "id": "CVE-2024-4577",
+                                "id": "CVE-2024-38474",
                                 "vulnStatus": "Analyzed",
                                 "descriptions": [
-                                    {"lang": "en", "value": "Critical PHP CGI argument injection affecting MCP gateway"}
+                                    {"lang": "en", "value": "Critical Apache mod_rewrite substitution issue affecting MCP gateway"}
                                 ],
                                 "metrics": {
                                     "cvssMetricV31": [
                                         {"cvssData": {"baseSeverity": "CRITICAL", "baseScore": 9.8}}
                                     ]
                                 }
+                            }
+                        },
+                        {
+                            "cve": {
+                                "id": "CVE-2024-4577",
+                                "vulnStatus": "Analyzed",
+                                "descriptions": [
+                                    {"lang": "en", "value": "When using Apache and PHP-CGI on Windows, Win32 API Best-Fit mapping allows argument injection"}
+                                ],
+                                "metrics": {
+                                    "cvssMetricV31": [
+                                        {"cvssData": {"baseSeverity": "CRITICAL", "baseScore": 9.8}}
+                                    ]
+                                },
+                                "configurations": [
+                                    {
+                                        "nodes": [
+                                            {"cpeMatch": [{"criteria": "cpe:2.3:o:microsoft:windows:-:*:*:*:*:*:*:*"}]}
+                                        ]
+                                    }
+                                ]
                             }
                         },
                         {
@@ -532,7 +626,7 @@ mod tests {
             source: "php -v".to_string(),
         }];
         let mut kev = HashSet::new();
-        kev.insert("CVE-2024-4577".to_string());
+        kev.insert("CVE-2024-38474".to_string());
 
         let client = Client::new();
         let findings = query_nvd_runtimes(
@@ -546,8 +640,10 @@ mod tests {
         )
         .await;
 
+        // Windows-only CVE-2024-4577, Rejected CVE-2024-0000, and legacy CVSS v2 CVE-2007-3205
+        // must all be excluded, leaving only Linux-relevant CVE-2024-38474.
         assert_eq!(findings.len(), 1);
-        assert_eq!(findings[0].cve_id, "CVE-2024-4577");
+        assert_eq!(findings[0].cve_id, "CVE-2024-38474");
         assert_eq!(findings[0].severity, "CRITICAL");
         assert_eq!(findings[0].ecosystem, "NVD/Runtime");
         assert!(findings[0].in_kev);

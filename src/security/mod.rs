@@ -1,3 +1,4 @@
+pub mod apt;
 pub mod dnf;
 pub mod eol;
 pub mod inventory;
@@ -104,15 +105,21 @@ impl SecurityScanner {
         let today = now.date_naive();
 
         let rpm_eco = inventory::detect_rpm_ecosystem(Path::new("/etc/os-release"));
+        let dpkg_eco = inventory::detect_dpkg_ecosystem(Path::new("/etc/os-release"));
         let empty_kev = std::collections::HashSet::new();
 
-        // Stage 1: Overlap independent inventory collection, CISA KEV fetch, and DNF/YUM advisory scan.
-        let (inv, kev_ids, mut dnf_findings) = tokio::join!(
+        // Stage 1: Overlap independent inventory collection, CISA KEV fetch, DNF/YUM, and APT security scans.
+        let (inv, kev_ids, mut dnf_findings, apt_findings) = tokio::join!(
             inventory::collect_inventory(&self.config.security),
             kev::fetch_kev_set(&self.client, &self.kev_url),
             dnf::collect_dnf_security_advisories(
                 rpm_eco,
                 &empty_kev,
+                &self.config.security.watchlist_keywords,
+                now_secs,
+            ),
+            apt::collect_apt_security_updates(
+                dpkg_eco,
                 &self.config.security.watchlist_keywords,
                 now_secs,
             ),
@@ -179,6 +186,7 @@ impl SecurityScanner {
         let mut findings = osv_result.map_err(SecurityScanError::ScanFailed)?;
         findings.extend(nvd_findings);
         findings.extend(dnf_findings);
+        findings.extend(apt_findings);
 
         // Persist CVE and EOL caches off the Tokio worker pool.
         let storage_for_db = self.storage.clone();

@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -16,11 +16,14 @@ use crate::models::InventoryPackage;
 
 const RUNTIME_CMD_TIMEOUT_SECS: u64 = 3;
 const MAX_CONCURRENT_RUNTIME_PROBES: usize = 8;
+const MAX_DISCOVERED_LOCKFILES: usize = 64;
 
 /// Common server runtimes probed automatically without root when `security.auto_detect_runtimes` is enabled.
 const DEFAULT_RUNTIME_PROBES: &[&str] = &[
     "php -v",
     "openssl version",
+    "ssh -V",
+    "curl --version",
     "mariadb --version",
     "mysql --version",
     "nginx -v",
@@ -30,9 +33,15 @@ const DEFAULT_RUNTIME_PROBES: &[&str] = &[
     "psql --version",
     "docker --version",
     "redis-server --version",
+    "memcached -V",
     "httpd -v",
     "apache2 -v",
     "lighttpd -v",
+    "haproxy -v",
+    "caddy version",
+    "go version",
+    "ruby -v",
+    "clickhouse-server --version",
 ];
 
 static VERSION_TOKEN_RE: OnceLock<Regex> = OnceLock::new();
@@ -43,11 +52,18 @@ pub async fn collect_inventory(cfg: &SecurityConfig) -> Vec<InventoryPackage> {
     let mut items = Vec::new();
     let mut seen = HashSet::new();
 
-    // 1. World-readable OS package metadata (Debian/Ubuntu dpkg or RPM fallback)
+    // 1. World-readable OS package metadata (Debian/Ubuntu dpkg, Alpine apk, or RPM fallback)
     let dpkg_path = Path::new("/var/lib/dpkg/status");
+    let apk_path = Path::new("/lib/apk/db/installed");
     if let Ok(content) = fs::read_to_string(dpkg_path) {
         let ecosystem = detect_dpkg_ecosystem(Path::new("/etc/os-release"));
         for pkg in parse_dpkg_status(&content, ecosystem) {
+            if seen.insert((pkg.ecosystem.clone(), pkg.name.clone(), pkg.version.clone())) {
+                items.push(pkg);
+            }
+        }
+    } else if let Ok(content) = fs::read_to_string(apk_path) {
+        for pkg in parse_apk_installed(&content) {
             if seen.insert((pkg.ecosystem.clone(), pkg.name.clone(), pkg.version.clone())) {
                 items.push(pkg);
             }
@@ -60,8 +76,17 @@ pub async fn collect_inventory(cfg: &SecurityConfig) -> Vec<InventoryPackage> {
         }
     }
 
-    // 2. Configured project lockfiles (Cargo.lock, package-lock.json, composer.lock)
-    for lock_path in &cfg.lockfile_paths {
+    // 2. Configured + auto-discovered project lockfiles (Cargo.lock, package-lock.json, composer.lock)
+    let mut all_lockfiles: Vec<PathBuf> = cfg.lockfile_paths.clone();
+    if !cfg.lockfile_scan_roots.is_empty() {
+        let discovered = discover_lockfiles(&cfg.lockfile_scan_roots, cfg.lockfile_scan_depth);
+        for p in discovered {
+            if !all_lockfiles.contains(&p) {
+                all_lockfiles.push(p);
+            }
+        }
+    }
+    for lock_path in &all_lockfiles {
         for pkg in parse_lockfile_path(lock_path) {
             if seen.insert((pkg.ecosystem.clone(), pkg.name.clone(), pkg.version.clone())) {
                 items.push(pkg);
@@ -111,7 +136,7 @@ pub async fn collect_inventory(cfg: &SecurityConfig) -> Vec<InventoryPackage> {
     items
 }
 
-fn detect_dpkg_ecosystem(os_release_path: &Path) -> &'static str {
+pub fn detect_dpkg_ecosystem(os_release_path: &Path) -> &'static str {
     let Ok(content) = fs::read_to_string(os_release_path) else {
         return "Debian";
     };
@@ -120,6 +145,90 @@ fn detect_dpkg_ecosystem(os_release_path: &Path) -> &'static str {
         "Ubuntu"
     } else {
         "Debian"
+    }
+}
+
+/// Parse Alpine Linux `/lib/apk/db/installed` stanzas for installed packages (`P:` + `V:`).
+pub fn parse_apk_installed(content: &str) -> Vec<InventoryPackage> {
+    let mut packages = Vec::new();
+    for stanza in content.split("\n\n") {
+        let mut name = None;
+        let mut version = None;
+        for line in stanza.lines() {
+            if let Some(val) = line.strip_prefix("P:") {
+                name = Some(val.trim().to_string());
+            } else if let Some(val) = line.strip_prefix("V:") {
+                version = Some(val.trim().to_string());
+            }
+        }
+        if let (Some(name), Some(version)) = (name, version) {
+            if !name.is_empty() && !version.is_empty() {
+                packages.push(InventoryPackage {
+                    name,
+                    version,
+                    ecosystem: "Alpine".to_string(),
+                    source: "/lib/apk/db/installed".to_string(),
+                });
+            }
+        }
+    }
+    packages
+}
+
+/// Bounded, non-root directory walk discovering `Cargo.lock`, `package-lock.json`, and
+/// `composer.lock` files under configured scan roots while skipping symlinks and heavy trees.
+pub fn discover_lockfiles(roots: &[PathBuf], max_depth: usize) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let max_depth = max_depth.clamp(1, 6);
+
+    for root in roots {
+        if found.len() >= MAX_DISCOVERED_LOCKFILES {
+            break;
+        }
+        walk_lockfiles(root, 0, max_depth, &mut found);
+    }
+
+    found
+}
+
+fn walk_lockfiles(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > max_depth || out.len() >= MAX_DISCOVERED_LOCKFILES {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+
+    for entry in entries.flatten() {
+        if out.len() >= MAX_DISCOVERED_LOCKFILES {
+            break;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if ft.is_file() {
+            if matches!(
+                name_str,
+                "Cargo.lock" | "package-lock.json" | "composer.lock"
+            ) {
+                out.push(entry.path());
+            }
+        } else if ft.is_dir()
+            && depth < max_depth
+            && !matches!(
+                name_str,
+                ".git" | "node_modules" | "vendor" | "target" | ".venv" | "venv" | ".cache"
+            )
+        {
+            walk_lockfiles(&entry.path(), depth + 1, max_depth, out);
+        }
     }
 }
 
@@ -428,6 +537,22 @@ pub fn parse_runtime_output(
                 return Some((name, clean_ver));
             }
         }
+        // Handle OpenSSH output: `OpenSSH_9.9p1, OpenSSL 3.2.2 ...`
+        if let Some(idx) = text.find("OpenSSH_") {
+            let after = &text[idx + "OpenSSH_".len()..];
+            if let Some(ver) = extract_version_token(after) {
+                return Some(("openssh".to_string(), ver));
+            }
+        }
+        // Handle Go output: `go version go1.24.1 linux/amd64`
+        if bin_base == "go" {
+            if let Some(idx) = text.find("go1.") {
+                let after = &text[idx + 2..];
+                if let Some(ver) = extract_version_token(after) {
+                    return Some(("go".to_string(), ver));
+                }
+            }
+        }
         if let Some(ver) = extract_version_token(text) {
             return Some((bin_base.to_string(), ver));
         }
@@ -549,5 +674,35 @@ version = "3.17.0"
             ),
             Some(("php".to_string(), "8.5.14".to_string()))
         );
+
+        // OpenSSH and Go output formats
+        assert_eq!(
+            parse_runtime_output("ssh", "", "OpenSSH_9.9p1, OpenSSL 3.2.2 4 Jun 2024\n"),
+            Some(("openssh".to_string(), "9.9".to_string()))
+        );
+        assert_eq!(
+            parse_runtime_output("go", "go version go1.24.1 linux/amd64\n", ""),
+            Some(("go".to_string(), "1.24.1".to_string()))
+        );
+    }
+
+    #[test]
+    fn parses_alpine_apk_db_and_discovers_lockfiles_with_depth_cap() {
+        let apk = "C:Q1abc\nP:musl\nV:1.2.5-r0\n\nP:openssl\nV:3.3.2-r0\n";
+        let pkgs = parse_apk_installed(apk);
+        assert_eq!(pkgs.len(), 2);
+        assert_eq!(pkgs[0].ecosystem, "Alpine");
+        assert_eq!(pkgs[1].name, "openssl");
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let app_dir = tmp.path().join("app");
+        let nm_dir = app_dir.join("node_modules/nested");
+        fs::create_dir_all(&nm_dir).unwrap();
+        fs::write(app_dir.join("composer.lock"), "{}").unwrap();
+        fs::write(nm_dir.join("package-lock.json"), "{}").unwrap();
+
+        let found = discover_lockfiles(&[tmp.path().to_path_buf()], 3);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].ends_with("composer.lock"));
     }
 }
