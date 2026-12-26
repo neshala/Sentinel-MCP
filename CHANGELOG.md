@@ -2,6 +2,15 @@
 
 All notable changes to Sentinel-Monitor are documented in this file.
 
+## [0.4.1] - 2026-12-26
+
+### Changed
+- Rebranded crate, binary, GitHub repository, `systemd --user` service, and release archives to **`sentinel-monitor`** (`Sentinel-Monitor`) for `crates.io` readiness.
+- Added non-root POSIX one-line installer (`scripts/install.sh`) with automatic SHA-256 verification.
+- Added GitHub Actions `CI` workflow (`rustfmt`, `clippy`, unit tests, installer syntax lint) and upgraded `actions/checkout` to `v7`.
+- Added MCP Registry (`server.json`) and Glama (`glama.json`) directory manifests.
+- Widened TUI severity column so `CRITICAL [KEV]` badges render without clipping.
+
 ## [0.4.0] - 2026-12-26
 
 ### Added
