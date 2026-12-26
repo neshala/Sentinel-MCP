@@ -37,6 +37,27 @@ Install binary + enable persistent non-root `systemd --user` daemon in one line:
 SENTINEL_SERVICE=1 curl -fsSL https://raw.githubusercontent.com/neshala/sentinel-monitor/main/scripts/install.sh | sh
 ```
 
+#### Run 24/7 as a Non-Root Background Daemon
+
+If you already installed the binary and want Sentinel-Monitor to run continuously (surviving SSH logout and server reboots):
+
+- **Option 1: `systemd --user` (recommended):**
+  ```bash
+  SENTINEL_SERVICE=1 curl -fsSL https://raw.githubusercontent.com/neshala/sentinel-monitor/main/scripts/install.sh | sh
+  systemctl --user status sentinel-monitor
+  journalctl --user -u sentinel-monitor -f
+  ```
+  If your server stops user services on SSH logout, enable lingering once: `loginctl enable-linger "$USER"`.
+
+- **Option 2: Fallback without `systemd --user` (`nohup` + `crontab @reboot`):**
+  ```bash
+  nohup ~/.local/bin/sentinel-monitor run >> "/tmp/sentinel-monitor-${USER}.log" 2>&1 &
+  ```
+  Add to `crontab -e` so it starts automatically after reboot:
+  ```cron
+  @reboot /bin/sh -c 'nohup "$HOME/.local/bin/sentinel-monitor" run >> "/tmp/sentinel-monitor-$USER.log" 2>&1 &'
+  ```
+
 Or install from crates.io (Rust users):
 
 ```bash

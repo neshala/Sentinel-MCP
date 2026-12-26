@@ -73,8 +73,9 @@ jobs:
           mkdir -p dist/pkg
           cp "target/${{ matrix.target }}/release/sentinel-monitor" dist/pkg/sentinel-monitor
           cp config.example.toml dist/pkg/config.example.toml
+          cp deploy/sentinel-monitor.service dist/pkg/sentinel-monitor.service
           chmod +x dist/pkg/sentinel-monitor
-          tar -czf "dist/sentinel-monitor-${{ matrix.target }}.tar.gz" -C dist/pkg sentinel-monitor config.example.toml
+          tar -czf "dist/sentinel-monitor-${{ matrix.target }}.tar.gz" -C dist/pkg sentinel-monitor config.example.toml sentinel-monitor.service
 
       - name: Upload target archive artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -90,6 +91,26 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout repository for changelog extraction
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Extract human-readable release notes from CHANGELOG.md
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          awk -v ver="$VERSION" '
+            $0 ~ "^## \\[" ver "\\]" { found=1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md > release-notes.md
+          if [ ! -s release-notes.md ]; then
+            echo "Release ${GITHUB_REF_NAME} static Linux musl binaries and checksums." > release-notes.md
+          fi
+          cat release-notes.md
+
       - name: Download built archives
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -113,6 +134,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
+          body_path: release-notes.md
           generate_release_notes: true
           files: |
             release-assets/sentinel-monitor-*.tar.gz

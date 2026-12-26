@@ -77,6 +77,16 @@ pub fn build_node_report(
     }
 }
 
+/// Build an HTTP client for pushing fleet reports with redirects disabled (`Policy::none()`)
+/// so Bearer tokens and node telemetry can never be forwarded on 3xx redirects.
+pub fn build_fleet_http_client() -> Result<Client, reqwest::Error> {
+    Client::builder()
+        .user_agent(concat!("sentinel-monitor/", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .build()
+}
+
 /// Push a `FleetNodeReport` to a central Hub ingest endpoint over HTTP/HTTPS with Bearer auth,
 /// optional HMAC-SHA256 body signature, zero redirects, and bounded retry on transient errors.
 pub async fn push_node_report(

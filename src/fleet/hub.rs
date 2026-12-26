@@ -634,12 +634,17 @@ th, td {{ text-align: left; padding: 0.6rem 0.85rem; border-bottom: 1px solid va
 th {{ background: var(--surface-alt); font-weight: 600; }}
 tbody tr:last-child td {{ border-bottom: none; }}
 tbody tr:hover {{ background: var(--surface-alt); }}
-.search-bar {{ margin-bottom: 0.75rem; display: flex; flex-direction: column; gap: 0.25rem; max-inline-size: 420px; }}
+.search-bar {{ margin-bottom: 0.5rem; display: flex; flex-direction: column; gap: 0.25rem; max-inline-size: 420px; }}
 .search-bar input {{ padding: 0.5rem 0.75rem; border: 1px solid var(--control-border); border-radius: 8px; background: var(--surface); color: var(--text); font-size: 0.92rem; }}
-a:focus-visible, input:focus-visible, .table-wrapper:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
+.filter-status {{ margin: 0 0 0.65rem; font-size: 0.85rem; color: var(--muted); }}
+.empty-cell {{ text-align: center; color: var(--muted); font-style: italic; padding: 1rem; }}
+.skip-link {{ position: absolute; inset-block-start: -100px; inset-inline-start: 1rem; z-index: 100; padding: 0.55rem 0.9rem; border-radius: 8px; background: #0969da; color: #ffffff; font-weight: 700; text-decoration: none; }}
+.skip-link:focus-visible {{ inset-block-start: 0.75rem; }}
+a:focus-visible, input:focus-visible, .table-wrapper:focus-visible, #main-content:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; box-shadow: 0 0 0 4px var(--surface); }}
 </style>
 </head>
 <body>
+<a class="skip-link" href="#main-content">Skip to main content</a>
 <div class="container">
 <header>
   <div>
@@ -648,7 +653,7 @@ a:focus-visible, input:focus-visible, .table-wrapper:focus-visible {{ outline: 2
   </div>
   <div class="meta">{online}/{total} nodes online</div>
 </header>
-<main id="main-content">
+<main id="main-content" tabindex="-1">
 <div class="kpi-grid">
   <div class="card"><div class="kpi-label">Fleet Nodes</div><div class="kpi-value">{online} / {total}</div></div>
   <div class="card"><div class="kpi-label">Total Critical CVEs</div><div class="kpi-value">{total_critical}</div></div>
@@ -659,6 +664,7 @@ a:focus-visible, input:focus-visible, .table-wrapper:focus-visible {{ outline: 2
   <label for="fleet-search"><strong>Filter servers</strong></label>
   <input id="fleet-search" type="search" placeholder="Filter by hostname, tag, or status...">
 </div>
+<p id="fleet-filter-status" class="filter-status" role="status" aria-live="polite" aria-atomic="true">Showing {total} of {total} servers.</p>
 <div tabindex="0" role="region" aria-label="Fleet servers table" class="table-wrapper">
 <table id="fleet-table">
 <thead><tr><th scope="col">Status</th><th scope="col">Hostname</th><th scope="col">Tags</th><th scope="col">CPU / RAM / Disk</th><th scope="col">Uptime</th><th scope="col">CRIT / HIGH / KEV</th><th scope="col">EOL Issues</th><th scope="col">DB / EP Failed</th><th scope="col">Version</th></tr></thead>
@@ -725,15 +731,35 @@ a:focus-visible, input:focus-visible, .table-wrapper:focus-visible {{ outline: 2
     }
 
     html.push_str(
-        r#"</tbody></table></div></main></div>
+        r#"<tr id="fleet-empty-row" hidden><td colspan="9" class="empty-cell">No servers match the active filter.</td></tr>
+</tbody></table></div></main></div>
 <script>
 (() => {
   const input = document.getElementById('fleet-search');
-  const rows = Array.from(document.querySelectorAll('#fleet-table tbody tr'));
+  const rows = Array.from(document.querySelectorAll('#fleet-table tbody tr:not(#fleet-empty-row)'));
+  const emptyRow = document.getElementById('fleet-empty-row');
+  const statusEl = document.getElementById('fleet-filter-status');
   if (!input) return;
+  let timer = null;
+
+  function announce(shown) {
+    if (!statusEl) return;
+    statusEl.textContent = shown === 0
+      ? 'No servers match the active filter.'
+      : `Showing ${shown} of ${rows.length} servers.`;
+  }
+
   input.addEventListener('input', () => {
     const q = input.value.trim().toLowerCase();
-    for (const r of rows) r.hidden = !!q && !r.textContent.toLowerCase().includes(q);
+    let shown = 0;
+    for (const r of rows) {
+      const visible = !q || r.textContent.toLowerCase().includes(q);
+      r.hidden = !visible;
+      if (visible) shown++;
+    }
+    if (emptyRow) emptyRow.hidden = shown !== 0;
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => announce(shown), 150);
   });
 })();
 </script>
@@ -830,7 +856,7 @@ mod tests {
             }
         });
 
-        let client = reqwest::Client::new();
+        let client = crate::fleet::build_fleet_http_client().unwrap();
         let report = FleetNodeReport {
             hostname: "web-node-01".to_string(),
             tags: vec!["prod".to_string(), "eu".to_string()],
@@ -925,6 +951,12 @@ mod tests {
             .unwrap();
         assert!(html.contains("web-node-01"));
         assert!(html.contains("KEV 1"));
+        assert!(
+            html.contains("<a class=\"skip-link\" href=\"#main-content\">Skip to main content</a>")
+        );
+        assert!(html.contains("id=\"fleet-filter-status\""));
+        assert!(html.contains("role=\"status\" aria-live=\"polite\" aria-atomic=\"true\""));
+        assert!(html.contains("id=\"fleet-empty-row\""));
 
         // 4. Verify Fleet MCP tools/list exposes all 4 read-only fleet tools
         let mcp_url = format!("http://{addr}/mcp");

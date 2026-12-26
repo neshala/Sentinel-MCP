@@ -107,7 +107,13 @@ if [ "${SENTINEL_SERVICE:-0}" = "1" ]; then
     UNIT_FILE="${UNIT_DIR}/sentinel-monitor.service"
     mkdir -p "$UNIT_DIR"
     echo "Installing non-root systemd --user service into ${UNIT_FILE}..."
-    curl -fsSL "https://raw.githubusercontent.com/${REPO}/main/deploy/sentinel-monitor.service" -o "$UNIT_FILE"
+    if [ -f "${TMP_DIR}/sentinel-monitor.service" ]; then
+        install -m 0644 "${TMP_DIR}/sentinel-monitor.service" "$UNIT_FILE"
+    else
+        # Fallback for older release archives: fetch strictly from the pinned release tag (never mutable main).
+        curl -fsSL "https://raw.githubusercontent.com/${REPO}/${VERSION}/deploy/sentinel-monitor.service" -o "$UNIT_FILE"
+        chmod 0644 "$UNIT_FILE"
+    fi
     if command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload >/dev/null 2>&1; then
         systemctl --user enable --now sentinel-monitor
         if command -v loginctl >/dev/null 2>&1; then
