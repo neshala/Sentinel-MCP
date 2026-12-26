@@ -3,6 +3,7 @@
 </p>
 
 <p align="center">
+  <a href="https://crates.io/crates/sentinel-monitor"><img src="https://img.shields.io/crates/v/sentinel-monitor?style=flat-square" alt="crates.io"></a>
   <a href="https://github.com/neshala/sentinel-monitor/releases"><img src="https://img.shields.io/github/v/release/neshala/sentinel-monitor?style=flat-square" alt="Release"></a>
   <a href="https://github.com/neshala/sentinel-monitor/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/neshala/sentinel-monitor/ci.yml?branch=main&style=flat-square&label=CI" alt="CI"></a>
   <a href="https://github.com/neshala/sentinel-monitor/actions/workflows/release.yml"><img src="https://img.shields.io/github/actions/workflow/status/neshala/sentinel-monitor/release.yml?style=flat-square&label=static%20musl%20build" alt="Static musl build"></a>
@@ -18,7 +19,13 @@
 ### Quick Install (Non-Root Linux, SHA-256 Verified, No `sudo`)
 
 ```bash
+# Prebuilt static musl binary (Linux x86_64 / aarch64, no Rust required)
 curl -fsSL https://raw.githubusercontent.com/neshala/sentinel-monitor/main/scripts/install.sh | sh
+
+# Or install directly from crates.io (Rust users)
+cargo install sentinel-monitor
+# Fast prebuilt binary via cargo-binstall:
+cargo binstall sentinel-monitor
 ```
 
 > Supports `x86_64` and `aarch64` static `musl` Linux binaries with zero runtime dependencies. See [DEPLOY.md](DEPLOY.md) for manual downloads, `systemd --user`, and `nohup`/`cron @reboot` setup.
