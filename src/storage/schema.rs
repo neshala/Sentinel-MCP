@@ -1,0 +1,117 @@
+/// Initial SQLite schema for Sentinel-MCP.
+///
+/// Includes Phase 1 metric & endpoint history tables as well as forward-compatible
+/// tables for Phase 3 (alert history & cooldowns) and Phase 4 (CVE cache).
+pub const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS schema_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('schema_version', '1');
+
+CREATE TABLE IF NOT EXISTS system_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    recorded_at INTEGER NOT NULL,
+    hostname TEXT NOT NULL,
+    cpu_usage_percent REAL NOT NULL,
+    load_avg_1m REAL NOT NULL,
+    load_avg_5m REAL NOT NULL,
+    load_avg_15m REAL NOT NULL,
+    ram_used_bytes INTEGER NOT NULL,
+    ram_total_bytes INTEGER NOT NULL,
+    swap_used_bytes INTEGER NOT NULL,
+    swap_total_bytes INTEGER NOT NULL,
+    uptime_secs INTEGER NOT NULL,
+    disks_json TEXT NOT NULL,
+    top_cpu_processes_json TEXT NOT NULL,
+    top_memory_processes_json TEXT NOT NULL,
+    listening_ports_json TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_system_snapshots_recorded_at
+    ON system_snapshots (recorded_at);
+
+CREATE TABLE IF NOT EXISTS endpoint_checks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    recorded_at INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    url TEXT NOT NULL,
+    healthy INTEGER NOT NULL,
+    status_code INTEGER,
+    latency_ms INTEGER NOT NULL,
+    error_message TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_endpoint_checks_recorded_at
+    ON endpoint_checks (recorded_at);
+
+CREATE INDEX IF NOT EXISTS idx_endpoint_checks_name_recorded_at
+    ON endpoint_checks (name, recorded_at);
+
+CREATE TABLE IF NOT EXISTS alert_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id TEXT NOT NULL,
+    recorded_at INTEGER NOT NULL,
+    rule_key TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    category TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    details_json TEXT NOT NULL,
+    delivered INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_alert_history_recorded_at
+    ON alert_history (recorded_at);
+
+CREATE TABLE IF NOT EXISTS alert_cooldowns (
+    rule_key TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    last_sent_at INTEGER NOT NULL,
+    PRIMARY KEY (rule_key, channel)
+);
+
+CREATE TABLE IF NOT EXISTS cve_cache (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    cve_id TEXT NOT NULL,
+    package_name TEXT NOT NULL,
+    package_version TEXT NOT NULL,
+    ecosystem TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    in_kev INTEGER NOT NULL DEFAULT 0,
+    summary TEXT NOT NULL,
+    first_seen_at INTEGER NOT NULL,
+    last_seen_at INTEGER NOT NULL,
+    raw_json TEXT NOT NULL,
+    UNIQUE (cve_id, package_name, package_version, ecosystem)
+);
+
+CREATE INDEX IF NOT EXISTS idx_cve_cache_severity
+    ON cve_cache (severity, in_kev);
+
+CREATE TABLE IF NOT EXISTS database_checks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    recorded_at INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    engine TEXT NOT NULL,
+    healthy INTEGER NOT NULL,
+    latency_ms INTEGER NOT NULL,
+    raw_json TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_database_checks_recorded_at
+    ON database_checks (recorded_at);
+
+CREATE INDEX IF NOT EXISTS idx_database_checks_name_recorded_at
+    ON database_checks (name, recorded_at);
+
+CREATE TABLE IF NOT EXISTS eol_cache (
+    product TEXT PRIMARY KEY,
+    installed_version TEXT NOT NULL,
+    status TEXT NOT NULL,
+    checked_at INTEGER NOT NULL,
+    raw_json TEXT NOT NULL
+);
+"#;

@@ -1,0 +1,423 @@
+use std::collections::HashSet;
+use std::fs;
+use std::path::Path;
+use std::time::Duration;
+
+use regex::Regex;
+use serde::Deserialize;
+use tokio::process::Command;
+use tokio::time::timeout;
+
+use crate::config::SecurityConfig;
+use crate::models::InventoryPackage;
+
+const RUNTIME_CMD_TIMEOUT_SECS: u64 = 3;
+
+/// Collect local OS packages, lockfile dependencies, and configured runtime versions
+/// strictly without root privileges.
+pub async fn collect_inventory(cfg: &SecurityConfig) -> Vec<InventoryPackage> {
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+
+    // 1. World-readable OS package metadata (Debian/Ubuntu dpkg or RPM fallback)
+    let dpkg_path = Path::new("/var/lib/dpkg/status");
+    if let Ok(content) = fs::read_to_string(dpkg_path) {
+        let ecosystem = detect_dpkg_ecosystem(Path::new("/etc/os-release"));
+        for pkg in parse_dpkg_status(&content, ecosystem) {
+            if seen.insert((pkg.ecosystem.clone(), pkg.name.clone(), pkg.version.clone())) {
+                items.push(pkg);
+            }
+        }
+    } else if let Some(rpm_pkgs) = collect_rpm_packages().await {
+        for pkg in rpm_pkgs {
+            if seen.insert((pkg.ecosystem.clone(), pkg.name.clone(), pkg.version.clone())) {
+                items.push(pkg);
+            }
+        }
+    }
+
+    // 2. Configured project lockfiles (Cargo.lock, package-lock.json, composer.lock)
+    for lock_path in &cfg.lockfile_paths {
+        for pkg in parse_lockfile_path(lock_path) {
+            if seen.insert((pkg.ecosystem.clone(), pkg.name.clone(), pkg.version.clone())) {
+                items.push(pkg);
+            }
+        }
+    }
+
+    // 3. Configured user-space runtime commands (executed directly without a shell)
+    for cmd_line in &cfg.extra_runtime_commands {
+        if let Some(pkg) = inspect_runtime_command(cmd_line).await {
+            if seen.insert((pkg.ecosystem.clone(), pkg.name.clone(), pkg.version.clone())) {
+                items.push(pkg);
+            }
+        }
+    }
+
+    items
+}
+
+fn detect_dpkg_ecosystem(os_release_path: &Path) -> &'static str {
+    let Ok(content) = fs::read_to_string(os_release_path) else {
+        return "Debian";
+    };
+    let lower = content.to_ascii_lowercase();
+    if lower.contains("id=ubuntu") || lower.contains("id=\"ubuntu\"") {
+        "Ubuntu"
+    } else {
+        "Debian"
+    }
+}
+
+/// Detect the RPM distribution ecosystem label from `/etc/os-release`.
+pub fn detect_rpm_ecosystem(os_release_path: &Path) -> &'static str {
+    let Ok(content) = fs::read_to_string(os_release_path) else {
+        return "Linux";
+    };
+    let lower = content.to_ascii_lowercase();
+    if lower.contains("id=fedora") || lower.contains("id=\"fedora\"") {
+        "Fedora"
+    } else if lower.contains("id=almalinux") || lower.contains("id=\"almalinux\"") {
+        "AlmaLinux"
+    } else if lower.contains("id=rocky") || lower.contains("id=\"rocky\"") {
+        "Rocky Linux"
+    } else if lower.contains("id=rhel") || lower.contains("id=\"rhel\"") {
+        "Red Hat"
+    } else if lower.contains("id=opensuse") || lower.contains("id=\"opensuse") {
+        "openSUSE"
+    } else {
+        "Linux"
+    }
+}
+
+/// Parse `/var/lib/dpkg/status` stanzas for currently installed packages.
+pub fn parse_dpkg_status(content: &str, ecosystem: &str) -> Vec<InventoryPackage> {
+    let mut packages = Vec::new();
+
+    for stanza in content.split("\n\n") {
+        let mut name = None;
+        let mut version = None;
+        let mut installed = false;
+
+        for line in stanza.lines() {
+            if let Some(val) = line.strip_prefix("Package:") {
+                name = Some(val.trim().to_string());
+            } else if let Some(val) = line.strip_prefix("Version:") {
+                version = Some(val.trim().to_string());
+            } else if let Some(val) = line.strip_prefix("Status:") {
+                installed = val.contains("install ok installed");
+            }
+        }
+
+        if installed {
+            if let (Some(name), Some(version)) = (name, version) {
+                if !name.is_empty() && !version.is_empty() {
+                    packages.push(InventoryPackage {
+                        name,
+                        version,
+                        ecosystem: ecosystem.to_string(),
+                        source: "/var/lib/dpkg/status".to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    packages
+}
+
+async fn collect_rpm_packages() -> Option<Vec<InventoryPackage>> {
+    let out = timeout(
+        Duration::from_secs(5),
+        Command::new("rpm")
+            .args(["-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\n"])
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+
+    if !out.status.success() {
+        return None;
+    }
+
+    let ecosystem = detect_rpm_ecosystem(Path::new("/etc/os-release"));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut pkgs = Vec::new();
+    for line in stdout.lines() {
+        if let Some((name, version)) = line.split_once('\t') {
+            if !name.is_empty() && !version.is_empty() {
+                pkgs.push(InventoryPackage {
+                    name: name.trim().to_string(),
+                    version: version.trim().to_string(),
+                    ecosystem: ecosystem.to_string(),
+                    source: "rpm -qa".to_string(),
+                });
+            }
+        }
+    }
+    Some(pkgs)
+}
+
+/// Dispatch lockfile parsing based on filename (`Cargo.lock`, `package-lock.json`, `composer.lock`).
+pub fn parse_lockfile_path(path: &Path) -> Vec<InventoryPackage> {
+    let Ok(content) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let source = path.display().to_string();
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+
+    match file_name {
+        "Cargo.lock" => parse_cargo_lock(&content, &source),
+        "package-lock.json" => parse_package_lock_json(&content, &source),
+        "composer.lock" => parse_composer_lock(&content, &source),
+        _ => Vec::new(),
+    }
+}
+
+#[derive(Deserialize)]
+struct CargoLockFile {
+    #[serde(default)]
+    package: Vec<CargoLockPackage>,
+}
+
+#[derive(Deserialize)]
+struct CargoLockPackage {
+    name: String,
+    version: String,
+}
+
+pub fn parse_cargo_lock(content: &str, source: &str) -> Vec<InventoryPackage> {
+    let Ok(parsed) = toml::from_str::<CargoLockFile>(content) else {
+        return Vec::new();
+    };
+    parsed
+        .package
+        .into_iter()
+        .filter(|p| !p.name.is_empty() && !p.version.is_empty())
+        .map(|p| InventoryPackage {
+            name: p.name,
+            version: p.version,
+            ecosystem: "crates.io".to_string(),
+            source: source.to_string(),
+        })
+        .collect()
+}
+
+pub fn parse_package_lock_json(content: &str, source: &str) -> Vec<InventoryPackage> {
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(content) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    // Lockfile v2 / v3: top-level "packages" map keyed by "node_modules/<pkg>"
+    if let Some(packages) = root.get("packages").and_then(|v| v.as_object()) {
+        for (key, entry) in packages {
+            if key.is_empty() {
+                continue;
+            }
+            let Some(version) = entry.get("version").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let name = entry
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    key.rsplit_once("node_modules/")
+                        .map(|(_, pkg)| pkg.to_string())
+                });
+            if let Some(name) = name {
+                if !name.is_empty() && !version.is_empty() {
+                    out.push(InventoryPackage {
+                        name,
+                        version: version.to_string(),
+                        ecosystem: "npm".to_string(),
+                        source: source.to_string(),
+                    });
+                }
+            }
+        }
+        return out;
+    }
+
+    // Lockfile v1 fallback: top-level "dependencies"
+    if let Some(deps) = root.get("dependencies").and_then(|v| v.as_object()) {
+        for (name, entry) in deps {
+            if let Some(version) = entry.get("version").and_then(|v| v.as_str()) {
+                out.push(InventoryPackage {
+                    name: name.clone(),
+                    version: version.to_string(),
+                    ecosystem: "npm".to_string(),
+                    source: source.to_string(),
+                });
+            }
+        }
+    }
+
+    out
+}
+
+#[derive(Deserialize)]
+struct ComposerLockFile {
+    #[serde(default)]
+    packages: Vec<ComposerPackage>,
+    #[serde(default, rename = "packages-dev")]
+    packages_dev: Vec<ComposerPackage>,
+}
+
+#[derive(Deserialize)]
+struct ComposerPackage {
+    name: String,
+    version: String,
+}
+
+pub fn parse_composer_lock(content: &str, source: &str) -> Vec<InventoryPackage> {
+    let Ok(parsed) = serde_json::from_str::<ComposerLockFile>(content) else {
+        return Vec::new();
+    };
+    parsed
+        .packages
+        .into_iter()
+        .chain(parsed.packages_dev)
+        .filter(|p| !p.name.is_empty() && !p.version.is_empty())
+        .map(|p| InventoryPackage {
+            name: p.name,
+            version: p.version.trim_start_matches('v').to_string(),
+            ecosystem: "Packagist".to_string(),
+            source: source.to_string(),
+        })
+        .collect()
+}
+
+/// Execute a configured user-space version check command (no shell, strict timeout)
+/// and extract the first semantic version token.
+async fn inspect_runtime_command(cmd_line: &str) -> Option<InventoryPackage> {
+    let mut parts = cmd_line.split_whitespace();
+    let binary = parts.next()?;
+    let args: Vec<&str> = parts.collect();
+
+    // Never invoke sudo or privilege-escalation binaries.
+    let bin_base = Path::new(binary)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(binary);
+    if matches!(bin_base, "sudo" | "su" | "doas" | "pkexec") {
+        return None;
+    }
+
+    let output = timeout(
+        Duration::from_secs(RUNTIME_CMD_TIMEOUT_SECS),
+        Command::new(binary).args(&args).output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let version = extract_version_token(&combined)?;
+
+    Some(InventoryPackage {
+        name: bin_base.to_string(),
+        version,
+        ecosystem: "Runtime".to_string(),
+        source: cmd_line.to_string(),
+    })
+}
+
+pub fn extract_version_token(output: &str) -> Option<String> {
+    let re = Regex::new(r"(?i)(?:^|[^0-9.])v?(\d+\.\d+(?:\.\d+)?(?:-[A-Za-z0-9.]+)?)").ok()?;
+    re.captures(output)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_dpkg_status_installed_packages_only() {
+        let sample = r#"Package: openssl
+Status: install ok installed
+Version: 3.0.13-0ubuntu3.1
+
+Package: removed-pkg
+Status: deinstall ok config-files
+Version: 1.0.0-1
+
+Package: php8.3-cli
+Status: install ok installed
+Version: 8.3.6-0ubuntu0.24.04.1
+"#;
+        let pkgs = parse_dpkg_status(sample, "Ubuntu");
+        assert_eq!(pkgs.len(), 2);
+        assert_eq!(pkgs[0].name, "openssl");
+        assert_eq!(pkgs[0].version, "3.0.13-0ubuntu3.1");
+        assert_eq!(pkgs[0].ecosystem, "Ubuntu");
+        assert_eq!(pkgs[1].name, "php8.3-cli");
+    }
+
+    #[test]
+    fn parses_cargo_package_and_composer_lockfiles() {
+        let cargo_lock = r#"
+[[package]]
+name = "tokio"
+version = "1.43.0"
+
+[[package]]
+name = "rmcp"
+version = "3.17.0"
+"#;
+        let rust_pkgs = parse_cargo_lock(cargo_lock, "Cargo.lock");
+        assert_eq!(rust_pkgs.len(), 2);
+        assert_eq!(rust_pkgs[0].ecosystem, "crates.io");
+        assert_eq!(rust_pkgs[1].name, "rmcp");
+
+        let npm_lock = r#"{
+          "lockfileVersion": 3,
+          "packages": {
+            "": { "name": "app", "version": "1.0.0" },
+            "node_modules/@modelcontextprotocol/sdk": { "version": "1.12.0" },
+            "node_modules/express": { "version": "4.21.2" }
+          }
+        }"#;
+        let npm_pkgs = parse_package_lock_json(npm_lock, "package-lock.json");
+        assert_eq!(npm_pkgs.len(), 2);
+        assert!(npm_pkgs
+            .iter()
+            .any(|p| p.name == "@modelcontextprotocol/sdk" && p.version == "1.12.0"));
+
+        let composer_lock = r#"{
+          "packages": [
+            { "name": "symfony/http-kernel", "version": "v7.2.1" }
+          ],
+          "packages-dev": []
+        }"#;
+        let php_pkgs = parse_composer_lock(composer_lock, "composer.lock");
+        assert_eq!(php_pkgs.len(), 1);
+        assert_eq!(php_pkgs[0].name, "symfony/http-kernel");
+        assert_eq!(php_pkgs[0].version, "7.2.1");
+        assert_eq!(php_pkgs[0].ecosystem, "Packagist");
+    }
+
+    #[test]
+    fn extracts_runtime_versions() {
+        assert_eq!(
+            extract_version_token("PHP 8.3.14 (cli) (built: Nov 20 2026)"),
+            Some("8.3.14".to_string())
+        );
+        assert_eq!(
+            extract_version_token("OpenSSL 3.0.15 3 Sep 2024"),
+            Some("3.0.15".to_string())
+        );
+        assert_eq!(extract_version_token("v22.11.0"), Some("22.11.0".to_string()));
+    }
+}

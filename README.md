@@ -1,0 +1,177 @@
+# Sentinel-MCP
+
+[![Release](https://img.shields.io/github/v/release/neshala/Sentinel-MCP?style=flat-square)](https://github.com/neshala/Sentinel-MCP/releases)
+[![Build](https://img.shields.io/github/actions/workflow/status/neshala/Sentinel-MCP/release.yml?style=flat-square&label=static%20musl%20build)](https://github.com/neshala/Sentinel-MCP/actions/workflows/release.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
+[![Rust](https://img.shields.io/badge/rust-1.88%2B-orange?style=flat-square)](https://www.rust-lang.org/)
+[![Platform](https://img.shields.io/badge/linux-x86__64%20%7C%20aarch64%20(musl)-lightgrey?style=flat-square)](DEPLOY.md)
+
+**Sentinel-MCP** is a lightweight (~5 MiB, ~4 MiB RAM), single-binary, **strictly non-root** Linux server monitoring and security triage daemon written in **Rust**. It combines continuous host, database, log, and vulnerability monitoring with a built-in **read-only MCP (Model Context Protocol)** server, an interactive **terminal dashboard (TUI)**, and **standalone HTML reports**.
+
+---
+
+## Report Previews
+
+Sentinel-MCP generates self-contained, zero-CDN HTML reports (`sentinel-mcp report --output report.html` or `GET /report`) with automatic Light/Dark mode, instant CVE search and severity filtering, EOL/outdated runtime tracking, read-only database health, non-root socket attribution, and redacted log snippets.
+
+### Security Findings, CVE Advisories & Lifecycle Status (Dark Mode)
+![Sentinel-MCP HTML Report Overview (Dark Mode)](docs/screenshots/report-overview-dark.png)
+
+### Read-Only Databases, Listening Ports, Redacted Logs & Alerts (Light Mode)
+![Sentinel-MCP HTML Report Details (Light Mode)](docs/screenshots/report-details-light.png)
+
+> Want to preview the interactive HTML report locally? Run:
+> ```bash
+> cargo run --example demo_report > demo-report.html
+> ```
+
+---
+
+## Core Design Guarantees
+
+- **Zero Root Access Required:** Runs as a standard unprivileged Linux user. Never invokes `sudo`, privileged eBPF, or root-only syscalls. Unreadable root-owned `/proc/<pid>/fd` entries degrade gracefully without crashing.
+- **Strictly Read-Only MCP Server:** AI agents can inspect health, triage redacted logs, query database status, and review CVE/EOL findings, but can never run arbitrary shell commands or mutate server state.
+- **Mandatory Secret & PII Redaction:** Every log line and error snippet exposed via MCP, alerts, HTML reports, or the TUI passes through a regex redaction pipeline (masking Bearer/Basic tokens, JWTs, API keys, PEM private keys, database passwords, and email addresses).
+- **Single Static Binary (musl):** Built exclusively with `rustls` and bundled SQLite (`rusqlite`), with zero runtime dependencies (no `glibc`, no system OpenSSL, no Python/Node).
+
+---
+
+## Key Capabilities
+
+| Area | Highlights |
+| :--- | :--- |
+| **System & Network Collector** | CPU, load average, RAM/swap, disks & inodes (`statvfs`), top processes, non-root `/proc/net/{tcp,tcp6,udp,udp6}` socket parsing with best-effort PID/process attribution, HTTP/HTTPS & TCP endpoint probes. |
+| **Read-Only Database Monitor** | Non-root health checks for **MariaDB**, **MySQL**, and **PostgreSQL** (latency, connections vs `max_connections`, slow query spikes, database size, plus strictly validated read-only `SELECT` threshold checks). |
+| **CVE, Advisory & EOL Scanner** | Non-root OS package inventory (`dpkg` / `rpm`), lockfiles (`Cargo.lock`, `package-lock.json`, `composer.lock`), **OSV.dev** batch API, **CISA KEV** correlation, non-root **DNF** security advisories (Fedora/RHEL/Alma/Rocky), AI/MCP watchlist matching, and **endoflife.date** lifecycle & patch freshness checks. |
+| **Log Triage & Redaction** | Rotation-aware (`inode` + truncation) log tailing strictly limited to allowlisted `[[logs]]` paths in `config.toml`, with mandatory secret/PII redaction. |
+| **Alerting Engine** | Sustained CPU/RAM/Disk rules, endpoint/DB outages, log spikes, new `HIGH`/`CRITICAL`/KEV CVEs, and EOL/outdated alerts. Supports **Telegram Bot API** and **multiple named Webhooks** with custom headers, `min_severity` filtering, `X-Sentinel-Signature-256` (HMAC-SHA256), exponential backoff retries, and SQLite cooldown deduplication. |
+| **Interactive TUI (`tui`)** | Pure-Rust `ratatui` + `crossterm` terminal dashboard with 7 views, live background refresh, async CVE/EOL scans, severity filters, and one-key HTML report export. |
+| **HTML & JSON Reports** | Self-contained HTML/JSON reports via CLI (`sentinel-mcp report`) or Bearer-protected `GET /report`. |
+
+---
+
+## Built-in Read-Only MCP Tools (`rmcp`)
+
+Sentinel-MCP supports both **`stdio`** (local AI clients) and **`Streamable HTTP`** via `axum` (`/mcp`, protected by a constant-time static Bearer token):
+
+| Tool | Description |
+| :--- | :--- |
+| `get_system_health` | Current CPU, RAM, swap, disks/inodes, load average, uptime, endpoints, and database summary. |
+| `get_top_processes` | Top N visible processes sorted by CPU or memory usage. |
+| `get_open_ports` | Listening TCP/UDP sockets parsed from `/proc/net/*` with accessible non-root PID/process info. |
+| `query_logs` | Recent lines strictly from allowlisted `[[logs]]` files with regex/keyword filtering (always redacted). |
+| `get_cve_report` | Active CVEs and DNF security advisories cached in SQLite, filterable by severity and CISA KEV status. |
+| `get_database_health` | Latest read-only MariaDB/MySQL/PostgreSQL metrics and custom read-only SQL check results. |
+| `get_outdated_software` | Cached OS and runtime EOL / patch freshness checks from `endoflife.date`. |
+| `get_recent_alerts` | Recent alert delivery history stored in SQLite. |
+| `run_security_scan` | Rate-limited on-demand non-root inventory, CVE, DNF advisory, and EOL refresh. |
+
+---
+
+## Quick Start
+
+### 1. Download Static Linux Binary (No Rust Required)
+
+See [DEPLOY.md](DEPLOY.md) for complete non-root server installation, `SHA256SUMS.txt` verification, `systemd --user` setup, and `nohup`/`cron @reboot` fallback.
+
+```bash
+VERSION="v0.4.0"
+TARGET="x86_64-unknown-linux-musl"
+
+curl -fsSLO "https://github.com/neshala/Sentinel-MCP/releases/download/${VERSION}/sentinel-mcp-${TARGET}.tar.gz"
+tar -xzf "sentinel-mcp-${TARGET}.tar.gz"
+install -m 0755 sentinel-mcp ~/.local/bin/sentinel-mcp
+cp config.example.toml ~/.config/sentinel-mcp/config.toml
+chmod 0600 ~/.config/sentinel-mcp/config.toml
+```
+
+### 2. CLI Commands
+
+```bash
+# Validate configuration
+sentinel-mcp --config config.toml check-config
+
+# One-shot non-root status (human-readable or JSON)
+sentinel-mcp --config config.toml status
+sentinel-mcp --config config.toml status --json
+
+# One-shot non-root CVE, DNF advisory, and EOL scan
+sentinel-mcp --config config.toml scan
+
+# Generate a standalone HTML or JSON report
+sentinel-mcp --config config.toml report --output report.html
+sentinel-mcp --config config.toml report --refresh-scan --format json
+
+# Open the interactive terminal dashboard (aliases: ui, dashboard)
+sentinel-mcp --config config.toml tui
+
+# Run the full background monitoring daemon + MCP HTTP server + GET /report
+sentinel-mcp --config config.toml run
+
+# Run the read-only MCP server over stdio directly
+sentinel-mcp --config config.toml mcp
+```
+
+### 3. Interactive TUI Hotkeys (`sentinel-mcp tui`)
+
+- `1`..`7` or `Tab` / `Left` / `Right`: Switch between Overview, Security/CVEs, EOL/Outdated, DB/Endpoints, Ports/Processes, Logs, and Alerts
+- `j` / `k` / `Up` / `Down` / `PgUp` / `PgDn`: Scroll rows
+- `f` (Security tab): Cycle CVE filter (`ALL` / `CRITICAL` / `HIGH` / `MEDIUM` / `LOW` / `KEV ONLY`)
+- `e` / `l` (Logs tab): Toggle errors-only mode and cycle configured log sources
+- `m` (Ports tab): Toggle top process sort between CPU and Memory
+- `r`: Refresh live metrics now | `s`: Trigger background CVE/EOL scan | `h`: Export HTML report | `q`: Quit
+
+---
+
+## MCP Client Configuration
+
+### Streamable HTTP (Recommended for Remote Servers Behind Tailscale or SSH Tunnel)
+
+Keep `bind_address = "127.0.0.1:8787"` on the server, forward over SSH (`ssh -N -L 8787:127.0.0.1:8787 user@server`) or Tailscale, and point your MCP client to:
+
+```json
+{
+  "mcpServers": {
+    "sentinel-prod-web-01": {
+      "url": "http://127.0.0.1:8787/mcp",
+      "headers": {
+        "Authorization": "Bearer YOUR_BEARER_TOKEN_FROM_CONFIG_TOML"
+      }
+    }
+  }
+}
+```
+
+### Stdio (Local Agent Execution)
+
+```json
+{
+  "mcpServers": {
+    "sentinel-local": {
+      "command": "/home/user/.local/bin/sentinel-mcp",
+      "args": ["--config", "/home/user/.config/sentinel-mcp/config.toml", "mcp"]
+    }
+  }
+}
+```
+
+---
+
+## Development & Testing
+
+```bash
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+## Documentation
+
+- [DEPLOY.md](DEPLOY.md): Non-root Linux deployment (`systemd --user`, `linger`, `nohup`/`cron`)
+- [SPEC.md](SPEC.md): Full architecture and module specification
+- [SECURITY.md](SECURITY.md): Security posture, redaction guarantees, and vulnerability reporting
+- [CONTRIBUTING.md](CONTRIBUTING.md): Contribution guidelines and PR checklist
+- [CHANGELOG.md](CHANGELOG.md): Release history
+
+## License
+
+MIT License. See [LICENSE](LICENSE) for details.

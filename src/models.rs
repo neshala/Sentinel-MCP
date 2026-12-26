@@ -1,0 +1,258 @@
+use std::net::IpAddr;
+
+use serde::{Deserialize, Serialize};
+
+/// Full point-in-time snapshot collected from the host without root privileges.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SystemSnapshot {
+    /// Unix timestamp in seconds (UTC).
+    pub recorded_at: i64,
+    pub hostname: String,
+    pub cpu_usage_percent: f32,
+    pub load_avg_1m: f64,
+    pub load_avg_5m: f64,
+    pub load_avg_15m: f64,
+    pub ram_used_bytes: u64,
+    pub ram_total_bytes: u64,
+    pub swap_used_bytes: u64,
+    pub swap_total_bytes: u64,
+    pub uptime_secs: u64,
+    pub disks: Vec<DiskMetric>,
+    pub top_cpu_processes: Vec<ProcessInfo>,
+    pub top_memory_processes: Vec<ProcessInfo>,
+    pub listening_ports: Vec<ListeningPort>,
+}
+
+impl SystemSnapshot {
+    /// RAM utilization percentage in the range `0.0..=100.0`.
+    pub fn ram_usage_percent(&self) -> f64 {
+        if self.ram_total_bytes == 0 {
+            0.0
+        } else {
+            (self.ram_used_bytes as f64 / self.ram_total_bytes as f64) * 100.0
+        }
+    }
+}
+
+/// Usage metrics for a single mounted filesystem.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DiskMetric {
+    pub name: String,
+    pub mount_point: String,
+    pub file_system: String,
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    pub used_bytes: u64,
+    pub used_percent: f64,
+    pub inodes_total: Option<u64>,
+    pub inodes_free: Option<u64>,
+}
+
+/// Summary of an individual OS process visible to the current non-root user.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProcessInfo {
+    pub pid: u32,
+    pub name: String,
+    pub cpu_usage_percent: f32,
+    pub memory_bytes: u64,
+}
+
+/// Transport protocol for a socket entry parsed from `/proc/net/*`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum SocketProtocol {
+    Tcp,
+    Tcp6,
+    Udp,
+    Udp6,
+}
+
+impl SocketProtocol {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Tcp6 => "tcp6",
+            Self::Udp => "udp",
+            Self::Udp6 => "udp6",
+        }
+    }
+}
+
+/// A listening (or bound) network socket parsed from `/proc/net/{tcp,tcp6,udp,udp6}`.
+///
+/// Process attribution (`pid`, `process_name`) is populated on a best-effort basis
+/// for processes owned by the current unprivileged user and remains `None` when
+/// `/proc/<pid>/fd` is not readable.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ListeningPort {
+    pub protocol: SocketProtocol,
+    pub local_addr: IpAddr,
+    pub local_port: u16,
+    pub state: String,
+    pub uid: u32,
+    pub inode: u64,
+    pub pid: Option<u32>,
+    pub process_name: Option<String>,
+}
+
+/// Outcome of a single HTTP/HTTPS or TCP health check against a configured endpoint.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EndpointCheckResult {
+    pub name: String,
+    pub url: String,
+    pub healthy: bool,
+    pub status_code: Option<u16>,
+    pub latency_ms: u64,
+    pub error_message: Option<String>,
+}
+
+/// High-level alert category matching the webhook JSON schema.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AlertCategory {
+    Metric,
+    Endpoint,
+    Log,
+    Cve,
+}
+
+impl AlertCategory {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Metric => "metric",
+            Self::Endpoint => "endpoint",
+            Self::Log => "log",
+            Self::Cve => "cve",
+        }
+    }
+}
+
+/// Standardized JSON payload sent to webhook targets (and summarized for Telegram).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AlertPayload {
+    pub event_id: String,
+    pub timestamp: String,
+    pub server: String,
+    pub category: AlertCategory,
+    pub severity: crate::config::AlertSeverity,
+    pub title: String,
+    pub summary: String,
+    pub details: serde_json::Value,
+}
+
+/// Persisted alert delivery record stored in SQLite `alert_history`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AlertRecord {
+    pub event_id: String,
+    pub recorded_at: i64,
+    pub rule_key: String,
+    pub channel: String,
+    pub category: String,
+    pub severity: String,
+    pub title: String,
+    pub summary: String,
+    pub details: serde_json::Value,
+    pub delivered: bool,
+}
+
+/// Local software package or runtime discovered without root privileges.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct InventoryPackage {
+    pub name: String,
+    pub version: String,
+    /// OSV ecosystem name (e.g., `Debian`, `Ubuntu`, `crates.io`, `npm`, `Packagist`, `Runtime`).
+    pub ecosystem: String,
+    /// Where this item was discovered (e.g., `/var/lib/dpkg/status`, `Cargo.lock`, `php -v`).
+    pub source: String,
+}
+
+/// Vulnerability record cached in SQLite `cve_cache`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CveFinding {
+    pub cve_id: String,
+    pub package_name: String,
+    pub package_version: String,
+    pub ecosystem: String,
+    /// Normalized severity: `CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, or `UNKNOWN`.
+    pub severity: String,
+    pub in_kev: bool,
+    pub ai_watchlist_match: bool,
+    pub summary: String,
+    pub first_seen_at: i64,
+    pub last_seen_at: i64,
+}
+
+/// Lifecycle / patch freshness status for an installed OS or runtime component.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum EolStatus {
+    Eol,
+    EolSoon,
+    Outdated,
+    Current,
+    Unknown,
+}
+
+impl EolStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Eol => "EOL",
+            Self::EolSoon => "EOL_SOON",
+            Self::Outdated => "OUTDATED",
+            Self::Current => "CURRENT",
+            Self::Unknown => "UNKNOWN",
+        }
+    }
+
+    pub fn is_issue(&self) -> bool {
+        matches!(self, Self::Eol | Self::EolSoon | Self::Outdated)
+    }
+}
+
+/// Result of checking a local OS distro or runtime version against endoflife.date.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EolCheckResult {
+    pub product: String,
+    pub installed_version: String,
+    pub cycle: Option<String>,
+    pub latest_in_cycle: Option<String>,
+    pub latest_overall: Option<String>,
+    pub eol_date: Option<String>,
+    pub days_until_eol: Option<i64>,
+    pub status: EolStatus,
+    pub summary: String,
+    pub checked_at: i64,
+}
+
+/// Result of a single strictly read-only custom numeric SQL threshold check.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DatabaseCustomCheckResult {
+    pub name: String,
+    pub value: Option<f64>,
+    /// One of "ok", "warning", "critical", "error".
+    pub status: String,
+    pub error_message: Option<String>,
+}
+
+/// Point-in-time read-only health report for a configured database instance.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DatabaseCheckResult {
+    pub name: String,
+    pub engine: String,
+    pub healthy: bool,
+    pub latency_ms: u64,
+    pub server_version: Option<String>,
+    pub database_name: Option<String>,
+    pub uptime_secs: Option<u64>,
+    pub threads_connected: Option<u64>,
+    pub max_connections: Option<u64>,
+    pub connection_usage_percent: Option<f64>,
+    pub threads_running: Option<u64>,
+    pub slow_queries: Option<u64>,
+    pub aborted_connects: Option<u64>,
+    pub database_size_bytes: Option<u64>,
+    pub custom_checks: Vec<DatabaseCustomCheckResult>,
+    pub error_message: Option<String>,
+}
+
+

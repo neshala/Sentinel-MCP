@@ -1,0 +1,618 @@
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use chrono::Utc;
+use clap::Parser;
+use serde::Serialize;
+use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
+use tracing::{error, info, warn};
+use tracing_subscriber::EnvFilter;
+
+use sentinel_mcp::alerts::AlertEngine;
+use sentinel_mcp::cli::{Cli, Command};
+use sentinel_mcp::collector::Collector;
+use sentinel_mcp::config::{Config, McpTransport};
+use sentinel_mcp::logs::{self, LogQuery, LogTracker};
+use sentinel_mcp::mcp::{self, SentinelMcpServer};
+use sentinel_mcp::models::{DatabaseCheckResult, EndpointCheckResult, SystemSnapshot};
+use sentinel_mcp::report::{self, ReportData};
+use sentinel_mcp::security::SecurityScanner;
+use sentinel_mcp::storage::Storage;
+use sentinel_mcp::tui;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    init_tracing();
+    let cli = Cli::parse();
+
+    match cli.command {
+        Command::CheckConfig => cmd_check_config(&cli.config),
+        Command::Status { json } => cmd_status(&cli.config, json).await,
+        Command::Run => cmd_run(&cli.config).await,
+        Command::Mcp => cmd_mcp_stdio(&cli.config).await,
+        Command::Scan { json } => cmd_scan(&cli.config, json).await,
+        Command::Report {
+            output,
+            format,
+            refresh_scan,
+        } => cmd_report(&cli.config, output.as_deref(), &format, refresh_scan).await,
+        Command::Tui { refresh_secs } => cmd_tui(&cli.config, refresh_secs).await,
+    }
+}
+
+fn init_tracing() {
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("sentinel_mcp=info,warn"));
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(filter)
+        .with_target(false)
+        .init();
+}
+
+fn load_config_or_default(path: &Path) -> Result<Config> {
+    if path.exists() {
+        Config::from_file(path)
+            .with_context(|| format!("failed to load config '{}'", path.display()))
+    } else {
+        warn!(
+            path = %path.display(),
+            "config file not found; using default settings"
+        );
+        Ok(Config::default())
+    }
+}
+
+fn cmd_check_config(path: &Path) -> Result<()> {
+    let cfg = Config::from_file(path)
+        .with_context(|| format!("invalid configuration at '{}'", path.display()))?;
+
+    let enabled_webhooks = cfg.alerts.webhooks.iter().filter(|w| w.enabled).count();
+    let tg_enabled = cfg
+        .alerts
+        .telegram
+        .as_ref()
+        .map(|t| t.enabled)
+        .unwrap_or(false);
+
+    println!("Configuration OK: {}", path.display());
+    println!("  Hostname:      {}", cfg.effective_hostname());
+    println!("  Poll interval: {}s", cfg.server.poll_interval_secs);
+    println!("  SQLite path:   {}", cfg.server.sqlite_path.display());
+    println!("  Retention:     {} days", cfg.server.retention_days);
+    println!(
+        "  MCP server:    {} ({:?}, bind: {})",
+        if cfg.mcp.enabled { "enabled" } else { "disabled" },
+        cfg.mcp.transport,
+        cfg.mcp.bind_address
+    );
+    println!("  Endpoints:     {}", cfg.endpoints.len());
+    println!("  Databases:     {}", cfg.databases.len());
+    println!("  Log sources:   {}", cfg.logs.len());
+    println!(
+        "  CVE & EOL:     every {}h (check_eol={})",
+        cfg.security.scan_interval_hours, cfg.security.check_eol
+    );
+    println!(
+        "  Alerts:        telegram={}, webhooks={}/{} enabled",
+        tg_enabled,
+        enabled_webhooks,
+        cfg.alerts.webhooks.len()
+    );
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct StatusReport {
+    snapshot: SystemSnapshot,
+    endpoints: Vec<EndpointCheckResult>,
+    databases: Vec<DatabaseCheckResult>,
+}
+
+async fn cmd_status(path: &Path, json: bool) -> Result<()> {
+    let cfg = load_config_or_default(path)?;
+    let mut collector = Collector::new(cfg).context("failed to initialize collector")?;
+    let (snapshot, endpoints, databases) = collector.collect_once().await;
+
+    if json {
+        let report = StatusReport {
+            snapshot,
+            endpoints,
+            databases,
+        };
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
+    print_human_status(&snapshot, &endpoints, &databases);
+    Ok(())
+}
+
+async fn cmd_mcp_stdio(path: &Path) -> Result<()> {
+    let cfg = load_config_or_default(path)?;
+    let storage = Storage::open(&cfg.server.sqlite_path).with_context(|| {
+        format!(
+            "failed to open SQLite database at '{}'",
+            cfg.server.sqlite_path.display()
+        )
+    })?;
+    let scanner = SecurityScanner::new(cfg.clone(), storage.clone())
+        .context("failed to initialize security scanner")?;
+    let server = SentinelMcpServer::new(cfg, storage, scanner);
+
+    info!("starting sentinel-mcp read-only MCP server on stdio");
+    mcp::serve_stdio(server).await
+}
+
+async fn cmd_scan(path: &Path, json: bool) -> Result<()> {
+    let cfg = load_config_or_default(path)?;
+    let storage = Storage::open(&cfg.server.sqlite_path).with_context(|| {
+        format!(
+            "failed to open SQLite database at '{}'",
+            cfg.server.sqlite_path.display()
+        )
+    })?;
+    let scanner = SecurityScanner::new(cfg, storage)
+        .context("failed to initialize security scanner")?;
+
+    let report = scanner.run_scan(false).await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
+    println!("Sentinel-MCP Security Scan Complete ({}ms)", report.duration_ms);
+    println!("  Inventory packages:   {}", report.inventory_packages);
+    println!("  Total CVE findings:   {}", report.total_findings);
+    println!("  Newly discovered:     {}", report.newly_discovered.len());
+    println!("  CISA KEV matches:     {}", report.kev_matches);
+    println!("  AI watchlist matches: {}", report.ai_watchlist_matches);
+    println!(
+        "  EOL/Outdated checks:  {} ({} issues)",
+        report.eol_checked, report.outdated_or_eol_count
+    );
+    for eol in &report.eol_results {
+        println!(
+            "    - [{:8}] {} {} (latest_cycle={:?}, eol={:?})",
+            eol.status.as_str(),
+            eol.product,
+            eol.installed_version,
+            eol.latest_in_cycle.as_deref().unwrap_or("-"),
+            eol.eol_date.as_deref().unwrap_or("-")
+        );
+    }
+    for finding in report.newly_discovered.iter().take(20) {
+        println!(
+            "    - [{}] {} ({} {} / {}) kev={} {}",
+            finding.severity,
+            finding.cve_id,
+            finding.package_name,
+            finding.package_version,
+            finding.ecosystem,
+            finding.in_kev,
+            finding.summary
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_report(
+    path: &Path,
+    output: Option<&Path>,
+    format: &str,
+    refresh_scan: bool,
+) -> Result<()> {
+    let cfg = load_config_or_default(path)?;
+    let storage = Storage::open(&cfg.server.sqlite_path).with_context(|| {
+        format!(
+            "failed to open SQLite database at '{}'",
+            cfg.server.sqlite_path.display()
+        )
+    })?;
+
+    let mut collector = Collector::new(cfg.clone()).context("failed to initialize collector")?;
+    let (snapshot, endpoints, databases) = collector.collect_once().await;
+
+    let cached_cves = storage.query_cve_findings(None, false).unwrap_or_default();
+    let cached_eol = storage.query_eol_findings(false).unwrap_or_default();
+
+    if refresh_scan || (cached_cves.is_empty() && cached_eol.is_empty()) {
+        let scanner = SecurityScanner::new(cfg.clone(), storage.clone())
+            .context("failed to initialize security scanner")?;
+        if let Err(err) = scanner.run_scan(false).await {
+            warn!(error = %err, "security scan during report generation failed; using cached data");
+        }
+    }
+
+    let cve_findings = storage.query_cve_findings(None, false).unwrap_or_default();
+    let eol_findings = storage.query_eol_findings(false).unwrap_or_default();
+    let recent_alerts = storage.recent_alerts(50).unwrap_or_default();
+    let recent_log_errors = logs::query_logs(
+        &cfg.logs,
+        &LogQuery {
+            errors_only: true,
+            max_lines: Some(80),
+            ..Default::default()
+        },
+    )
+    .unwrap_or(logs::LogQueryResult {
+        lines: Vec::new(),
+        skipped_sources: Vec::new(),
+        total_matched: 0,
+    });
+
+    let report_data = ReportData {
+        generated_at: Utc::now().to_rfc3339(),
+        sentinel_version: env!("CARGO_PKG_VERSION").to_string(),
+        hostname: cfg.effective_hostname(),
+        snapshot,
+        endpoints,
+        databases,
+        cve_findings,
+        eol_findings,
+        recent_alerts,
+        recent_log_errors,
+    };
+
+    let rendered = match format.trim().to_ascii_lowercase().as_str() {
+        "json" => serde_json::to_string_pretty(&report_data)?,
+        "html" => report::render_html(&report_data),
+        other => anyhow::bail!("unsupported report format '{other}' (expected 'html' or 'json')"),
+    };
+
+    if let Some(out_path) = output {
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::write(out_path, &rendered)
+            .with_context(|| format!("failed to write report to '{}'", out_path.display()))?;
+        println!(
+            "Report written to {} ({} bytes)",
+            out_path.display(),
+            rendered.len()
+        );
+    } else {
+        println!("{rendered}");
+    }
+
+    Ok(())
+}
+
+async fn cmd_tui(path: &Path, refresh_secs: u64) -> Result<()> {
+    let cfg = load_config_or_default(path)?;
+    let storage = Storage::open(&cfg.server.sqlite_path).with_context(|| {
+        format!(
+            "failed to open SQLite database at '{}'",
+            cfg.server.sqlite_path.display()
+        )
+    })?;
+    tui::run_tui(cfg, storage, refresh_secs).await
+}
+
+async fn cmd_run(path: &Path) -> Result<()> {
+    let cfg = Config::from_file(path)
+        .with_context(|| format!("failed to load config '{}'", path.display()))?;
+
+    let storage = Storage::open(&cfg.server.sqlite_path).with_context(|| {
+        format!(
+            "failed to open SQLite database at '{}'",
+            cfg.server.sqlite_path.display()
+        )
+    })?;
+
+    let hostname = cfg.effective_hostname();
+    let poll_interval = Duration::from_secs(cfg.server.poll_interval_secs);
+    let retention_secs = (cfg.server.retention_days as i64).saturating_mul(86_400);
+    let scan_interval = Duration::from_secs(cfg.security.scan_interval_hours.saturating_mul(3600));
+
+    let alert_engine = Arc::new(Mutex::new(
+        AlertEngine::new(cfg.clone(), storage.clone())
+            .context("failed to initialize alert engine")?,
+    ));
+    let scanner = SecurityScanner::new(cfg.clone(), storage.clone())
+        .context("failed to initialize security scanner")?;
+
+    let ct = CancellationToken::new();
+
+    // 1. Background periodic non-root CVE & AI Threat Scanner
+    let scanner_task = {
+        let scanner = scanner.clone();
+        let alerts = alert_engine.clone();
+        let hostname = hostname.clone();
+        let ct = ct.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(scan_interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+            loop {
+                tokio::select! {
+                    _ = ct.cancelled() => break,
+                    _ = ticker.tick() => {
+                        match scanner.run_scan(false).await {
+                            Ok(report) => {
+                                info!(
+                                    packages = report.inventory_packages,
+                                    findings = report.total_findings,
+                                    newly_discovered = report.newly_discovered.len(),
+                                    kev_matches = report.kev_matches,
+                                    eol_issues = report.outdated_or_eol_count,
+                                    duration_ms = report.duration_ms,
+                                    "completed periodic security scan"
+                                );
+                                if !report.newly_discovered.is_empty()
+                                    || report.outdated_or_eol_count > 0
+                                {
+                                    let engine = alerts.lock().await;
+                                    engine.process_security_results(
+                                        &hostname,
+                                        &report.newly_discovered,
+                                        &report.eol_results,
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                warn!(error = %err, "periodic security scan failed");
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    };
+
+    // 2. Background metric, log triage, endpoint, and alerting collector loop
+    let collector_task = {
+        let cfg_loop = cfg.clone();
+        let storage_loop = storage.clone();
+        let alerts = alert_engine.clone();
+        let ct = ct.clone();
+        let mut collector = Collector::new(cfg.clone()).context("failed to initialize collector")?;
+        let mut log_tracker = LogTracker::new();
+        log_tracker.prime(&cfg.logs);
+
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(poll_interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+            loop {
+                tokio::select! {
+                    _ = ct.cancelled() => break,
+                    _ = ticker.tick() => {
+                        let (snapshot, endpoint_results, db_results) = collector.collect_once().await;
+                        let ts = snapshot.recorded_at;
+
+                        if let Err(err) = storage_loop.insert_snapshot(&snapshot) {
+                            error!(error = %err, "failed to persist system snapshot");
+                        }
+                        if let Err(err) = storage_loop.insert_endpoint_checks(ts, &endpoint_results) {
+                            error!(error = %err, "failed to persist endpoint checks");
+                        }
+                        if let Err(err) = storage_loop.insert_database_checks(ts, &db_results) {
+                            error!(error = %err, "failed to persist database checks");
+                        }
+
+                        let log_batches = log_tracker.poll_errors(&cfg_loop.logs);
+                        {
+                            let mut engine = alerts.lock().await;
+                            engine.process_collection(
+                                &snapshot,
+                                &endpoint_results,
+                                &db_results,
+                                &log_batches,
+                            );
+                        }
+
+                        let cutoff = Utc::now().timestamp().saturating_sub(retention_secs);
+                        if let Err(err) = storage_loop.prune_before(cutoff) {
+                            warn!(error = %err, "failed to prune expired records");
+                        }
+
+                        let unhealthy = endpoint_results.iter().filter(|e| !e.healthy).count();
+                        let unhealthy_dbs = db_results.iter().filter(|d| !d.healthy).count();
+                        info!(
+                            cpu_pct = format_args!("{:.1}", snapshot.cpu_usage_percent),
+                            ram_pct = format_args!("{:.1}", snapshot.ram_usage_percent()),
+                            listening_ports = snapshot.listening_ports.len(),
+                            endpoints_total = endpoint_results.len(),
+                            endpoints_unhealthy = unhealthy,
+                            databases_total = db_results.len(),
+                            databases_unhealthy = unhealthy_dbs,
+                            log_error_batches = log_batches.len(),
+                            "collected snapshot and evaluated alert rules"
+                        );
+                    }
+                }
+            }
+        })
+    };
+
+    // 3. Optional built-in read-only MCP server
+    info!(
+        hostname = %hostname,
+        poll_interval_secs = poll_interval.as_secs(),
+        mcp_enabled = cfg.mcp.enabled,
+        mcp_transport = ?cfg.mcp.transport,
+        "sentinel-mcp daemon started"
+    );
+
+    if cfg.mcp.enabled {
+        let mcp_server = SentinelMcpServer::new(cfg.clone(), storage.clone(), scanner);
+        match cfg.mcp.transport {
+            McpTransport::Stdio => {
+                tokio::select! {
+                    _ = shutdown_signal() => {
+                        info!("received shutdown signal, exiting cleanly");
+                    }
+                    res = mcp::serve_stdio(mcp_server) => {
+                        if let Err(err) = res {
+                            error!(error = %err, "MCP stdio server exited with error");
+                        }
+                    }
+                }
+            }
+            McpTransport::Http => {
+                let bearer = cfg
+                    .mcp
+                    .bearer_token
+                    .clone()
+                    .unwrap_or_default();
+                let bind = cfg.mcp.bind_address.clone();
+                let http_ct = ct.clone();
+
+                let http_task = tokio::spawn(async move {
+                    if let Err(err) = mcp::http::serve_http(mcp_server, &bind, bearer, http_ct).await {
+                        error!(error = %err, "MCP HTTP server failed");
+                    }
+                });
+
+                shutdown_signal().await;
+                info!("received shutdown signal, stopping services cleanly");
+                ct.cancel();
+                let _ = http_task.await;
+            }
+        }
+    } else {
+        shutdown_signal().await;
+        info!("received shutdown signal, exiting cleanly");
+    }
+
+    ct.cancel();
+    let _ = collector_task.await;
+    let _ = scanner_task.await;
+
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
+            sigterm.recv().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
+fn print_human_status(
+    snapshot: &SystemSnapshot,
+    endpoints: &[EndpointCheckResult],
+    databases: &[DatabaseCheckResult],
+) {
+    println!("Sentinel-MCP Status: {}", snapshot.hostname);
+    println!(
+        "  Uptime: {}s | Load avg: {:.2} {:.2} {:.2}",
+        snapshot.uptime_secs, snapshot.load_avg_1m, snapshot.load_avg_5m, snapshot.load_avg_15m
+    );
+    println!(
+        "  CPU:    {:.1}% | RAM: {:.1}% ({} / {} MiB) | Swap: {} / {} MiB",
+        snapshot.cpu_usage_percent,
+        snapshot.ram_usage_percent(),
+        snapshot.ram_used_bytes / (1024 * 1024),
+        snapshot.ram_total_bytes / (1024 * 1024),
+        snapshot.swap_used_bytes / (1024 * 1024),
+        snapshot.swap_total_bytes / (1024 * 1024),
+    );
+
+    if !snapshot.disks.is_empty() {
+        println!("  Disks:");
+        for d in &snapshot.disks {
+            println!(
+                "    - {} ({}) {:.1}% used ({} / {} GiB)",
+                d.mount_point,
+                d.file_system,
+                d.used_percent,
+                d.used_bytes / (1024 * 1024 * 1024),
+                d.total_bytes / (1024 * 1024 * 1024),
+            );
+        }
+    }
+
+    println!("  Listening ports ({}):", snapshot.listening_ports.len());
+    for port in snapshot.listening_ports.iter().take(15) {
+        let proc_info = match (&port.pid, &port.process_name) {
+            (Some(pid), Some(name)) => format!("{name} (pid {pid})"),
+            (Some(pid), None) => format!("pid {pid}"),
+            _ => "unreadable/non-owned".to_string(),
+        };
+        println!(
+            "    - {:4} {}:{} [{}] uid={} {}",
+            port.protocol.as_str(),
+            port.local_addr,
+            port.local_port,
+            port.state,
+            port.uid,
+            proc_info
+        );
+    }
+
+    if !endpoints.is_empty() {
+        println!("  Endpoints ({}):", endpoints.len());
+        for ep in endpoints {
+            let status = if ep.healthy { "OK" } else { "FAIL" };
+            let detail = ep
+                .error_message
+                .as_deref()
+                .map(|m| format!(" ({m})"))
+                .unwrap_or_default();
+            println!(
+                "    - [{}] {} ({}) {}ms{}",
+                status, ep.name, ep.url, ep.latency_ms, detail
+            );
+        }
+    }
+
+    if !databases.is_empty() {
+        println!("  Databases ({}):", databases.len());
+        for db in databases {
+            let status = if db.healthy { "OK" } else { "FAIL" };
+            if db.healthy {
+                let ver = db.server_version.as_deref().unwrap_or("unknown");
+                let conns = match (db.threads_connected, db.max_connections) {
+                    (Some(c), Some(m)) => format!("{c}/{m} conns"),
+                    _ => "conns n/a".to_string(),
+                };
+                let slow = db
+                    .slow_queries
+                    .map(|s| format!(" slow={s}"))
+                    .unwrap_or_default();
+                let size_mb = db
+                    .database_size_bytes
+                    .map(|b| format!(" size={}MiB", b / (1024 * 1024)))
+                    .unwrap_or_default();
+                println!(
+                    "    - [{}] {} ({} / {}) {}ms {}{}{}",
+                    status, db.name, db.engine, ver, db.latency_ms, conns, slow, size_mb
+                );
+                for check in &db.custom_checks {
+                    println!(
+                        "      * check '{}': {:?} [{}]",
+                        check.name, check.value, check.status
+                    );
+                }
+            } else {
+                let err = db.error_message.as_deref().unwrap_or("failed");
+                println!(
+                    "    - [{}] {} ({}) {}ms ({})",
+                    status, db.name, db.engine, db.latency_ms, err
+                );
+            }
+        }
+    }
+}

@@ -1,0 +1,113 @@
+name: Release Static Linux Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: Test & Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+          - target: aarch64-unknown-linux-musl
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup musl cross toolchain
+        uses: taiki-e/setup-cross-toolchain-action@v1
+        with:
+          target: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build static release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Verify static linkage (x86_64)
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          file "target/${{ matrix.target }}/release/sentinel-mcp"
+          ldd "target/${{ matrix.target }}/release/sentinel-mcp" 2>&1 || true
+
+      - name: Package release archive
+        run: |
+          mkdir -p dist/pkg
+          cp "target/${{ matrix.target }}/release/sentinel-mcp" dist/pkg/sentinel-mcp
+          cp config.example.toml dist/pkg/config.example.toml
+          chmod +x dist/pkg/sentinel-mcp
+          tar -czf "dist/sentinel-mcp-${{ matrix.target }}.tar.gz" -C dist/pkg sentinel-mcp config.example.toml
+
+      - name: Upload target archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sentinel-mcp-${{ matrix.target }}
+          path: dist/sentinel-mcp-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Package Checksums & Publish Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download built archives
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          sha256sum sentinel-mcp-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload complete release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sentinel-mcp-release-bundle
+          path: release-assets/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/sentinel-mcp-*.tar.gz
+            release-assets/SHA256SUMS.txt

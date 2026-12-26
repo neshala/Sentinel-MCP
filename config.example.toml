@@ -1,0 +1,112 @@
+# Sentinel-MCP Configuration Example
+# Copy this file to config.toml and adjust values for your server.
+
+[server]
+# Optional hostname override. When omitted, the system hostname is detected automatically.
+hostname = "prod-web-01"
+# Metric and endpoint polling interval in seconds.
+poll_interval_secs = 30
+# Path to the local SQLite database file.
+sqlite_path = "./sentinel.db"
+# Number of days to retain historical metrics and endpoint checks.
+retention_days = 7
+# Number of top processes to capture per snapshot.
+top_processes_count = 10
+
+[mcp]
+# Enable or disable the built-in read-only MCP server (activated in Phase 2).
+enabled = true
+# Supported transports: "stdio" | "http"
+transport = "http"
+# Bind address for Streamable HTTP transport (prefer loopback behind Tailscale/Cloudflare Tunnel).
+bind_address = "127.0.0.1:8787"
+# Static Bearer token required when transport = "http".
+bearer_token = "replace-with-a-strong-random-token"
+
+[thresholds]
+cpu_percent = 85.0
+ram_percent = 85.0
+disk_percent = 90.0
+# Duration in seconds a threshold must remain breached before alerting.
+sustained_secs = 120
+
+[[endpoints]]
+name = "local-web"
+url = "http://127.0.0.1:8080/health"
+expected_status = 200
+timeout_secs = 5
+
+[[endpoints]]
+name = "local-db-tcp"
+url = "tcp://127.0.0.1:3306"
+timeout_secs = 3
+
+# Optional read-only database health & SQL threshold checks (MariaDB, MySQL, PostgreSQL).
+# Uses local client binaries without a shell (honors ~/.my.cnf or env-var passwords).
+# [[databases]]
+# name = "app-mariadb"
+# engine = "mariadb"
+# defaults_file = "/home/youruser/.my.cnf"
+# timeout_secs = 5
+# max_connection_usage_percent = 80.0
+# slow_query_spike_threshold = 5
+#
+# [[databases.checks]]
+# name = "failed-jobs"
+# query = "SELECT COUNT(*) FROM failed_jobs"
+# warn_above = 10.0
+# critical_above = 50.0
+
+[[logs]]
+name = "app-errors"
+path = "/var/log/app/error.log"
+error_regex = "(?i)(error|critical|fatal|oom|5\\d\\d)"
+
+[security]
+# Schedule interval in hours for non-root inventory, CVE, and EOL scans.
+scan_interval_hours = 6
+# Check installed OS distribution and runtimes against endoflife.date for EOL/outdated versions.
+check_eol = true
+# Warn when a release cycle reaches End-of-Life within this many days.
+eol_warn_days = 90
+# Optional project lockfiles to include in dependency CVE scans.
+lockfile_paths = [
+  "/srv/app/Cargo.lock",
+  "/srv/app/package-lock.json",
+  "/srv/app/composer.lock",
+]
+# Optional user-space runtime version commands to inspect (non-root only).
+extra_runtime_commands = [
+  "php -v",
+  "node -v",
+  "openssl version",
+]
+# Keywords for tracking emerging AI, MCP, and supply-chain vulnerabilities.
+watchlist_keywords = [
+  "mcp",
+  "model context protocol",
+  "langchain",
+  "openai",
+  "anthropic",
+  "prompt injection",
+]
+
+[alerts.telegram]
+enabled = false
+bot_token = "123456789:REPLACE_WITH_TELEGRAM_BOT_TOKEN"
+chat_id = "123456789"
+cooldown_minutes = 15
+
+[[alerts.webhooks]]
+name = "ops-bot"
+enabled = true
+url = "https://hooks.example.com/webhook/sentinel"
+method = "POST"
+min_severity = "warning"
+timeout_secs = 10
+cooldown_minutes = 15
+hmac_secret = "optional-shared-secret"
+
+[alerts.webhooks.headers]
+Authorization = "Bearer YOUR_WEBHOOK_TOKEN"
+Content-Type = "application/json"
