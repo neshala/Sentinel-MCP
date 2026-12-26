@@ -13,6 +13,22 @@
 
 **Sentinel-MCP** is a lightweight (~5 MiB static binary, ~4 MiB RAM), single-binary, **strictly non-root** Linux server monitoring and security triage daemon written in **Rust**. It combines continuous host, database, log, and vulnerability monitoring with a built-in **read-only MCP (Model Context Protocol)** server, an interactive **terminal dashboard (`tui`)**, and **standalone HTML reports**.
 
+### Quick Install (Non-Root Linux, SHA-256 Verified, No `sudo`)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/neshala/Sentinel-MCP/main/scripts/install.sh | sh
+```
+
+> Supports `x86_64` and `aarch64` static `musl` Linux binaries with zero runtime dependencies. See [DEPLOY.md](DEPLOY.md) for manual downloads, `systemd --user`, and `nohup`/`cron @reboot` setup.
+
+---
+
+## Interactive Terminal Dashboard (`sentinel-mcp tui`)
+
+Inspect live CPU/RAM gauges, non-root listening ports, MariaDB/PostgreSQL health, CVE/DNF advisories, EOL runtimes, and redacted logs directly over SSH:
+
+![Sentinel-MCP Interactive Terminal Dashboard](docs/screenshots/tui-demo.gif)
+
 ---
 
 ## Why Sentinel-MCP?
@@ -104,17 +120,7 @@ Sentinel-MCP supports both **`stdio`** (local AI clients) and **`Streamable HTTP
 
 ---
 
-## Quick Start
-
-### 1. One-Line Non-Root Linux Install (SHA-256 Verified, No `sudo`)
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/neshala/Sentinel-MCP/main/scripts/install.sh | sh
-```
-
-Or download manually (`x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl`) from [GitHub Releases](https://github.com/neshala/Sentinel-MCP/releases) (see [DEPLOY.md](DEPLOY.md) for `SHA256SUMS.txt` verification, `systemd --user`, and `nohup`/`cron @reboot` setup).
-
-### 2. CLI Commands
+## Usage & CLI Commands
 
 ```bash
 # Validate configuration
@@ -141,7 +147,7 @@ sentinel-mcp --config config.toml run
 sentinel-mcp --config config.toml mcp
 ```
 
-### 3. Interactive TUI Hotkeys (`sentinel-mcp tui`)
+### Interactive TUI Hotkeys (`sentinel-mcp tui`)
 
 - `1`..`7` or `Tab` / `Left` / `Right`: Switch between Overview, Security/CVEs, EOL/Outdated, DB/Endpoints, Ports/Processes, Logs, and Alerts
 - `j` / `k` / `Up` / `Down` / `PgUp` / `PgDn`: Scroll rows
