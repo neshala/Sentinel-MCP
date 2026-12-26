@@ -347,7 +347,7 @@ fn render_security(frame: &mut Frame, area: Rect, app: &TuiApp) {
     let table = Table::new(
         rows,
         [
-            Constraint::Length(12),
+            Constraint::Length(15),
             Constraint::Length(24),
             Constraint::Length(22),
             Constraint::Length(18),
