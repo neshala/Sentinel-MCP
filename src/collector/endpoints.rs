@@ -18,7 +18,7 @@ impl EndpointChecker {
     pub fn new() -> Result<Self, reqwest::Error> {
         let client = Client::builder()
             .user_agent(concat!("sentinel-monitor/", env!("CARGO_PKG_VERSION")))
-            .redirect(reqwest::redirect::Policy::limited(5))
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         Ok(Self { client })
     }
@@ -88,7 +88,7 @@ async fn check_http_endpoint(client: &Client, ep: &EndpointConfig) -> EndpointCh
             healthy: false,
             status_code: None,
             latency_ms: start.elapsed().as_millis() as u64,
-            error_message: Some(err.to_string()),
+            error_message: Some(err.without_url().to_string()),
         },
     }
 }

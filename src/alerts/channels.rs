@@ -53,7 +53,7 @@ pub async fn send_telegram(
             .json(&body)
             .send()
             .await
-            .map_err(|e| RetryError::Retryable(e.to_string()))?;
+            .map_err(|e| RetryError::Retryable(e.without_url().to_string()))?;
 
         let status = resp.status();
         if status.is_success() {
@@ -119,7 +119,7 @@ pub async fn send_webhook(
             let resp = req
                 .send()
                 .await
-                .map_err(|e| RetryError::Retryable(e.to_string()))?;
+                .map_err(|e| RetryError::Retryable(e.without_url().to_string()))?;
 
             let status = resp.status();
             if status.is_success() {
@@ -309,5 +309,54 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn webhook_transport_errors_strip_secret_urls() {
+        // Bind and drop a local port so connection is immediately refused without hitting external DNS.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let secret_token = "SUPER_SECRET_BOT_TOKEN_998877";
+        let cfg = WebhookAlertConfig {
+            name: "secret-hook".to_string(),
+            enabled: true,
+            url: format!("http://{addr}/bot{secret_token}/sendMessage?api_key={secret_token}"),
+            method: "POST".to_string(),
+            min_severity: AlertSeverity::Info,
+            timeout_secs: 1,
+            cooldown_minutes: 15,
+            hmac_secret: None,
+            headers: HashMap::new(),
+        };
+
+        let payload = AlertPayload {
+            event_id: "evt-err".to_string(),
+            timestamp: "2026-12-26T14:55:00Z".to_string(),
+            server: "node-1".to_string(),
+            category: AlertCategory::Endpoint,
+            severity: AlertSeverity::Critical,
+            title: "Down".to_string(),
+            summary: "Endpoint down".to_string(),
+            details: json!({}),
+        };
+
+        let client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let err = send_webhook(&client, &cfg, &payload)
+            .await
+            .expect_err("connection to closed port must fail");
+
+        assert!(
+            !err.contains(secret_token),
+            "transport error leaked secret URL token: {err}"
+        );
+        assert!(
+            !err.contains("/sendMessage"),
+            "transport error leaked URL path: {err}"
+        );
     }
 }

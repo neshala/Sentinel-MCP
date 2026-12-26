@@ -1,15 +1,20 @@
 pub mod schema;
 
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use thiserror::Error;
 
 use crate::models::{
     AlertRecord, CveFinding, DatabaseCheckResult, EndpointCheckResult, EolCheckResult,
     SystemSnapshot,
 };
+
+const READ_POOL_SIZE: usize = 3;
+const BUSY_TIMEOUT_MS: u64 = 5_000;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -19,56 +24,89 @@ pub enum StorageError {
     #[error("failed to serialize or deserialize stored JSON: {0}")]
     Json(#[from] serde_json::Error),
 
-    #[error("failed to create parent directory for database: {0}")]
+    #[error("failed to create parent directory or set permissions for database: {0}")]
     Io(#[from] std::io::Error),
 
     #[error("storage lock poisoned")]
     LockPoisoned,
 }
 
-/// Thread-safe embedded SQLite handle for metrics, alerts, and CVE caching.
+/// Thread-safe embedded SQLite handle with a dedicated writer connection and a bounded
+/// read-only connection pool (for file-backed databases) so readers never block on writes.
 #[derive(Clone)]
 pub struct Storage {
-    conn: Arc<Mutex<Connection>>,
+    writer: Arc<Mutex<Connection>>,
+    readers: Arc<Vec<Mutex<Connection>>>,
+    next_reader: Arc<AtomicUsize>,
 }
 
 impl Storage {
-    /// Open (or create) an on-disk SQLite database and apply the schema.
+    /// Open (or create) an on-disk SQLite database with restrictive permissions
+    /// (`0700` directory, `0600` database file on Unix) and apply the schema + migrations.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
+                create_private_dir_all(parent)?;
             }
         }
-        let conn = Connection::open(path)?;
-        Self::init(conn)
+        let writer = Connection::open(path)?;
+        configure_connection(&writer, false)?;
+        apply_schema_and_migrations(&writer)?;
+        restrict_file_permissions(path)?;
+
+        let mut reader_conns = Vec::with_capacity(READ_POOL_SIZE);
+        let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        for _ in 0..READ_POOL_SIZE {
+            if let Ok(ro) = Connection::open_with_flags(path, ro_flags) {
+                if configure_connection(&ro, true).is_ok() {
+                    reader_conns.push(Mutex::new(ro));
+                }
+            }
+        }
+
+        Ok(Self {
+            writer: Arc::new(Mutex::new(writer)),
+            readers: Arc::new(reader_conns),
+            next_reader: Arc::new(AtomicUsize::new(0)),
+        })
     }
 
     /// Open an ephemeral in-memory SQLite database (useful for tests).
     pub fn open_in_memory() -> Result<Self, StorageError> {
         let conn = Connection::open_in_memory()?;
-        Self::init(conn)
-    }
-
-    fn init(conn: Connection) -> Result<Self, StorageError> {
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
-        conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.execute_batch(schema::SCHEMA_SQL)?;
+        configure_connection(&conn, false)?;
+        apply_schema_and_migrations(&conn)?;
         Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
+            writer: Arc::new(Mutex::new(conn)),
+            readers: Arc::new(Vec::new()),
+            next_reader: Arc::new(AtomicUsize::new(0)),
         })
     }
 
-    /// Insert a collected `SystemSnapshot` row.
+    fn with_reader<T, F>(&self, f: F) -> Result<T, StorageError>
+    where
+        F: FnOnce(&Connection) -> Result<T, StorageError>,
+    {
+        if self.readers.is_empty() {
+            let conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+            return f(&conn);
+        }
+        let idx = self.next_reader.fetch_add(1, Ordering::Relaxed) % self.readers.len();
+        let conn = self.readers[idx]
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned)?;
+        f(&conn)
+    }
+
+    /// Insert a collected `SystemSnapshot` row (serializing JSON outside the DB lock).
     pub fn insert_snapshot(&self, snapshot: &SystemSnapshot) -> Result<i64, StorageError> {
         let disks_json = serde_json::to_string(&snapshot.disks)?;
         let top_cpu_json = serde_json::to_string(&snapshot.top_cpu_processes)?;
         let top_mem_json = serde_json::to_string(&snapshot.top_memory_processes)?;
         let ports_json = serde_json::to_string(&snapshot.listening_ports)?;
 
-        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
         conn.execute(
             r#"
             INSERT INTO system_snapshots (
@@ -101,45 +139,46 @@ impl Storage {
         Ok(conn.last_insert_rowid())
     }
 
-    /// Fetch the most recently recorded `SystemSnapshot`, if any exists.
+    /// Fetch the most recently recorded `SystemSnapshot`, deserializing JSON outside the lock.
     pub fn latest_snapshot(&self) -> Result<Option<SystemSnapshot>, StorageError> {
-        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let mut stmt = conn.prepare(
-            r#"
-            SELECT
-                recorded_at, hostname, cpu_usage_percent,
-                load_avg_1m, load_avg_5m, load_avg_15m,
-                ram_used_bytes, ram_total_bytes,
-                swap_used_bytes, swap_total_bytes,
-                uptime_secs,
-                disks_json, top_cpu_processes_json, top_memory_processes_json, listening_ports_json
-            FROM system_snapshots
-            ORDER BY recorded_at DESC, id DESC
-            LIMIT 1
-            "#,
-        )?;
+        let row = self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(
+                r#"
+                SELECT
+                    recorded_at, hostname, cpu_usage_percent,
+                    load_avg_1m, load_avg_5m, load_avg_15m,
+                    ram_used_bytes, ram_total_bytes,
+                    swap_used_bytes, swap_total_bytes,
+                    uptime_secs,
+                    disks_json, top_cpu_processes_json, top_memory_processes_json, listening_ports_json
+                FROM system_snapshots
+                ORDER BY recorded_at DESC, id DESC
+                LIMIT 1
+                "#,
+            )?;
 
-        let row = stmt
-            .query_row([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, f64>(2)?,
-                    r.get::<_, f64>(3)?,
-                    r.get::<_, f64>(4)?,
-                    r.get::<_, f64>(5)?,
-                    r.get::<_, i64>(6)?,
-                    r.get::<_, i64>(7)?,
-                    r.get::<_, i64>(8)?,
-                    r.get::<_, i64>(9)?,
-                    r.get::<_, i64>(10)?,
-                    r.get::<_, String>(11)?,
-                    r.get::<_, String>(12)?,
-                    r.get::<_, String>(13)?,
-                    r.get::<_, String>(14)?,
-                ))
-            })
-            .optional()?;
+            Ok(stmt
+                .query_row([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, f64>(2)?,
+                        r.get::<_, f64>(3)?,
+                        r.get::<_, f64>(4)?,
+                        r.get::<_, f64>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, i64>(8)?,
+                        r.get::<_, i64>(9)?,
+                        r.get::<_, i64>(10)?,
+                        r.get::<_, String>(11)?,
+                        r.get::<_, String>(12)?,
+                        r.get::<_, String>(13)?,
+                        r.get::<_, String>(14)?,
+                    ))
+                })
+                .optional()?)
+        })?;
 
         let Some((
             recorded_at,
@@ -190,10 +229,10 @@ impl Storage {
         if checks.is_empty() {
             return Ok(0);
         }
-        let mut conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let mut conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
         let tx = conn.transaction()?;
         {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 r#"
                 INSERT INTO endpoint_checks (
                     recorded_at, name, url, healthy, status_code, latency_ms, error_message
@@ -216,61 +255,54 @@ impl Storage {
         Ok(checks.len())
     }
 
-    /// Fetch the most recent check result per endpoint name.
+    /// Fetch the most recent check result per endpoint name using a loose index scan
+    /// over `idx_endpoint_checks_name_id_desc` (avoids scanning full history).
     pub fn latest_endpoint_checks(&self) -> Result<Vec<EndpointCheckResult>, StorageError> {
-        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let mut stmt = conn.prepare(
-            r#"
-            SELECT e.name, e.url, e.healthy, e.status_code, e.latency_ms, e.error_message
-            FROM endpoint_checks e
-            INNER JOIN (
-                SELECT name, MAX(id) AS max_id
-                FROM endpoint_checks
-                GROUP BY name
-            ) latest ON e.id = latest.max_id
-            ORDER BY e.name ASC
-            "#,
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(EndpointCheckResult {
-                name: r.get(0)?,
-                url: r.get(1)?,
-                healthy: r.get::<_, i32>(2)? != 0,
-                status_code: r.get::<_, Option<i64>>(3)?.map(|v| v as u16),
-                latency_ms: r.get::<_, i64>(4)?.max(0) as u64,
-                error_message: r.get(5)?,
-            })
-        })?;
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(LATEST_ENDPOINTS_SQL)?;
+            let rows = stmt.query_map([], |r| {
+                Ok(EndpointCheckResult {
+                    name: r.get(0)?,
+                    url: r.get(1)?,
+                    healthy: r.get::<_, i32>(2)? != 0,
+                    status_code: r.get::<_, Option<i64>>(3)?.map(|v| v as u16),
+                    latency_ms: r.get::<_, i64>(4)?.max(0) as u64,
+                    error_message: r.get(5)?,
+                })
+            })?;
 
-        let mut results = Vec::new();
-        for row in rows {
-            results.push(row?);
-        }
-        Ok(results)
+            let mut results = Vec::new();
+            for row in rows {
+                results.push(row?);
+            }
+            Ok(results)
+        })
     }
 
-    /// Delete metric snapshots and endpoint checks older than `cutoff_unix_secs`.
+    /// Delete metric snapshots, endpoint checks, and database checks older than `cutoff_unix_secs`.
     pub fn prune_before(&self, cutoff_unix_secs: i64) -> Result<PruneSummary, StorageError> {
-        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let snapshots_deleted = conn.execute(
+        let mut conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let snapshots_deleted = tx.execute(
             "DELETE FROM system_snapshots WHERE recorded_at < ?1",
             params![cutoff_unix_secs],
         )?;
-        let endpoints_deleted = conn.execute(
+        let endpoints_deleted = tx.execute(
             "DELETE FROM endpoint_checks WHERE recorded_at < ?1",
             params![cutoff_unix_secs],
         )?;
-        let _ = conn.execute(
+        let _ = tx.execute(
             "DELETE FROM database_checks WHERE recorded_at < ?1",
             params![cutoff_unix_secs],
         )?;
+        tx.commit()?;
         Ok(PruneSummary {
             snapshots_deleted,
             endpoints_deleted,
         })
     }
 
-    /// Persist a batch of database health check results collected at `recorded_at`.
+    /// Persist a batch of database health check results (serializing JSON outside the lock).
     pub fn insert_database_checks(
         &self,
         recorded_at: i64,
@@ -279,18 +311,22 @@ impl Storage {
         if checks.is_empty() {
             return Ok(0);
         }
-        let mut conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let serialized: Vec<(&DatabaseCheckResult, String)> = checks
+            .iter()
+            .map(|c| Ok((c, serde_json::to_string(c)?)))
+            .collect::<Result<_, StorageError>>()?;
+
+        let mut conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
         let tx = conn.transaction()?;
         {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 r#"
                 INSERT INTO database_checks (
                     recorded_at, name, engine, healthy, latency_ms, raw_json
                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                 "#,
             )?;
-            for check in checks {
-                let raw_json = serde_json::to_string(check)?;
+            for (check, raw_json) in &serialized {
                 stmt.execute(params![
                     recorded_at,
                     check.name,
@@ -305,44 +341,43 @@ impl Storage {
         Ok(checks.len())
     }
 
-    /// Fetch the most recent database check result per configured database name.
+    /// Fetch the most recent database check result per configured database name using a
+    /// recursive CTE loose index scan over `idx_database_checks_name_id_desc`.
     pub fn latest_database_checks(&self) -> Result<Vec<DatabaseCheckResult>, StorageError> {
-        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let mut stmt = conn.prepare(
-            r#"
-            SELECT d.raw_json
-            FROM database_checks d
-            INNER JOIN (
-                SELECT name, MAX(id) AS max_id
-                FROM database_checks
-                GROUP BY name
-            ) latest ON d.id = latest.max_id
-            ORDER BY d.name ASC
-            "#,
-        )?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        let mut results = Vec::new();
-        for row in rows {
-            let raw = row?;
-            results.push(serde_json::from_str(&raw)?);
-        }
-        Ok(results)
+        let raw_rows: Vec<String> = self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(LATEST_DATABASES_SQL)?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })?;
+
+        raw_rows
+            .into_iter()
+            .map(|raw| Ok(serde_json::from_str(&raw)?))
+            .collect()
     }
 
     /// Replace cached EOL / outdated software results with the latest scan results.
     pub fn replace_eol_findings(&self, findings: &[EolCheckResult]) -> Result<(), StorageError> {
-        let mut conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let serialized: Vec<(&EolCheckResult, String)> = findings
+            .iter()
+            .map(|item| Ok((item, serde_json::to_string(item)?)))
+            .collect::<Result<_, StorageError>>()?;
+
+        let mut conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM eol_cache", [])?;
         {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 r#"
                 INSERT INTO eol_cache (product, installed_version, status, checked_at, raw_json)
                 VALUES (?1, ?2, ?3, ?4, ?5)
                 "#,
             )?;
-            for item in findings {
-                let raw_json = serde_json::to_string(item)?;
+            for (item, raw_json) in &serialized {
                 stmt.execute(params![
                     item.product,
                     item.installed_version,
@@ -361,32 +396,49 @@ impl Storage {
         &self,
         only_issues: bool,
     ) -> Result<Vec<EolCheckResult>, StorageError> {
-        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let mut stmt = conn.prepare(
-            r#"
-            SELECT raw_json
-            FROM eol_cache
-            ORDER BY
-                CASE status
-                    WHEN 'EOL' THEN 1
-                    WHEN 'EOL_SOON' THEN 2
-                    WHEN 'OUTDATED' THEN 3
-                    WHEN 'CURRENT' THEN 4
-                    ELSE 5
-                END ASC,
-                product ASC
-            "#,
-        )?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        let mut results = Vec::new();
-        for row in rows {
-            let item: EolCheckResult = serde_json::from_str(&row?)?;
-            if only_issues && !item.status.is_issue() {
-                continue;
+        let raw_rows: Vec<String> = self.with_reader(|conn| {
+            let sql = if only_issues {
+                r#"
+                SELECT raw_json
+                FROM eol_cache
+                WHERE status IN ('EOL', 'EOL_SOON', 'OUTDATED')
+                ORDER BY
+                    CASE status
+                        WHEN 'EOL' THEN 1
+                        WHEN 'EOL_SOON' THEN 2
+                        WHEN 'OUTDATED' THEN 3
+                        ELSE 4
+                    END ASC,
+                    product ASC
+                "#
+            } else {
+                r#"
+                SELECT raw_json
+                FROM eol_cache
+                ORDER BY
+                    CASE status
+                        WHEN 'EOL' THEN 1
+                        WHEN 'EOL_SOON' THEN 2
+                        WHEN 'OUTDATED' THEN 3
+                        WHEN 'CURRENT' THEN 4
+                        ELSE 5
+                    END ASC,
+                    product ASC
+                "#
+            };
+            let mut stmt = conn.prepare_cached(sql)?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
             }
-            results.push(item);
-        }
-        Ok(results)
+            Ok(out)
+        })?;
+
+        raw_rows
+            .into_iter()
+            .map(|raw| Ok(serde_json::from_str(&raw)?))
+            .collect()
     }
 
     /// Check whether `(rule_key, channel)` is still inside its cooldown window.
@@ -400,18 +452,19 @@ impl Storage {
         if cooldown_secs <= 0 {
             return Ok(false);
         }
-        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let last_sent: Option<i64> = conn
-            .query_row(
-                "SELECT last_sent_at FROM alert_cooldowns WHERE rule_key = ?1 AND channel = ?2",
-                params![rule_key, channel],
-                |r| r.get(0),
-            )
-            .optional()?;
+        self.with_reader(|conn| {
+            let last_sent: Option<i64> = conn
+                .query_row(
+                    "SELECT last_sent_at FROM alert_cooldowns WHERE rule_key = ?1 AND channel = ?2",
+                    params![rule_key, channel],
+                    |r| r.get(0),
+                )
+                .optional()?;
 
-        Ok(match last_sent {
-            Some(ts) => now_secs.saturating_sub(ts) < cooldown_secs,
-            None => false,
+            Ok(match last_sent {
+                Some(ts) => now_secs.saturating_sub(ts) < cooldown_secs,
+                None => false,
+            })
         })
     }
 
@@ -422,7 +475,7 @@ impl Storage {
         channel: &str,
         sent_at: i64,
     ) -> Result<(), StorageError> {
-        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
         conn.execute(
             r#"
             INSERT INTO alert_cooldowns (rule_key, channel, last_sent_at)
@@ -434,10 +487,62 @@ impl Storage {
         Ok(())
     }
 
-    /// Persist an alert delivery attempt to `alert_history`.
+    /// Atomically check and claim cooldowns for a batch of `(rule_key, channel, cooldown_secs)`
+    /// tuples inside a single SQLite transaction. Returns a parallel `Vec<bool>` indicating
+    /// which entries were claimed (not in cooldown) and updated.
+    pub fn claim_cooldowns_batch(
+        &self,
+        candidates: &[(String, String, i64)],
+        now_secs: i64,
+    ) -> Result<Vec<bool>, StorageError> {
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let mut claimed = Vec::with_capacity(candidates.len());
+
+        {
+            let mut select_stmt = tx.prepare_cached(
+                "SELECT last_sent_at FROM alert_cooldowns WHERE rule_key = ?1 AND channel = ?2",
+            )?;
+            let mut upsert_stmt = tx.prepare_cached(
+                r#"
+                INSERT INTO alert_cooldowns (rule_key, channel, last_sent_at)
+                VALUES (?1, ?2, ?3)
+                ON CONFLICT(rule_key, channel) DO UPDATE SET last_sent_at = excluded.last_sent_at
+                "#,
+            )?;
+
+            for (rule_key, channel, cooldown_secs) in candidates {
+                let in_cooldown = if *cooldown_secs <= 0 {
+                    false
+                } else {
+                    let last_sent: Option<i64> = select_stmt
+                        .query_row(params![rule_key, channel], |r| r.get(0))
+                        .optional()?;
+                    last_sent
+                        .map(|ts| now_secs.saturating_sub(ts) < *cooldown_secs)
+                        .unwrap_or(false)
+                };
+
+                if in_cooldown {
+                    claimed.push(false);
+                } else {
+                    upsert_stmt.execute(params![rule_key, channel, now_secs])?;
+                    claimed.push(true);
+                }
+            }
+        }
+
+        tx.commit()?;
+        Ok(claimed)
+    }
+
+    /// Persist a single alert delivery attempt to `alert_history`.
     pub fn insert_alert_history(&self, record: &AlertRecord) -> Result<i64, StorageError> {
         let details_json = serde_json::to_string(&record.details)?;
-        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
         conn.execute(
             r#"
             INSERT INTO alert_history (
@@ -461,62 +566,115 @@ impl Storage {
         Ok(conn.last_insert_rowid())
     }
 
+    /// Persist a batch of alert history records in one transaction.
+    pub fn insert_alert_history_batch(
+        &self,
+        records: &[AlertRecord],
+    ) -> Result<usize, StorageError> {
+        if records.is_empty() {
+            return Ok(0);
+        }
+        let serialized: Vec<(&AlertRecord, String)> = records
+            .iter()
+            .map(|r| Ok((r, serde_json::to_string(&r.details)?)))
+            .collect::<Result<_, StorageError>>()?;
+
+        let mut conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                r#"
+                INSERT INTO alert_history (
+                    event_id, recorded_at, rule_key, channel, category,
+                    severity, title, summary, details_json, delivered
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                "#,
+            )?;
+            for (record, details_json) in &serialized {
+                stmt.execute(params![
+                    record.event_id,
+                    record.recorded_at,
+                    record.rule_key,
+                    record.channel,
+                    record.category,
+                    record.severity,
+                    record.title,
+                    record.summary,
+                    details_json,
+                    i32::from(record.delivered),
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(records.len())
+    }
+
     /// Fetch the most recent alert records ordered newest-first.
     pub fn recent_alerts(&self, limit: usize) -> Result<Vec<AlertRecord>, StorageError> {
-        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let mut stmt = conn.prepare(
-            r#"
-            SELECT
-                event_id, recorded_at, rule_key, channel, category,
-                severity, title, summary, details_json, delivered
-            FROM alert_history
-            ORDER BY recorded_at DESC, id DESC
-            LIMIT ?1
-            "#,
-        )?;
-        let rows = stmt.query_map(params![limit.max(1) as i64], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, String>(6)?,
-                r.get::<_, String>(7)?,
-                r.get::<_, String>(8)?,
-                r.get::<_, i32>(9)? != 0,
-            ))
+        let raw_rows = self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(
+                r#"
+                SELECT
+                    event_id, recorded_at, rule_key, channel, category,
+                    severity, title, summary, details_json, delivered
+                FROM alert_history
+                ORDER BY recorded_at DESC, id DESC
+                LIMIT ?1
+                "#,
+            )?;
+            let rows = stmt.query_map(params![limit.max(1) as i64], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, i32>(9)? != 0,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
         })?;
 
-        let mut records = Vec::new();
-        for row in rows {
-            let (
-                event_id,
-                recorded_at,
-                rule_key,
-                channel,
-                category,
-                severity,
-                title,
-                summary,
-                details_json,
-                delivered,
-            ) = row?;
-            let details = serde_json::from_str(&details_json).unwrap_or(serde_json::Value::Null);
-            records.push(AlertRecord {
-                event_id,
-                recorded_at,
-                rule_key,
-                channel,
-                category,
-                severity,
-                title,
-                summary,
-                details,
-                delivered,
-            });
-        }
+        let records = raw_rows
+            .into_iter()
+            .map(
+                |(
+                    event_id,
+                    recorded_at,
+                    rule_key,
+                    channel,
+                    category,
+                    severity,
+                    title,
+                    summary,
+                    details_json,
+                    delivered,
+                )| {
+                    let details =
+                        serde_json::from_str(&details_json).unwrap_or(serde_json::Value::Null);
+                    AlertRecord {
+                        event_id,
+                        recorded_at,
+                        rule_key,
+                        channel,
+                        category,
+                        severity,
+                        title,
+                        summary,
+                        details,
+                        delivered,
+                    }
+                },
+            )
+            .collect();
         Ok(records)
     }
 
@@ -530,74 +688,91 @@ impl Storage {
         if findings.is_empty() {
             return Ok(Vec::new());
         }
-        let mut conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+
+        // Pre-serialize JSON outside the DB lock.
+        let prepared: Vec<(CveFinding, String)> = findings
+            .iter()
+            .map(|f| {
+                let mut item = f.clone();
+                item.severity = item.severity.trim().to_ascii_uppercase();
+                item.first_seen_at = now_secs;
+                item.last_seen_at = now_secs;
+                let json = serde_json::to_string(&item)?;
+                Ok((item, json))
+            })
+            .collect::<Result<_, StorageError>>()?;
+
+        let mut conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
         let tx = conn.transaction()?;
         let mut newly_discovered = Vec::new();
 
-        for finding in findings {
-            let existing: Option<i64> = tx
-                .query_row(
-                    r#"
-                    SELECT first_seen_at FROM cve_cache
-                    WHERE cve_id = ?1 AND package_name = ?2 AND package_version = ?3 AND ecosystem = ?4
-                    "#,
-                    params![
-                        finding.cve_id,
-                        finding.package_name,
-                        finding.package_version,
-                        finding.ecosystem
-                    ],
-                    |r| r.get(0),
-                )
-                .optional()?;
+        {
+            let mut exists_stmt = tx.prepare_cached(
+                r#"
+                SELECT 1 FROM cve_cache
+                WHERE cve_id = ?1 AND package_name = ?2 AND package_version = ?3 AND ecosystem = ?4
+                "#,
+            )?;
+            let mut update_stmt = tx.prepare_cached(
+                r#"
+                UPDATE cve_cache
+                SET severity = ?1, in_kev = ?2, ai_watchlist_match = ?3,
+                    summary = ?4, last_seen_at = ?5, raw_json = ?6
+                WHERE cve_id = ?7 AND package_name = ?8 AND package_version = ?9 AND ecosystem = ?10
+                "#,
+            )?;
+            let mut insert_stmt = tx.prepare_cached(
+                r#"
+                INSERT INTO cve_cache (
+                    cve_id, package_name, package_version, ecosystem,
+                    severity, in_kev, ai_watchlist_match, summary,
+                    first_seen_at, last_seen_at, raw_json
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                "#,
+            )?;
 
-            let raw_json = serde_json::to_string(finding)?;
-            if let Some(first_seen) = existing {
-                tx.execute(
-                    r#"
-                    UPDATE cve_cache
-                    SET severity = ?1, in_kev = ?2, summary = ?3, last_seen_at = ?4, raw_json = ?5
-                    WHERE cve_id = ?6 AND package_name = ?7 AND package_version = ?8 AND ecosystem = ?9
-                    "#,
-                    params![
-                        finding.severity,
-                        i32::from(finding.in_kev),
-                        finding.summary,
+            for (item, raw_json) in prepared {
+                let exists: Option<i64> = exists_stmt
+                    .query_row(
+                        params![
+                            item.cve_id,
+                            item.package_name,
+                            item.package_version,
+                            item.ecosystem
+                        ],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+
+                if exists.is_some() {
+                    update_stmt.execute(params![
+                        item.severity,
+                        i32::from(item.in_kev),
+                        i32::from(item.ai_watchlist_match),
+                        item.summary,
                         now_secs,
                         raw_json,
-                        finding.cve_id,
-                        finding.package_name,
-                        finding.package_version,
-                        finding.ecosystem,
-                    ],
-                )?;
-                let _ = first_seen;
-            } else {
-                let mut inserted = finding.clone();
-                inserted.first_seen_at = now_secs;
-                inserted.last_seen_at = now_secs;
-                let inserted_json = serde_json::to_string(&inserted)?;
-                tx.execute(
-                    r#"
-                    INSERT INTO cve_cache (
-                        cve_id, package_name, package_version, ecosystem,
-                        severity, in_kev, summary, first_seen_at, last_seen_at, raw_json
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-                    "#,
-                    params![
-                        inserted.cve_id,
-                        inserted.package_name,
-                        inserted.package_version,
-                        inserted.ecosystem,
-                        inserted.severity,
-                        i32::from(inserted.in_kev),
-                        inserted.summary,
-                        inserted.first_seen_at,
-                        inserted.last_seen_at,
-                        inserted_json,
-                    ],
-                )?;
-                newly_discovered.push(inserted);
+                        item.cve_id,
+                        item.package_name,
+                        item.package_version,
+                        item.ecosystem,
+                    ])?;
+                } else {
+                    insert_stmt.execute(params![
+                        item.cve_id,
+                        item.package_name,
+                        item.package_version,
+                        item.ecosystem,
+                        item.severity,
+                        i32::from(item.in_kev),
+                        i32::from(item.ai_watchlist_match),
+                        item.summary,
+                        item.first_seen_at,
+                        item.last_seen_at,
+                        raw_json,
+                    ])?;
+                    newly_discovered.push(item);
+                }
             }
         }
 
@@ -605,66 +780,183 @@ impl Storage {
         Ok(newly_discovered)
     }
 
-    /// Query cached CVEs, optionally filtered by severity level and/or KEV membership.
+    /// Query cached CVEs with SQL `WHERE` pushdown for severity and KEV filtering,
+    /// reading the dedicated `ai_watchlist_match` column without parsing `raw_json`.
     pub fn query_cve_findings(
         &self,
         severity_filter: Option<&str>,
         kev_only: bool,
     ) -> Result<Vec<CveFinding>, StorageError> {
-        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let mut stmt = conn.prepare(
-            r#"
-            SELECT
-                cve_id, package_name, package_version, ecosystem,
-                severity, in_kev, summary, first_seen_at, last_seen_at, raw_json
-            FROM cve_cache
-            ORDER BY in_kev DESC,
-                CASE UPPER(severity)
-                    WHEN 'CRITICAL' THEN 1
-                    WHEN 'HIGH' THEN 2
-                    WHEN 'MEDIUM' THEN 3
-                    WHEN 'LOW' THEN 4
-                    ELSE 5
-                END ASC,
-                last_seen_at DESC
-            "#,
-        )?;
+        let sev_param = severity_filter
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty());
 
-        let sev_upper = severity_filter.map(|s| s.trim().to_ascii_uppercase());
-        let rows = stmt.query_map([], |r| {
-            let raw_json: String = r.get(9)?;
-            let ai_watchlist_match = serde_json::from_str::<CveFinding>(&raw_json)
-                .map(|f| f.ai_watchlist_match)
-                .unwrap_or(false);
-            Ok(CveFinding {
-                cve_id: r.get(0)?,
-                package_name: r.get(1)?,
-                package_version: r.get(2)?,
-                ecosystem: r.get(3)?,
-                severity: r.get(4)?,
-                in_kev: r.get::<_, i32>(5)? != 0,
-                ai_watchlist_match,
-                summary: r.get(6)?,
-                first_seen_at: r.get(7)?,
-                last_seen_at: r.get(8)?,
-            })
-        })?;
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(
+                r#"
+                SELECT
+                    cve_id, package_name, package_version, ecosystem,
+                    severity, in_kev, ai_watchlist_match, summary,
+                    first_seen_at, last_seen_at
+                FROM cve_cache
+                WHERE (?1 = 0 OR in_kev = 1)
+                  AND (?2 IS NULL OR UPPER(severity) = ?2)
+                ORDER BY in_kev DESC,
+                    CASE UPPER(severity)
+                        WHEN 'CRITICAL' THEN 1
+                        WHEN 'HIGH' THEN 2
+                        WHEN 'MEDIUM' THEN 3
+                        WHEN 'LOW' THEN 4
+                        ELSE 5
+                    END ASC,
+                    last_seen_at DESC
+                "#,
+            )?;
 
-        let mut results = Vec::new();
-        for row in rows {
-            let item = row?;
-            if kev_only && !item.in_kev {
-                continue;
+            let rows = stmt.query_map(params![i32::from(kev_only), sev_param.as_deref()], |r| {
+                Ok(CveFinding {
+                    cve_id: r.get(0)?,
+                    package_name: r.get(1)?,
+                    package_version: r.get(2)?,
+                    ecosystem: r.get(3)?,
+                    severity: r.get(4)?,
+                    in_kev: r.get::<_, i32>(5)? != 0,
+                    ai_watchlist_match: r.get::<_, i32>(6)? != 0,
+                    summary: r.get(7)?,
+                    first_seen_at: r.get(8)?,
+                    last_seen_at: r.get(9)?,
+                })
+            })?;
+
+            let mut results = Vec::new();
+            for row in rows {
+                results.push(row?);
             }
-            if let Some(ref target_sev) = sev_upper {
-                if !target_sev.is_empty() && item.severity.to_ascii_uppercase() != *target_sev {
-                    continue;
-                }
-            }
-            results.push(item);
-        }
-        Ok(results)
+            Ok(results)
+        })
     }
+}
+
+/// Recursive CTE loose index scan over `idx_endpoint_checks_name_id_desc`.
+const LATEST_ENDPOINTS_SQL: &str = r#"
+WITH RECURSIVE names(name) AS (
+    SELECT MIN(name) FROM endpoint_checks
+    UNION ALL
+    SELECT (
+        SELECT MIN(e.name) FROM endpoint_checks e WHERE e.name > names.name
+    )
+    FROM names
+    WHERE names.name IS NOT NULL
+),
+latest_ids(id) AS (
+    SELECT (
+        SELECT e.id FROM endpoint_checks e
+        WHERE e.name = names.name
+        ORDER BY e.id DESC
+        LIMIT 1
+    )
+    FROM names
+    WHERE names.name IS NOT NULL
+)
+SELECT e.name, e.url, e.healthy, e.status_code, e.latency_ms, e.error_message
+FROM latest_ids l
+JOIN endpoint_checks e ON e.id = l.id
+ORDER BY e.name ASC
+"#;
+
+/// Recursive CTE loose index scan over `idx_database_checks_name_id_desc`.
+const LATEST_DATABASES_SQL: &str = r#"
+WITH RECURSIVE names(name) AS (
+    SELECT MIN(name) FROM database_checks
+    UNION ALL
+    SELECT (
+        SELECT MIN(d.name) FROM database_checks d WHERE d.name > names.name
+    )
+    FROM names
+    WHERE names.name IS NOT NULL
+),
+latest_ids(id) AS (
+    SELECT (
+        SELECT d.id FROM database_checks d
+        WHERE d.name = names.name
+        ORDER BY d.id DESC
+        LIMIT 1
+    )
+    FROM names
+    WHERE names.name IS NOT NULL
+)
+SELECT d.raw_json
+FROM latest_ids l
+JOIN database_checks d ON d.id = l.id
+ORDER BY d.name ASC
+"#;
+
+fn configure_connection(conn: &Connection, read_only: bool) -> Result<(), StorageError> {
+    conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    if !read_only {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+    }
+    Ok(())
+}
+
+fn apply_schema_and_migrations(conn: &Connection) -> Result<(), StorageError> {
+    conn.execute_batch(schema::SCHEMA_SQL)?;
+
+    // Safe migration for pre-v0.4.2 databases lacking `ai_watchlist_match` on `cve_cache`.
+    let has_ai_col: bool = conn
+        .prepare("PRAGMA table_info(cve_cache)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(Result::ok)
+        .any(|col| col == "ai_watchlist_match");
+
+    if !has_ai_col {
+        conn.execute(
+            "ALTER TABLE cve_cache ADD COLUMN ai_watchlist_match INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+        let _ = conn.execute(
+            "UPDATE cve_cache SET ai_watchlist_match = COALESCE(CAST(json_extract(raw_json, '$.ai_watchlist_match') AS INTEGER), 0)",
+            [],
+        );
+    }
+
+    Ok(())
+}
+
+/// Create parent directories with `0700` permissions on Unix.
+pub fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        if !dir.exists() {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(dir)?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
+
+/// Restrict an existing file to owner read/write (`0600`) on Unix.
+pub fn restrict_file_permissions(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if path.exists() {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -677,6 +969,7 @@ pub struct PruneSummary {
 mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
+    use tempfile::TempDir;
 
     use crate::models::{DiskMetric, ListeningPort, ProcessInfo, SocketProtocol};
 
@@ -764,25 +1057,26 @@ mod tests {
     }
 
     #[test]
-    fn enforces_alert_cooldowns_records_history_and_deduplicates_cves() {
+    fn enforces_alert_cooldowns_batch_history_and_deduplicates_cves() {
         let storage = Storage::open_in_memory().expect("in-memory sqlite");
 
-        // Cooldown behavior
-        assert!(!storage
-            .is_in_cooldown("metric:cpu", "webhook:ops-bot", 1000, 900)
-            .unwrap());
-        storage
-            .record_cooldown("metric:cpu", "webhook:ops-bot", 1000)
-            .unwrap();
-        assert!(storage
-            .is_in_cooldown("metric:cpu", "webhook:ops-bot", 1500, 900)
-            .unwrap());
-        assert!(!storage
-            .is_in_cooldown("metric:cpu", "webhook:ops-bot", 1900, 900)
-            .unwrap());
-        assert!(!storage
-            .is_in_cooldown("metric:cpu", "telegram", 1500, 900)
-            .unwrap());
+        // Batch cooldown claiming
+        let batch = vec![
+            ("metric:cpu".to_string(), "webhook:ops-bot".to_string(), 900),
+            ("metric:cpu".to_string(), "telegram".to_string(), 900),
+        ];
+        assert_eq!(
+            storage.claim_cooldowns_batch(&batch, 1000).unwrap(),
+            vec![true, true]
+        );
+        assert_eq!(
+            storage.claim_cooldowns_batch(&batch, 1500).unwrap(),
+            vec![false, false]
+        );
+        assert_eq!(
+            storage.claim_cooldowns_batch(&batch, 1900).unwrap(),
+            vec![true, true]
+        );
 
         // Alert history
         let record = AlertRecord {
@@ -802,7 +1096,7 @@ mod tests {
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].event_id, "evt-1");
 
-        // CVE cache upsert & filtering
+        // CVE cache upsert & SQL WHERE filtering
         let cves = vec![
             CveFinding {
                 cve_id: "CVE-2026-1111".to_string(),
@@ -833,7 +1127,6 @@ mod tests {
         let first_new = storage.upsert_cve_findings(&cves, 2000).unwrap();
         assert_eq!(first_new.len(), 2);
 
-        // Re-scanning same CVEs must return 0 newly discovered
         let second_new = storage.upsert_cve_findings(&cves, 2500).unwrap();
         assert!(second_new.is_empty());
 
@@ -845,5 +1138,40 @@ mod tests {
         assert_eq!(high_only.len(), 1);
         assert_eq!(high_only[0].cve_id, "CVE-2026-2222");
         assert!(high_only[0].ai_watchlist_match);
+    }
+
+    #[test]
+    fn latest_queries_use_composite_index_loose_scan() {
+        let storage = Storage::open_in_memory().unwrap();
+        let conn = storage.writer.lock().unwrap();
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {LATEST_ENDPOINTS_SQL}"))
+            .unwrap();
+        let plans: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        let joined = plans.join("\n");
+        assert!(
+            joined.contains("idx_endpoint_checks_name_id_desc"),
+            "expected composite index in query plan, got:\n{joined}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sets_restrictive_permissions_on_file_backed_db_and_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let db_dir = tmp.path().join("private_data");
+        let db_path = db_dir.join("sentinel.db");
+        let _storage = Storage::open(&db_path).unwrap();
+
+        let dir_mode = std::fs::metadata(&db_dir).unwrap().permissions().mode() & 0o777;
+        let file_mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
     }
 }

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
@@ -51,8 +51,6 @@ pub fn collect_listening_ports() -> Vec<ListeningPort> {
 
 /// Collect listening TCP/UDP sockets from a given procfs root directory (injectable for tests).
 pub fn collect_listening_ports_from_proc(proc_root: &Path) -> Vec<ListeningPort> {
-    let inode_map = scan_inode_processes(proc_root);
-
     let sources = [
         (SocketProtocol::Tcp, "net/tcp"),
         (SocketProtocol::Tcp6, "net/tcp6"),
@@ -60,23 +58,45 @@ pub fn collect_listening_ports_from_proc(proc_root: &Path) -> Vec<ListeningPort>
         (SocketProtocol::Udp6, "net/udp6"),
     ];
 
-    let mut ports = Vec::new();
+    // Step 1: Parse /proc/net/* FIRST, skipping non-listening sockets before hex decoding.
+    let mut raw_listening = Vec::new();
+    let mut target_inodes = HashSet::new();
+
     for (protocol, rel_path) in sources {
         let full_path = proc_root.join(rel_path);
         let Ok(content) = fs::read_to_string(&full_path) else {
             continue;
         };
 
-        for entry in parse_proc_net(&content, protocol) {
-            if !entry.is_listening() {
-                continue;
+        for entry in parse_proc_net_listening(&content, protocol) {
+            if entry.inode > 0 {
+                target_inodes.insert(entry.inode);
             }
+            raw_listening.push(entry);
+        }
+    }
+
+    if raw_listening.is_empty() {
+        return Vec::new();
+    }
+
+    // Step 2: Scan /proc/<pid>/fd ONLY for the target listening socket inodes,
+    // with lazy /proc/<pid>/comm reads and early exit once all inodes are resolved.
+    let inode_map = if target_inodes.is_empty() {
+        HashMap::new()
+    } else {
+        scan_inode_processes_filtered(proc_root, Some(&target_inodes))
+    };
+
+    let mut ports: Vec<ListeningPort> = raw_listening
+        .into_iter()
+        .map(|entry| {
             let owner = if entry.inode > 0 {
                 inode_map.get(&entry.inode)
             } else {
                 None
             };
-            ports.push(ListeningPort {
+            ListeningPort {
                 protocol: entry.protocol,
                 local_addr: entry.local_addr,
                 local_port: entry.local_port,
@@ -85,9 +105,9 @@ pub fn collect_listening_ports_from_proc(proc_root: &Path) -> Vec<ListeningPort>
                 inode: entry.inode,
                 pid: owner.map(|o| o.pid),
                 process_name: owner.and_then(|o| o.process_name.clone()),
-            });
-        }
-    }
+            }
+        })
+        .collect();
 
     ports.sort_by(|a, b| {
         a.local_port
@@ -97,6 +117,25 @@ pub fn collect_listening_ports_from_proc(proc_root: &Path) -> Vec<ListeningPort>
     });
 
     ports
+}
+
+/// Parse only listening/bound entries from `/proc/net/{tcp,tcp6,udp,udp6}`, skipping
+/// non-listening rows before hex-decoding IP addresses to minimize CPU/allocations on
+/// busy hosts with thousands of ESTABLISHED/TIME_WAIT sockets.
+pub fn parse_proc_net_listening(content: &str, protocol: SocketProtocol) -> Vec<ProcNetEntry> {
+    let mut entries = Vec::new();
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("sl") {
+            continue;
+        }
+        if let Some(entry) = parse_proc_net_line_filtered(trimmed, protocol, true) {
+            entries.push(entry);
+        }
+    }
+
+    entries
 }
 
 /// Parse the text contents of `/proc/net/{tcp,tcp6,udp,udp6}` into structured entries.
@@ -121,7 +160,14 @@ pub fn parse_proc_net(content: &str, protocol: SocketProtocol) -> Vec<ProcNetEnt
 
 /// Parse a single non-header line from `/proc/net/{tcp,tcp6,udp,udp6}`.
 pub fn parse_proc_net_line(line: &str, protocol: SocketProtocol) -> Option<ProcNetEntry> {
-    let cols: Vec<&str> = line.split_whitespace().collect();
+    parse_proc_net_line_filtered(line, protocol, false)
+}
+
+fn parse_proc_net_line_filtered(
+    line: &str,
+    protocol: SocketProtocol,
+    listening_only: bool,
+) -> Option<ProcNetEntry> {
     // Columns:
     // 0: sl
     // 1: local_address (HEXIP:HEXPORT)
@@ -133,16 +179,54 @@ pub fn parse_proc_net_line(line: &str, protocol: SocketProtocol) -> Option<ProcN
     // 7: uid
     // 8: timeout
     // 9: inode
-    if cols.len() < 10 {
+    let mut cols = line.split_whitespace();
+    let _sl = cols.next()?;
+    let local_col = cols.next()?;
+    let remote_col = cols.next()?;
+    let state_col = cols.next()?;
+
+    let state_code = u8::from_str_radix(state_col, 16).ok()?;
+
+    // Fast-path skip before hex-decoding IP addresses when only listening sockets are needed.
+    if listening_only {
+        let state_ok = match protocol {
+            SocketProtocol::Tcp | SocketProtocol::Tcp6 => state_code == 0x0A,
+            SocketProtocol::Udp | SocketProtocol::Udp6 => state_code == 0x07,
+        };
+        if !state_ok {
+            return None;
+        }
+    }
+
+    let _queues = cols.next()?;
+    let _timer = cols.next()?;
+    let _retrnsmt = cols.next()?;
+    let uid_col = cols.next()?;
+    let _timeout = cols.next()?;
+    let inode_col = cols.next()?;
+
+    let is_ipv6 = matches!(protocol, SocketProtocol::Tcp6 | SocketProtocol::Udp6);
+    let (local_addr, local_port) = parse_hex_endpoint(local_col, is_ipv6)?;
+    if listening_only
+        && matches!(protocol, SocketProtocol::Udp | SocketProtocol::Udp6)
+        && local_port == 0
+    {
         return None;
     }
 
-    let is_ipv6 = matches!(protocol, SocketProtocol::Tcp6 | SocketProtocol::Udp6);
-    let (local_addr, local_port) = parse_hex_endpoint(cols[1], is_ipv6)?;
-    let (remote_addr, remote_port) = parse_hex_endpoint(cols[2], is_ipv6)?;
-    let state_code = u8::from_str_radix(cols[3], 16).ok()?;
-    let uid = cols[7].parse::<u32>().ok()?;
-    let inode = cols[9].parse::<u64>().ok()?;
+    let (remote_addr, remote_port) = if listening_only {
+        let zero_ip = if is_ipv6 {
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+        } else {
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        };
+        (zero_ip, 0)
+    } else {
+        parse_hex_endpoint(remote_col, is_ipv6)?
+    };
+
+    let uid = uid_col.parse::<u32>().ok()?;
+    let inode = inode_col.parse::<u64>().ok()?;
 
     Some(ProcNetEntry {
         protocol,
@@ -229,12 +313,25 @@ pub fn parse_socket_inode_link(target: &str) -> Option<u64> {
 /// Any `PermissionDenied`, `NotFound` (short-lived processes), or unreadable symlink is
 /// silently skipped without returning an error.
 pub fn scan_inode_processes(proc_root: &Path) -> HashMap<u64, ProcessOwner> {
+    scan_inode_processes_filtered(proc_root, None)
+}
+
+fn scan_inode_processes_filtered(
+    proc_root: &Path,
+    target_inodes: Option<&HashSet<u64>>,
+) -> HashMap<u64, ProcessOwner> {
     let mut map = HashMap::new();
     let Ok(entries) = fs::read_dir(proc_root) else {
         return map;
     };
 
     for entry in entries.flatten() {
+        if let Some(targets) = target_inodes {
+            if map.len() >= targets.len() {
+                break;
+            }
+        }
+
         let file_name = entry.file_name();
         let Some(name_str) = file_name.to_str() else {
             continue;
@@ -250,10 +347,8 @@ pub fn scan_inode_processes(proc_root: &Path) -> HashMap<u64, ProcessOwner> {
             continue;
         };
 
-        let process_name = fs::read_to_string(pid_dir.join("comm"))
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        // Lazily read /proc/<pid>/comm only when this PID actually owns a matched socket inode.
+        let mut cached_comm: Option<Option<String>> = None;
 
         for fd_entry in fds.flatten() {
             let Ok(link_target) = fs::read_link(fd_entry.path()) else {
@@ -262,11 +357,32 @@ pub fn scan_inode_processes(proc_root: &Path) -> HashMap<u64, ProcessOwner> {
             let Some(target_str) = link_target.to_str() else {
                 continue;
             };
-            if let Some(inode) = parse_socket_inode_link(target_str) {
-                map.entry(inode).or_insert_with(|| ProcessOwner {
-                    pid,
-                    process_name: process_name.clone(),
-                });
+            let Some(inode) = parse_socket_inode_link(target_str) else {
+                continue;
+            };
+
+            if let Some(targets) = target_inodes {
+                if !targets.contains(&inode) {
+                    continue;
+                }
+            }
+
+            if let std::collections::hash_map::Entry::Vacant(e) = map.entry(inode) {
+                let process_name = cached_comm
+                    .get_or_insert_with(|| {
+                        fs::read_to_string(pid_dir.join("comm"))
+                            .ok()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                    })
+                    .clone();
+                e.insert(ProcessOwner { pid, process_name });
+
+                if let Some(targets) = target_inodes {
+                    if map.len() >= targets.len() {
+                        break;
+                    }
+                }
             }
         }
     }

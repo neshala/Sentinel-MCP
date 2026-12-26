@@ -1,14 +1,14 @@
 /// Initial SQLite schema for Sentinel-Monitor.
 ///
-/// Includes Phase 1 metric & endpoint history tables as well as forward-compatible
-/// tables for Phase 3 (alert history & cooldowns) and Phase 4 (CVE cache).
+/// Includes metric & endpoint history, read-only DB checks, alert history & cooldowns,
+/// CVE cache with KEV-first indexing, and EOL cache.
 pub const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
 
-INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('schema_version', '1');
+INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('schema_version', '2');
 
 CREATE TABLE IF NOT EXISTS system_snapshots (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -46,8 +46,8 @@ CREATE TABLE IF NOT EXISTS endpoint_checks (
 CREATE INDEX IF NOT EXISTS idx_endpoint_checks_recorded_at
     ON endpoint_checks (recorded_at);
 
-CREATE INDEX IF NOT EXISTS idx_endpoint_checks_name_recorded_at
-    ON endpoint_checks (name, recorded_at);
+CREATE INDEX IF NOT EXISTS idx_endpoint_checks_name_id_desc
+    ON endpoint_checks (name, id DESC);
 
 CREATE TABLE IF NOT EXISTS alert_history (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -81,6 +81,7 @@ CREATE TABLE IF NOT EXISTS cve_cache (
     ecosystem TEXT NOT NULL,
     severity TEXT NOT NULL,
     in_kev INTEGER NOT NULL DEFAULT 0,
+    ai_watchlist_match INTEGER NOT NULL DEFAULT 0,
     summary TEXT NOT NULL,
     first_seen_at INTEGER NOT NULL,
     last_seen_at INTEGER NOT NULL,
@@ -88,8 +89,8 @@ CREATE TABLE IF NOT EXISTS cve_cache (
     UNIQUE (cve_id, package_name, package_version, ecosystem)
 );
 
-CREATE INDEX IF NOT EXISTS idx_cve_cache_severity
-    ON cve_cache (severity, in_kev);
+CREATE INDEX IF NOT EXISTS idx_cve_cache_kev_sev
+    ON cve_cache (in_kev DESC, severity, last_seen_at DESC);
 
 CREATE TABLE IF NOT EXISTS database_checks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -104,8 +105,8 @@ CREATE TABLE IF NOT EXISTS database_checks (
 CREATE INDEX IF NOT EXISTS idx_database_checks_recorded_at
     ON database_checks (recorded_at);
 
-CREATE INDEX IF NOT EXISTS idx_database_checks_name_recorded_at
-    ON database_checks (name, recorded_at);
+CREATE INDEX IF NOT EXISTS idx_database_checks_name_id_desc
+    ON database_checks (name, id DESC);
 
 CREATE TABLE IF NOT EXISTS eol_cache (
     product TEXT PRIMARY KEY,

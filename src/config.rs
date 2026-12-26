@@ -430,6 +430,7 @@ pub struct SecurityConfig {
     pub scan_interval_hours: u64,
     pub check_eol: bool,
     pub eol_warn_days: u64,
+    pub auto_detect_runtimes: bool,
     pub lockfile_paths: Vec<PathBuf>,
     pub extra_runtime_commands: Vec<String>,
     pub watchlist_keywords: Vec<String>,
@@ -441,9 +442,21 @@ impl Default for SecurityConfig {
             scan_interval_hours: 6,
             check_eol: true,
             eol_warn_days: 90,
+            auto_detect_runtimes: true,
             lockfile_paths: Vec::new(),
             extra_runtime_commands: Vec::new(),
-            watchlist_keywords: Vec::new(),
+            watchlist_keywords: vec![
+                "mcp".to_string(),
+                "model context protocol".to_string(),
+                "langchain".to_string(),
+                "openai".to_string(),
+                "anthropic".to_string(),
+                "ollama".to_string(),
+                "vllm".to_string(),
+                "litellm".to_string(),
+                "llama".to_string(),
+                "agent".to_string(),
+            ],
         }
     }
 }
@@ -526,7 +539,11 @@ pub fn validate_readonly_sql(query: &str) -> Result<(), String> {
     if trimmed.contains(';') {
         return Err("semicolons / multi-statement queries are not allowed".to_string());
     }
-    if trimmed.contains("--") || trimmed.contains("/*") || trimmed.contains("*/") {
+    if trimmed.contains("--")
+        || trimmed.contains("/*")
+        || trimmed.contains("*/")
+        || trimmed.contains('#')
+    {
         return Err("SQL comments are not allowed in check queries".to_string());
     }
 
@@ -544,12 +561,17 @@ pub fn validate_readonly_sql(query: &str) -> Result<(), String> {
         "TRUNCATE",
         "CREATE",
         "REPLACE",
+        "MERGE",
         "GRANT",
         "REVOKE",
         "SET",
         "CALL",
+        "DO",
         "EXEC",
         "EXECUTE",
+        "PREPARE",
+        "DEALLOCATE",
+        "COPY",
         "OUTFILE",
         "DUMPFILE",
         "LOAD_FILE",
@@ -560,11 +582,36 @@ pub fn validate_readonly_sql(query: &str) -> Result<(), String> {
         "RESET",
         "KILL",
         "SHUTDOWN",
+        "VACUUM",
+        "ANALYZE",
+        "REINDEX",
+        "CLUSTER",
+        "SYSTEM",
+        "SLEEP",
+        "BENCHMARK",
+        "PG_SLEEP",
+        "PG_SLEEP_FOR",
+        "PG_SLEEP_UNTIL",
+        "PG_READ_FILE",
+        "PG_READ_BINARY_FILE",
+        "PG_LS_DIR",
+        "PG_STAT_FILE",
+        "PG_TERMINATE_BACKEND",
+        "PG_CANCEL_BACKEND",
+        "PG_RELOAD_CONF",
+        "PG_ROTATE_LOGFILE",
+        "LO_IMPORT",
+        "LO_EXPORT",
+        "LO_PUT",
+        "LO_FROM_BYTEA",
+        "DBLINK",
+        "DBLINK_EXEC",
+        "DBLINK_CONNECT",
     ];
     for token in upper.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
-        if forbidden.contains(&token) {
+        if forbidden.contains(&token) || token.starts_with("XP_") {
             return Err(format!(
-                "forbidden SQL keyword '{token}' in read-only check"
+                "forbidden SQL keyword or function '{token}' in read-only check"
             ));
         }
     }
@@ -671,7 +718,8 @@ mod tests {
         let cfg = Config::from_file(&example_path)
             .expect("config.example.toml must always parse and validate cleanly");
 
-        assert_eq!(cfg.server.hostname.as_deref(), Some("prod-web-01"));
+        assert!(cfg.server.hostname.is_none());
+        assert!(cfg.security.auto_detect_runtimes);
         assert_eq!(cfg.mcp.transport, McpTransport::Http);
         assert_eq!(cfg.mcp.bind_address, "127.0.0.1:8787");
         assert_eq!(cfg.endpoints.len(), 2);

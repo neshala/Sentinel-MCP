@@ -15,6 +15,7 @@ Environment=RUST_LOG=sentinel_monitor=info,warn
 ExecStartPre=/bin/mkdir -p %h/.local/share/sentinel-monitor
 
 # Non-root hardening
+UMask=0077
 NoNewPrivileges=yes
 PrivateTmp=yes
 

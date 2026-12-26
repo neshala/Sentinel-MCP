@@ -1,7 +1,9 @@
 use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::process::Command;
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
@@ -10,6 +12,40 @@ use crate::config::{
 };
 use crate::logs::redact_text;
 use crate::models::{DatabaseCheckResult, DatabaseCustomCheckResult};
+
+const MAX_CONCURRENT_CUSTOM_CHECKS: usize = 4;
+
+static MARIADB_BIN: OnceLock<Option<&'static str>> = OnceLock::new();
+static MYSQL_BIN: OnceLock<Option<&'static str>> = OnceLock::new();
+
+fn resolve_mysql_binary(engine: DatabaseEngine) -> Option<&'static str> {
+    let cell = match engine {
+        DatabaseEngine::Mariadb => &MARIADB_BIN,
+        DatabaseEngine::Mysql => &MYSQL_BIN,
+        DatabaseEngine::Postgres => return Some("psql"),
+    };
+    *cell.get_or_init(|| {
+        let candidates = match engine {
+            DatabaseEngine::Mariadb => ["mariadb", "mysql"],
+            DatabaseEngine::Mysql => ["mysql", "mariadb"],
+            DatabaseEngine::Postgres => ["psql", "psql"],
+        };
+        candidates.into_iter().find(|bin| binary_in_path(bin))
+    })
+}
+
+fn binary_in_path(bin: &str) -> bool {
+    let Some(path_env) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_env) {
+        let candidate = dir.join(bin);
+        if candidate.is_file() {
+            return true;
+        }
+    }
+    false
+}
 
 /// Strictly read-only, non-root database health collector supporting MariaDB, MySQL, and PostgreSQL.
 ///
@@ -56,11 +92,34 @@ async fn check_mysql_family(cfg: &DatabaseConfig) -> DatabaseCheckResult {
     let start = Instant::now();
     let timeout_dur = Duration::from_secs(cfg.timeout_secs);
 
-    let meta_sql = "SELECT VERSION(), COALESCE(DATABASE(), ''); \
-        SHOW GLOBAL STATUS WHERE Variable_name IN ('Threads_connected','Threads_running','Slow_queries','Uptime','Aborted_connects'); \
-        SHOW VARIABLES LIKE 'max_connections';";
+    // Combine version, active database, global status, max_connections, and database size
+    // into a single batch invocation to avoid spawning multiple client subprocesses per tick.
+    let size_clause = match cfg.database.as_deref() {
+        Some(db_name)
+            if !db_name.is_empty()
+                && db_name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') =>
+        {
+            format!(
+                "SELECT 'sentinel_db_size_bytes', COALESCE(SUM(data_length + index_length), 0) \
+                 FROM information_schema.TABLES WHERE table_schema = '{db_name}';"
+            )
+        }
+        None => "SELECT 'sentinel_db_size_bytes', COALESCE(SUM(data_length + index_length), 0) \
+                 FROM information_schema.TABLES WHERE table_schema = DATABASE();"
+            .to_string(),
+        _ => String::new(),
+    };
 
-    let raw = match run_mysql_query(cfg, meta_sql, timeout_dur).await {
+    let meta_sql = format!(
+        "SELECT VERSION(), COALESCE(DATABASE(), ''); \
+         SHOW GLOBAL STATUS WHERE Variable_name IN ('Threads_connected','Threads_running','Slow_queries','Uptime','Aborted_connects'); \
+         SHOW VARIABLES LIKE 'max_connections'; \
+         {size_clause}"
+    );
+
+    let raw = match run_mysql_query(cfg, &meta_sql, timeout_dur).await {
         Ok(out) => out,
         Err(err) => {
             return unhealthy_result(cfg, start.elapsed().as_millis() as u64, err);
@@ -76,22 +135,8 @@ async fn check_mysql_family(cfg: &DatabaseConfig) -> DatabaseCheckResult {
         .or(parsed.database_name.clone())
         .filter(|s| !s.is_empty());
 
-    let database_size_bytes = if let Some(ref db_name) = active_db {
-        // Safe identifier characters only before interpolating into information_schema filter
-        if db_name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-        {
-            let size_sql = format!(
-                "SELECT COALESCE(SUM(data_length + index_length), 0) FROM information_schema.TABLES WHERE table_schema = '{db_name}'"
-            );
-            run_mysql_query(cfg, &size_sql, timeout_dur)
-                .await
-                .ok()
-                .and_then(|s| s.trim().parse::<u64>().ok())
-        } else {
-            None
-        }
+    let database_size_bytes = if active_db.is_some() {
+        parsed.database_size_bytes
     } else {
         None
     };
@@ -101,10 +146,7 @@ async fn check_mysql_family(cfg: &DatabaseConfig) -> DatabaseCheckResult {
         _ => None,
     };
 
-    let mut custom_checks = Vec::new();
-    for check in &cfg.checks {
-        custom_checks.push(run_custom_mysql_check(cfg, check, timeout_dur).await);
-    }
+    let custom_checks = run_custom_checks_concurrent(cfg, timeout_dur, true).await;
 
     DatabaseCheckResult {
         name: cfg.name.clone(),
@@ -123,6 +165,67 @@ async fn check_mysql_family(cfg: &DatabaseConfig) -> DatabaseCheckResult {
         database_size_bytes,
         custom_checks,
         error_message: None,
+    }
+}
+
+async fn run_custom_checks_concurrent(
+    cfg: &DatabaseConfig,
+    timeout_dur: Duration,
+    is_mysql: bool,
+) -> Vec<DatabaseCustomCheckResult> {
+    if cfg.checks.is_empty() {
+        return Vec::new();
+    }
+
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CUSTOM_CHECKS));
+    let mut join_set = JoinSet::new();
+
+    for (idx, check) in cfg.checks.iter().cloned().enumerate() {
+        let cfg = cfg.clone();
+        let sem = sem.clone();
+        join_set.spawn(async move {
+            let _permit = sem.acquire_owned().await.ok();
+            let result = if is_mysql {
+                run_custom_mysql_check(&cfg, &check, timeout_dur).await
+            } else {
+                run_custom_psql_check(&cfg, &check, timeout_dur).await
+            };
+            (idx, result)
+        });
+    }
+
+    let mut indexed = Vec::with_capacity(cfg.checks.len());
+    while let Some(res) = join_set.join_next().await {
+        if let Ok(item) = res {
+            indexed.push(item);
+        }
+    }
+    indexed.sort_by_key(|(idx, _)| *idx);
+    indexed.into_iter().map(|(_, r)| r).collect()
+}
+
+async fn run_custom_psql_check(
+    cfg: &DatabaseConfig,
+    check: &DatabaseQueryCheckConfig,
+    timeout_dur: Duration,
+) -> DatabaseCustomCheckResult {
+    if let Err(reason) = validate_readonly_sql(&check.query) {
+        return DatabaseCustomCheckResult {
+            name: check.name.clone(),
+            value: None,
+            status: "error".to_string(),
+            error_message: Some(reason),
+        };
+    }
+
+    match run_psql_query(cfg, &check.query, timeout_dur).await {
+        Ok(out) => evaluate_scalar_check(check, &out),
+        Err(err) => DatabaseCustomCheckResult {
+            name: check.name.clone(),
+            value: None,
+            status: "error".to_string(),
+            error_message: Some(redact_text(&err)),
+        },
     }
 }
 
@@ -156,69 +259,57 @@ async fn run_mysql_query(
     sql: &str,
     timeout_dur: Duration,
 ) -> Result<String, String> {
-    let preferred = match cfg.engine {
-        DatabaseEngine::Mariadb => ["mariadb", "mysql"],
-        DatabaseEngine::Mysql => ["mysql", "mariadb"],
-        DatabaseEngine::Postgres => ["psql", "psql"],
-    };
+    let bin = resolve_mysql_binary(cfg.engine).ok_or_else(|| {
+        "database client binary ('mariadb' or 'mysql') not found in PATH".to_string()
+    })?;
 
-    let mut last_err = String::new();
-    for bin in preferred {
-        let mut cmd = Command::new(bin);
-        if let Some(ref defaults_file) = cfg.defaults_file {
-            cmd.arg(format!("--defaults-file={}", defaults_file.display()));
-        }
-        cmd.args(["--batch", "--raw", "--skip-column-names"]);
-        cmd.arg(format!("--connect-timeout={}", cfg.timeout_secs.max(1)));
+    // Enforce a read-only transaction session at the database server layer.
+    let readonly_sql = format!("SET SESSION TRANSACTION READ ONLY; {sql}");
 
-        if let Some(ref host) = cfg.host {
-            cmd.args(["--host", host]);
-        }
-        if let Some(port) = cfg.port {
-            cmd.args(["--port", &port.to_string()]);
-        }
-        if let Some(ref user) = cfg.user {
-            cmd.args(["--user", user]);
-        }
-        if let Some(ref db) = cfg.database {
-            cmd.args(["--database", db]);
-        }
-        if let Some(ref env_var) = cfg.password_env {
-            if let Ok(secret) = std::env::var(env_var) {
-                cmd.env("MYSQL_PWD", secret);
-            }
-        }
-        cmd.args(["--execute", sql]);
+    let mut cmd = Command::new(bin);
+    if let Some(ref defaults_file) = cfg.defaults_file {
+        cmd.arg(format!("--defaults-file={}", defaults_file.display()));
+    }
+    cmd.args(["--batch", "--raw", "--skip-column-names"]);
+    cmd.arg(format!("--connect-timeout={}", cfg.timeout_secs.max(1)));
 
-        match timeout(timeout_dur, cmd.output()).await {
-            Ok(Ok(output)) if output.status.success() => {
-                return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
-            }
-            Ok(Ok(output)) => {
-                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                return Err(redact_text(&if stderr.is_empty() {
-                    format!("{bin} exited with status {}", output.status)
-                } else {
-                    stderr
-                }));
-            }
-            Ok(Err(io_err)) if io_err.kind() == std::io::ErrorKind::NotFound => {
-                last_err = format!("database client binary '{bin}' not found in PATH");
-                continue;
-            }
-            Ok(Err(io_err)) => {
-                return Err(redact_text(&io_err.to_string()));
-            }
-            Err(_) => {
-                return Err(format!(
-                    "database query timed out after {}s",
-                    cfg.timeout_secs
-                ));
-            }
+    if let Some(ref host) = cfg.host {
+        cmd.args(["--host", host]);
+    }
+    if let Some(port) = cfg.port {
+        cmd.args(["--port", &port.to_string()]);
+    }
+    if let Some(ref user) = cfg.user {
+        cmd.args(["--user", user]);
+    }
+    if let Some(ref db) = cfg.database {
+        cmd.args(["--database", db]);
+    }
+    if let Some(ref env_var) = cfg.password_env {
+        if let Ok(secret) = std::env::var(env_var) {
+            cmd.env("MYSQL_PWD", secret);
         }
     }
+    cmd.args(["--execute", &readonly_sql]);
 
-    Err(last_err)
+    match timeout(timeout_dur, cmd.output()).await {
+        Ok(Ok(output)) if output.status.success() => {
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        }
+        Ok(Ok(output)) => {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            Err(redact_text(&if stderr.is_empty() {
+                format!("{bin} exited with status {}", output.status)
+            } else {
+                stderr
+            }))
+        }
+        Ok(Err(io_err)) => Err(redact_text(&io_err.to_string())),
+        Err(_) => Err(format!(
+            "database query timed out after {}s",
+            cfg.timeout_secs
+        )),
+    }
 }
 
 async fn check_postgres(cfg: &DatabaseConfig) -> DatabaseCheckResult {
@@ -258,27 +349,7 @@ async fn check_postgres(cfg: &DatabaseConfig) -> DatabaseCheckResult {
         _ => None,
     };
 
-    let mut custom_checks = Vec::new();
-    for check in &cfg.checks {
-        if let Err(reason) = validate_readonly_sql(&check.query) {
-            custom_checks.push(DatabaseCustomCheckResult {
-                name: check.name.clone(),
-                value: None,
-                status: "error".to_string(),
-                error_message: Some(reason),
-            });
-            continue;
-        }
-        match run_psql_query(cfg, &check.query, timeout_dur).await {
-            Ok(out) => custom_checks.push(evaluate_scalar_check(check, &out)),
-            Err(err) => custom_checks.push(DatabaseCustomCheckResult {
-                name: check.name.clone(),
-                value: None,
-                status: "error".to_string(),
-                error_message: Some(redact_text(&err)),
-            }),
-        }
-    }
+    let custom_checks = run_custom_checks_concurrent(cfg, timeout_dur, false).await;
 
     DatabaseCheckResult {
         name: cfg.name.clone(),
@@ -328,6 +399,8 @@ async fn run_psql_query(
         }
     }
     cmd.env("PGCONNECT_TIMEOUT", cfg.timeout_secs.max(1).to_string());
+    // Enforce read-only transactions on the PostgreSQL server session.
+    cmd.env("PGOPTIONS", "-c default_transaction_read_only=on");
     cmd.args(["-c", sql]);
 
     match timeout(timeout_dur, cmd.output()).await {
@@ -378,6 +451,7 @@ pub struct ParsedMysqlMetrics {
     threads_running: Option<u64>,
     slow_queries: Option<u64>,
     aborted_connects: Option<u64>,
+    database_size_bytes: Option<u64>,
 }
 
 /// Parse batch tab-separated output from MariaDB/MySQL status & version queries.
@@ -413,6 +487,9 @@ pub fn parse_mysql_metrics(raw: &str) -> ParsedMysqlMetrics {
     parsed.threads_running = kv.get("threads_running").and_then(|v| v.parse().ok());
     parsed.slow_queries = kv.get("slow_queries").and_then(|v| v.parse().ok());
     parsed.aborted_connects = kv.get("aborted_connects").and_then(|v| v.parse().ok());
+    parsed.database_size_bytes = kv
+        .get("sentinel_db_size_bytes")
+        .and_then(|v| v.parse().ok());
     parsed
 }
 
@@ -463,7 +540,8 @@ Slow_queries\t2\n\
 Threads_connected\t12\n\
 Threads_running\t3\n\
 Uptime\t1974775\n\
-max_connections\t151\n";
+max_connections\t151\n\
+sentinel_db_size_bytes\t1048576\n";
 
         let m = parse_mysql_metrics(sample);
         assert_eq!(m.server_version.as_deref(), Some("12.3.4-MariaDB"));
@@ -474,6 +552,7 @@ max_connections\t151\n";
         assert_eq!(m.slow_queries, Some(2));
         assert_eq!(m.aborted_connects, Some(19));
         assert_eq!(m.uptime_secs, Some(1974775));
+        assert_eq!(m.database_size_bytes, Some(1_048_576));
     }
 
     #[test]
@@ -495,5 +574,10 @@ max_connections\t151\n";
         assert!(validate_readonly_sql("SELECT 1; DROP TABLE orders").is_err());
         assert!(validate_readonly_sql("SELECT 1 INTO OUTFILE '/tmp/x'").is_err());
         assert!(validate_readonly_sql("SELECT 1 -- comment").is_err());
+        assert!(validate_readonly_sql("SELECT 1 # mysql comment").is_err());
+        assert!(validate_readonly_sql("SELECT pg_read_file('/etc/passwd')").is_err());
+        assert!(validate_readonly_sql("SELECT pg_terminate_backend(123)").is_err());
+        assert!(validate_readonly_sql("SELECT SLEEP(10)").is_err());
+        assert!(validate_readonly_sql("SELECT dblink_exec('conn', 'DROP TABLE t')").is_err());
     }
 }
