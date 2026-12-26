@@ -1,108 +1,123 @@
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
-use regex::Regex;
+use regex::{Regex, RegexSet};
+
+struct RedactionPipeline {
+    prefilter: RegexSet,
+    rules: Vec<RedactionRule>,
+}
 
 struct RedactionRule {
     regex: Regex,
     replacement: &'static str,
 }
 
-fn rules() -> &'static [RedactionRule] {
-    static RULES: OnceLock<Vec<RedactionRule>> = OnceLock::new();
-    RULES.get_or_init(|| {
-        vec![
-            // PEM private key blocks (multiline)
-            RedactionRule {
-                regex: Regex::new(
-                    r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
-                )
-                .expect("valid PEM regex"),
-                replacement: "[REDACTED_PRIVATE_KEY]",
-            },
-            // Credentials inside URLs (e.g., postgres://user:pass@host)
-            RedactionRule {
-                regex: Regex::new(
-                    r"(?i)\b(postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|amqp|https?)://([^/\s:@]*):([^@\s/]+)@",
-                )
-                .expect("valid URL creds regex"),
-                replacement: "$1://$2:[REDACTED]@",
-            },
-            // Authorization headers: Bearer / Basic tokens
-            RedactionRule {
-                regex: Regex::new(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._\-+/=]{8,}")
-                    .expect("valid auth header regex"),
-                replacement: "$1 [REDACTED_TOKEN]",
-            },
-            // JWTs (header.payload.signature)
-            RedactionRule {
-                regex: Regex::new(
-                    r"\beyJ[A-Za-z0-9_\-]{6,}\.eyJ[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}\b",
-                )
-                .expect("valid JWT regex"),
-                replacement: "[REDACTED_JWT]",
-            },
-            // AWS Access Key IDs
-            RedactionRule {
-                regex: Regex::new(r"\b(AKIA|ASIA)[0-9A-Z]{16}\b").expect("valid AWS key regex"),
-                replacement: "[REDACTED_AWS_KEY]",
-            },
-            // GitHub tokens (classic and fine-grained)
-            RedactionRule {
-                regex: Regex::new(r"\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")
-                    .expect("valid GitHub token regex"),
-                replacement: "[REDACTED_GITHUB_TOKEN]",
-            },
-            // OpenAI / Anthropic / Stripe-style sk- keys
-            RedactionRule {
-                regex: Regex::new(r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_\-]{16,}\b")
-                    .expect("valid sk- key regex"),
-                replacement: "[REDACTED_API_KEY]",
-            },
-            // Slack tokens
-            RedactionRule {
-                regex: Regex::new(r"\bxox[baprs]-[A-Za-z0-9\-]{10,}\b")
-                    .expect("valid Slack token regex"),
-                replacement: "[REDACTED_SLACK_TOKEN]",
-            },
-            // Google API keys
-            RedactionRule {
-                regex: Regex::new(r"\bAIza[0-9A-Za-z\-_]{35}\b").expect("valid Google key regex"),
-                replacement: "[REDACTED_GOOGLE_KEY]",
-            },
-            // Telegram bot tokens (<8-10 digits>:<35 chars>)
-            RedactionRule {
-                regex: Regex::new(r"\b\d{8,10}:[A-Za-z0-9_\-]{30,}\b")
-                    .expect("valid Telegram token regex"),
-                replacement: "[REDACTED_TELEGRAM_TOKEN]",
-            },
-            // Key/value secrets in logs, JSON, or query strings
-            RedactionRule {
-                regex: Regex::new(
-                    r#"(?i)((?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|x-api-key)["']?\s*[:=]\s*["']?)([^\s"',;}\]]{4,})"#,
-                )
-                .expect("valid kv secret regex"),
-                replacement: "${1}[REDACTED]",
-            },
-            // Email addresses (PII)
-            RedactionRule {
-                regex: Regex::new(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
-                    .expect("valid email regex"),
-                replacement: "[REDACTED_EMAIL]",
-            },
-        ]
+const RULE_SPECS: &[(&str, &str)] = &[
+    // Complete PEM private key blocks (multiline)
+    (
+        r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+        "[REDACTED_PRIVATE_KEY]",
+    ),
+    // Truncated PEM private key headers/bodies at buffer end (missing END footer)
+    (
+        r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*",
+        "[REDACTED_PRIVATE_KEY]",
+    ),
+    // Credentials inside URLs (e.g., postgres://user:pass@host)
+    (
+        r"(?i)\b(postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|amqp|https?)://([^/\s:@]*):([^@\s/]+)@",
+        "$1://$2:[REDACTED]@",
+    ),
+    // Authorization headers: Bearer / Basic tokens
+    (
+        r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._\-+/=]{8,}",
+        "$1 [REDACTED_TOKEN]",
+    ),
+    // JWTs (header.payload.signature)
+    (
+        r"\beyJ[A-Za-z0-9_\-]{6,}\.eyJ[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}\b",
+        "[REDACTED_JWT]",
+    ),
+    // AWS Access Key IDs
+    (r"\b(AKIA|ASIA)[0-9A-Z]{16}\b", "[REDACTED_AWS_KEY]"),
+    // GitHub tokens (classic and fine-grained)
+    (
+        r"\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b",
+        "[REDACTED_GITHUB_TOKEN]",
+    ),
+    // OpenAI / Anthropic / Stripe-style sk- keys
+    (
+        r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_\-]{16,}\b",
+        "[REDACTED_API_KEY]",
+    ),
+    // Slack tokens
+    (
+        r"\bxox[baprs]-[A-Za-z0-9\-]{10,}\b",
+        "[REDACTED_SLACK_TOKEN]",
+    ),
+    // Google API keys
+    (r"\bAIza[0-9A-Za-z\-_]{35}\b", "[REDACTED_GOOGLE_KEY]"),
+    // Telegram bot tokens (<8-10 digits>:<30+ chars>)
+    (
+        r"\b\d{8,10}:[A-Za-z0-9_\-]{30,}\b",
+        "[REDACTED_TELEGRAM_TOKEN]",
+    ),
+    // Key/value secrets in logs, JSON, or query strings
+    (
+        r#"(?i)((?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|x-api-key)["']?\s*[:=]\s*["']?)([^\s"',;}\]]{4,})"#,
+        "${1}[REDACTED]",
+    ),
+    // Email addresses (PII)
+    (
+        r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b",
+        "[REDACTED_EMAIL]",
+    ),
+];
+
+fn pipeline() -> &'static RedactionPipeline {
+    static PIPELINE: OnceLock<RedactionPipeline> = OnceLock::new();
+    PIPELINE.get_or_init(|| {
+        let patterns: Vec<&str> = RULE_SPECS.iter().map(|(p, _)| *p).collect();
+        let prefilter = RegexSet::new(&patterns).expect("valid redaction RegexSet");
+        let rules = RULE_SPECS
+            .iter()
+            .map(|(pat, rep)| RedactionRule {
+                regex: Regex::new(pat).expect("valid redaction regex"),
+                replacement: rep,
+            })
+            .collect();
+        RedactionPipeline { prefilter, rules }
     })
 }
 
-/// Pass text through the mandatory secret and PII redaction pipeline.
-pub fn redact_text(input: &str) -> String {
-    let mut output = input.to_string();
-    for rule in rules() {
-        output = rule
-            .regex
-            .replace_all(&output, rule.replacement)
-            .into_owned();
+/// Fast zero-allocation-when-clean redaction pipeline returning `Cow::Borrowed`
+/// when no sensitive pattern matches anywhere in `input`.
+///
+/// Only runs the individual replacement regexes whose index matched in the
+/// pre-filtering `RegexSet`.
+pub fn redact_text_cow(input: &str) -> Cow<'_, str> {
+    let pipe = pipeline();
+    let matches = pipe.prefilter.matches(input);
+    if !matches.matched_any() {
+        return Cow::Borrowed(input);
     }
-    output
+
+    let mut current: Cow<'_, str> = Cow::Borrowed(input);
+    for idx in matches.iter() {
+        let rule = &pipe.rules[idx];
+        match rule.regex.replace_all(&current, rule.replacement) {
+            Cow::Borrowed(_) => {}
+            Cow::Owned(owned) => current = Cow::Owned(owned),
+        }
+    }
+    current
+}
+
+/// Pass text (single-line or multi-line buffer) through the mandatory secret and PII
+/// redaction pipeline.
+pub fn redact_text(input: &str) -> String {
+    redact_text_cow(input).into_owned()
 }
 
 #[cfg(test)]
@@ -136,19 +151,28 @@ mod tests {
     }
 
     #[test]
-    fn redacts_pem_private_keys_and_telegram_tokens() {
+    fn redacts_complete_and_truncated_pem_private_keys_and_telegram_tokens() {
         let pem = "leak:\n-----BEGIN OPENSSH PRIVATE KEY-----\nabc123\ndef456\n-----END OPENSSH PRIVATE KEY-----\nbot=123456789:ABCdefGHIjklMNOpqrsTUVwxyz123456789";
         let redacted = redact_text(pem);
         assert!(!redacted.contains("abc123"));
         assert!(!redacted.contains("ABCdefGHI"));
         assert!(redacted.contains("[REDACTED_PRIVATE_KEY]"));
         assert!(redacted.contains("[REDACTED_TELEGRAM_TOKEN]"));
+
+        // Truncated PEM key without END footer must still be fully masked
+        let truncated = "oops:\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecretbodyline1\nsecretbodyline2";
+        let redacted_trunc = redact_text(truncated);
+        assert!(!redacted_trunc.contains("secretbodyline1"));
+        assert!(!redacted_trunc.contains("secretbodyline2"));
+        assert!(redacted_trunc.contains("[REDACTED_PRIVATE_KEY]"));
     }
 
     #[test]
-    fn preserves_non_sensitive_log_messages() {
+    fn returns_borrowed_cow_without_allocation_for_clean_lines() {
         let line =
             "2026-12-26T14:00:00Z INFO upstream 127.0.0.1:8080 returned 502 Bad Gateway in 143ms";
-        assert_eq!(redact_text(line), line);
+        let res = redact_text_cow(line);
+        assert!(matches!(res, Cow::Borrowed(_)));
+        assert_eq!(res.as_ref(), line);
     }
 }
