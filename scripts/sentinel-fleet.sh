@@ -323,7 +323,7 @@ remote_agent_action() {
     local action="$2"
     local ref="${3:-}"
     printf '[%-16s] %s ... ' "$host" "$action"
-    if ssh "${SSH_OPTS[@]}" "$host" "
+    if ssh -n "${SSH_OPTS[@]}" "$host" "
         set -e
         has_sd=0
         systemctl --user status >/dev/null 2>&1 && [ -f \"\$HOME/.config/systemd/user/sentinel-monitor.service\" ] && has_sd=1 || true
