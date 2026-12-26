@@ -8,6 +8,17 @@ readme = "README.md"
 repository = "https://github.com/neshala/Sentinel-MCP"
 keywords = ["mcp", "monitoring", "security", "cve", "linux"]
 categories = ["command-line-utilities", "network-programming"]
+exclude = [
+  "docs/screenshots/*",
+  "deploy/*",
+  ".github/*",
+  "SPEC.md",
+]
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }.tar.gz"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
 
 [dependencies]
 anyhow = "1.0"
