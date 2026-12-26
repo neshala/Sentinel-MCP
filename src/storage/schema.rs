@@ -40,7 +40,8 @@ CREATE TABLE IF NOT EXISTS endpoint_checks (
     healthy INTEGER NOT NULL,
     status_code INTEGER,
     latency_ms INTEGER NOT NULL,
-    error_message TEXT
+    error_message TEXT,
+    tls_cert_days_remaining INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_endpoint_checks_recorded_at
@@ -115,4 +116,14 @@ CREATE TABLE IF NOT EXISTS eol_cache (
     checked_at INTEGER NOT NULL,
     raw_json TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS fleet_nodes (
+    hostname TEXT PRIMARY KEY,
+    last_seen_at INTEGER NOT NULL,
+    tags_json TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_fleet_nodes_last_seen
+    ON fleet_nodes (last_seen_at DESC);
 "#;

@@ -11,7 +11,7 @@ use tracing::warn;
 
 use crate::models::{
     AlertRecord, CveFinding, DatabaseCheckResult, EndpointCheckResult, EolCheckResult,
-    SystemSnapshot,
+    FleetNodeReport, SystemSnapshot,
 };
 
 const READ_POOL_SIZE: usize = 3;
@@ -254,8 +254,8 @@ impl Storage {
             let mut stmt = tx.prepare_cached(
                 r#"
                 INSERT INTO endpoint_checks (
-                    recorded_at, name, url, healthy, status_code, latency_ms, error_message
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                    recorded_at, name, url, healthy, status_code, latency_ms, error_message, tls_cert_days_remaining
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                 "#,
             )?;
             for check in checks {
@@ -267,6 +267,7 @@ impl Storage {
                     check.status_code.map(i64::from),
                     check.latency_ms as i64,
                     check.error_message,
+                    check.tls_cert_days_remaining,
                 ])?;
             }
         }
@@ -287,6 +288,7 @@ impl Storage {
                     status_code: r.get::<_, Option<i64>>(3)?.map(|v| v as u16),
                     latency_ms: r.get::<_, i64>(4)?.max(0) as u64,
                     error_message: r.get(5)?,
+                    tls_cert_days_remaining: r.get(6)?,
                 })
             })?;
 
@@ -854,6 +856,63 @@ impl Storage {
             Ok(results)
         })
     }
+
+    /// Upsert the latest pushed `FleetNodeReport` for a server hostname on a central Hub.
+    pub fn upsert_fleet_node(&self, report: &FleetNodeReport) -> Result<(), StorageError> {
+        let tags_json = serde_json::to_string(&report.tags)?;
+        let payload_json = serde_json::to_string(report)?;
+        let conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+        conn.execute(
+            r#"
+            INSERT INTO fleet_nodes (hostname, last_seen_at, tags_json, payload_json)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(hostname) DO UPDATE SET
+                last_seen_at = excluded.last_seen_at,
+                tags_json = excluded.tags_json,
+                payload_json = excluded.payload_json
+            "#,
+            params![report.hostname, report.reported_at, tags_json, payload_json],
+        )?;
+        Ok(())
+    }
+
+    /// List all fleet nodes known to this Hub ordered by hostname.
+    pub fn list_fleet_nodes(&self) -> Result<Vec<FleetNodeReport>, StorageError> {
+        let payloads: Vec<String> = self.with_reader(|conn| {
+            let mut stmt =
+                conn.prepare_cached("SELECT payload_json FROM fleet_nodes ORDER BY hostname ASC")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })?;
+
+        let mut nodes = Vec::with_capacity(payloads.len());
+        for raw in payloads {
+            if let Ok(parsed) = serde_json::from_str::<FleetNodeReport>(&raw) {
+                nodes.push(parsed);
+            }
+        }
+        Ok(nodes)
+    }
+
+    /// Retrieve the latest stored `FleetNodeReport` for a specific hostname.
+    pub fn get_fleet_node(&self, hostname: &str) -> Result<Option<FleetNodeReport>, StorageError> {
+        let payload: Option<String> = self.with_reader(|conn| {
+            let mut stmt =
+                conn.prepare_cached("SELECT payload_json FROM fleet_nodes WHERE hostname = ?1")?;
+            Ok(stmt
+                .query_row(params![hostname], |r| r.get::<_, String>(0))
+                .optional()?)
+        })?;
+
+        match payload {
+            Some(raw) => Ok(Some(serde_json::from_str(&raw)?)),
+            None => Ok(None),
+        }
+    }
 }
 
 /// Recursive CTE loose index scan over `idx_endpoint_checks_name_id_desc`.
@@ -877,7 +936,7 @@ latest_ids(id) AS (
     FROM names
     WHERE names.name IS NOT NULL
 )
-SELECT e.name, e.url, e.healthy, e.status_code, e.latency_ms, e.error_message
+SELECT e.name, e.url, e.healthy, e.status_code, e.latency_ms, e.error_message, e.tls_cert_days_remaining
 FROM latest_ids l
 JOIN endpoint_checks e ON e.id = l.id
 ORDER BY e.name ASC
@@ -1063,6 +1122,19 @@ fn apply_schema_and_migrations(conn: &Connection) -> Result<(), StorageError> {
         );
     }
 
+    // Safe migration for pre-v0.5.0 databases lacking `tls_cert_days_remaining` on `endpoint_checks`.
+    let has_tls_col: bool = conn
+        .prepare("PRAGMA table_info(endpoint_checks)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(Result::ok)
+        .any(|col| col == "tls_cert_days_remaining");
+    if !has_tls_col {
+        conn.execute(
+            "ALTER TABLE endpoint_checks ADD COLUMN tls_cert_days_remaining INTEGER",
+            [],
+        )?;
+    }
+
     Ok(())
 }
 
@@ -1183,6 +1255,7 @@ mod tests {
             status_code: Some(200),
             latency_ms: 12,
             error_message: None,
+            tls_cert_days_remaining: Some(45),
         }];
         storage.insert_endpoint_checks(1_000, &checks).unwrap();
         storage.insert_endpoint_checks(2_000, &checks).unwrap();

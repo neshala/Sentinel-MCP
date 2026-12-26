@@ -14,6 +14,7 @@ use sentinel_monitor::alerts::AlertEngine;
 use sentinel_monitor::cli::{Cli, Command};
 use sentinel_monitor::collector::Collector;
 use sentinel_monitor::config::{Config, McpTransport};
+use sentinel_monitor::fleet;
 use sentinel_monitor::logs::{self, LogQuery, LogTracker};
 use sentinel_monitor::mcp::{self, SentinelMcpServer};
 use sentinel_monitor::models::{
@@ -42,6 +43,7 @@ async fn main() -> Result<()> {
             refresh_scan,
         } => cmd_report(&config_path, output.as_deref(), &format, refresh_scan).await,
         Command::Tui { refresh_secs } => cmd_tui(&config_path, refresh_secs).await,
+        Command::Hub => cmd_hub(&config_path).await,
     }
 }
 
@@ -333,6 +335,59 @@ async fn cmd_tui(path: &Path, refresh_secs: u64) -> Result<()> {
     tui::run_tui(cfg, storage, refresh_secs).await
 }
 
+async fn cmd_hub(path: &Path) -> Result<()> {
+    let cfg = Config::from_file(path)
+        .with_context(|| format!("failed to load config '{}'", path.display()))?;
+    let bearer_token = cfg
+        .fleet
+        .hub_bearer_token
+        .clone()
+        .or_else(|| cfg.mcp.bearer_token.clone())
+        .filter(|t| !t.trim().is_empty())
+        .context("fleet.hub_bearer_token (or mcp.bearer_token) must be set to run `sentinel-monitor hub`")?;
+    let ingest_token = cfg
+        .fleet
+        .hub_ingest_token
+        .clone()
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| bearer_token.clone());
+
+    let storage = Storage::open(&cfg.server.sqlite_path).with_context(|| {
+        format!(
+            "failed to open SQLite database at '{}'",
+            cfg.server.sqlite_path.display()
+        )
+    })?;
+
+    let ct = CancellationToken::new();
+    let hub_ct = ct.clone();
+    let bind = cfg.fleet.hub_bind_address.clone();
+    let hmac_secret = cfg.fleet.hub_hmac_secret.clone();
+    let stale_after = cfg.fleet.stale_after_secs as i64;
+
+    let server_task = tokio::spawn(async move {
+        if let Err(err) = fleet::hub::serve_hub(
+            storage,
+            &bind,
+            bearer_token,
+            ingest_token,
+            hmac_secret,
+            stale_after,
+            hub_ct,
+        )
+        .await
+        {
+            error!(error = %err, "Fleet Hub server failed");
+        }
+    });
+
+    shutdown_signal().await;
+    info!("received shutdown signal, stopping Fleet Hub cleanly");
+    ct.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(3), server_task).await;
+    Ok(())
+}
+
 async fn cmd_run(path: &Path) -> Result<()> {
     let cfg = Config::from_file(path)
         .with_context(|| format!("failed to load config '{}'", path.display()))?;
@@ -482,6 +537,64 @@ async fn cmd_run(path: &Path) -> Result<()> {
         })
     };
 
+    // 2b. Optional background Fleet Hub push loop (agent -> central Hub over HTTPS)
+    let fleet_push_task = if cfg.fleet.push_enabled {
+        let cfg_push = cfg.clone();
+        let storage_push = storage.clone();
+        let ct_push = ct.clone();
+        let push_interval = Duration::from_secs(cfg.fleet.push_interval_secs.max(10));
+        let push_client = reqwest::Client::builder()
+            .user_agent(concat!("sentinel-monitor/", env!("CARGO_PKG_VERSION")))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .context("failed to initialize fleet HTTP client")?;
+
+        Some(tokio::spawn(async move {
+            // Brief initial delay so first collection and scan can populate SQLite.
+            tokio::select! {
+                _ = ct_push.cancelled() => return,
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+            }
+            let mut ticker = tokio::time::interval(push_interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+            loop {
+                tokio::select! {
+                    _ = ct_push.cancelled() => break,
+                    _ = ticker.tick() => {
+                        let st = storage_push.clone();
+                        let bundle = tokio::task::spawn_blocking(move || {
+                            let snap = st.latest_snapshot().ok().flatten()?;
+                            let eps = st.latest_endpoint_checks().unwrap_or_default();
+                            let dbs = st.latest_database_checks().unwrap_or_default();
+                            let cves = st.query_cve_findings(None, false).unwrap_or_default();
+                            let eols = st.query_eol_findings(false).unwrap_or_default();
+                            Some((snap, eps, dbs, cves, eols))
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+
+                        if let Some((snap, eps, dbs, cves, eols)) = bundle {
+                            let report = fleet::build_node_report(
+                                &cfg_push, &snap, &eps, &dbs, &cves, &eols,
+                            );
+                            if let Err(err) =
+                                fleet::push_node_report(&push_client, &cfg_push.fleet, &report).await
+                            {
+                                warn!(error = %err, "failed to push fleet node report to hub");
+                            } else {
+                                info!(hostname = %report.hostname, "pushed fleet node report to hub");
+                            }
+                        }
+                    }
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
     // 3. Optional built-in read-only MCP server
     info!(
         hostname = %hostname,
@@ -536,6 +649,9 @@ async fn cmd_run(path: &Path) -> Result<()> {
     let _ = tokio::time::timeout(Duration::from_secs(3), async {
         let _ = collector_task.await;
         let _ = scanner_task.await;
+        if let Some(t) = fleet_push_task {
+            let _ = t.await;
+        }
     })
     .await;
 

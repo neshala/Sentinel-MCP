@@ -36,10 +36,11 @@ pub struct Config {
     pub logs: Vec<LogSourceConfig>,
     pub security: SecurityConfig,
     pub alerts: AlertsConfig,
+    pub fleet: FleetConfig,
 }
 
 impl Config {
-    /// Load, parse, and validate a configuration file from disk.
+    /// Load, expand `${ENV_VAR}` references, parse, and validate a configuration file from disk.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let path = path.as_ref();
         let raw = fs::read_to_string(path).map_err(|source| ConfigError::Io {
@@ -49,9 +50,10 @@ impl Config {
         Self::from_toml_str(&raw)
     }
 
-    /// Parse and validate a configuration from a TOML string.
+    /// Expand `${ENV_VAR}` references, parse, and validate a configuration from a TOML string.
     pub fn from_toml_str(input: &str) -> Result<Self, ConfigError> {
-        let config: Self = toml::from_str(input)?;
+        let expanded = expand_env_vars(input);
+        let config: Self = toml::from_str(&expanded)?;
         config.validate()?;
         Ok(config)
     }
@@ -279,6 +281,40 @@ impl Config {
             }
         }
 
+        // [fleet]
+        if self.fleet.push_enabled {
+            let valid_hub_url = self
+                .fleet
+                .hub_url
+                .as_deref()
+                .map(|u| u.starts_with("http://") || u.starts_with("https://"))
+                .unwrap_or(false);
+            if !valid_hub_url {
+                errors.push(
+                    "fleet.hub_url must start with http:// or https:// when fleet.push_enabled = true"
+                        .to_string(),
+                );
+            }
+            let token_missing = self
+                .fleet
+                .hub_token
+                .as_deref()
+                .map(|t| t.trim().is_empty())
+                .unwrap_or(true);
+            if token_missing {
+                errors.push(
+                    "fleet.hub_token must be set and non-empty when fleet.push_enabled = true"
+                        .to_string(),
+                );
+            }
+            if self.fleet.push_interval_secs == 0 {
+                errors.push("fleet.push_interval_secs must be greater than 0".to_string());
+            }
+        }
+        if self.fleet.stale_after_secs == 0 {
+            errors.push("fleet.stale_after_secs must be greater than 0".to_string());
+        }
+
         if errors.is_empty() {
             Ok(())
         } else {
@@ -325,10 +361,46 @@ fn is_valid_host_port(addr: &str) -> bool {
         && port_str.parse::<u16>().map(|p| p > 0).unwrap_or(false)
 }
 
+/// Expand `${ENV_VAR}` placeholders (uppercase ASCII identifiers matching `[A-Z_][A-Z0-9_]*`)
+/// using the current process environment. Unset variables are left untouched so sample templates
+/// remain valid TOML.
+pub fn expand_env_vars(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            if let Some(rel_end) = input[i + 2..].find('}') {
+                let var_name = &input[i + 2..i + 2 + rel_end];
+                let valid_name = !var_name.is_empty()
+                    && var_name
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                    && !var_name.as_bytes()[0].is_ascii_digit();
+
+                if valid_name {
+                    if let Ok(val) = std::env::var(var_name) {
+                        out.push_str(&val);
+                        i += 2 + rel_end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ServerConfig {
     pub hostname: Option<String>,
+    pub tags: Vec<String>,
     pub poll_interval_secs: u64,
     pub sqlite_path: PathBuf,
     pub retention_days: u64,
@@ -339,6 +411,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             hostname: None,
+            tags: Vec::new(),
             poll_interval_secs: 30,
             sqlite_path: PathBuf::from("./sentinel.db"),
             retention_days: 7,
@@ -402,6 +475,9 @@ pub struct EndpointConfig {
     pub expected_status: u16,
     #[serde(default = "default_endpoint_timeout_secs")]
     pub timeout_secs: u64,
+    /// Warn when an `https://` endpoint's TLS certificate expires within this many days (0 disables).
+    #[serde(default = "default_tls_expiry_warn_days")]
+    pub tls_expiry_warn_days: u64,
 }
 
 fn default_expected_status() -> u16 {
@@ -410,6 +486,10 @@ fn default_expected_status() -> u16 {
 
 fn default_endpoint_timeout_secs() -> u64 {
     5
+}
+
+fn default_tls_expiry_warn_days() -> u64 {
+    14
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -434,6 +514,10 @@ pub struct SecurityConfig {
     pub check_nvd: bool,
     pub nvd_api_key: Option<String>,
     pub lockfile_paths: Vec<PathBuf>,
+    /// Optional directories to walk non-recursively (bounded by `lockfile_scan_depth`)
+    /// to auto-discover `Cargo.lock`, `package-lock.json`, and `composer.lock`.
+    pub lockfile_scan_roots: Vec<PathBuf>,
+    pub lockfile_scan_depth: usize,
     pub extra_runtime_commands: Vec<String>,
     pub watchlist_keywords: Vec<String>,
 }
@@ -448,6 +532,8 @@ impl Default for SecurityConfig {
             check_nvd: true,
             nvd_api_key: None,
             lockfile_paths: Vec::new(),
+            lockfile_scan_roots: Vec::new(),
+            lockfile_scan_depth: 3,
             extra_runtime_commands: Vec::new(),
             watchlist_keywords: vec![
                 "mcp".to_string(),
@@ -461,6 +547,42 @@ impl Default for SecurityConfig {
                 "llama".to_string(),
                 "agent".to_string(),
             ],
+        }
+    }
+}
+
+/// Optional Fleet / Hub configuration for multi-server aggregation.
+///
+/// Agents enable `push_enabled = true` to push compact telemetry & CVE summaries to a
+/// central `sentinel-monitor hub` instance over HTTPS without opening inbound agent ports.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct FleetConfig {
+    pub push_enabled: bool,
+    pub hub_url: Option<String>,
+    pub hub_token: Option<String>,
+    pub hmac_secret: Option<String>,
+    pub push_interval_secs: u64,
+    pub hub_bind_address: String,
+    pub hub_bearer_token: Option<String>,
+    pub hub_ingest_token: Option<String>,
+    pub hub_hmac_secret: Option<String>,
+    pub stale_after_secs: u64,
+}
+
+impl Default for FleetConfig {
+    fn default() -> Self {
+        Self {
+            push_enabled: false,
+            hub_url: None,
+            hub_token: None,
+            hmac_secret: None,
+            push_interval_secs: 60,
+            hub_bind_address: "127.0.0.1:8790".to_string(),
+            hub_bearer_token: None,
+            hub_ingest_token: None,
+            hub_hmac_secret: None,
+            stale_after_secs: 300,
         }
     }
 }
@@ -904,5 +1026,32 @@ url = ""
 
         let missing = Config::from_file("/nonexistent/path/sentinel-config.toml");
         assert!(matches!(missing, Err(ConfigError::Io { .. })));
+    }
+
+    #[test]
+    fn expands_env_vars_and_validates_fleet_config() {
+        std::env::set_var("SENTINEL_TEST_TOKEN_VAR", "my-secret-hub-token");
+        let raw = r#"
+[server]
+tags = ["prod", "eu-west"]
+
+[fleet]
+push_enabled = true
+hub_url = "https://hub.example.com/api/v1/ingest"
+hub_token = "${SENTINEL_TEST_TOKEN_VAR}"
+push_interval_secs = 45
+"#;
+        let cfg = Config::from_toml_str(raw).expect("valid fleet config with env var");
+        assert_eq!(cfg.server.tags, vec!["prod", "eu-west"]);
+        assert!(cfg.fleet.push_enabled);
+        assert_eq!(cfg.fleet.hub_token.as_deref(), Some("my-secret-hub-token"));
+        assert_eq!(cfg.fleet.push_interval_secs, 45);
+        std::env::remove_var("SENTINEL_TEST_TOKEN_VAR");
+
+        // Unset env var remains untouched
+        assert_eq!(
+            expand_env_vars("token=${SENTINEL_UNSET_XYZ_123}"),
+            "token=${SENTINEL_UNSET_XYZ_123}"
+        );
     }
 }

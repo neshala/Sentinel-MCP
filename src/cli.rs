@@ -97,4 +97,8 @@ pub enum Command {
         #[arg(long, default_value_t = 5)]
         refresh_secs: u64,
     },
+
+    /// Run a central Fleet Hub server aggregating reports from multiple Sentinel-Monitor agents
+    /// with a unified Fleet HTML dashboard (`/report`), JSON API (`/api/v1/nodes`), and read-only Fleet MCP (`/mcp`)
+    Hub,
 }

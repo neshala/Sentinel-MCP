@@ -2,6 +2,7 @@ pub mod alerts;
 pub mod cli;
 pub mod collector;
 pub mod config;
+pub mod fleet;
 pub mod logs;
 pub mod mcp;
 pub mod models;

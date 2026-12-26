@@ -104,6 +104,9 @@ pub struct EndpointCheckResult {
     pub status_code: Option<u16>,
     pub latency_ms: u64,
     pub error_message: Option<String>,
+    /// Days remaining until the TLS leaf certificate expires (populated for `https://` endpoints).
+    #[serde(default)]
+    pub tls_cert_days_remaining: Option<i64>,
 }
 
 /// High-level alert category matching the webhook JSON schema.
@@ -253,6 +256,51 @@ pub struct DatabaseCheckResult {
     pub database_size_bytes: Option<u64>,
     pub custom_checks: Vec<DatabaseCustomCheckResult>,
     pub error_message: Option<String>,
+}
+
+/// Compact node telemetry & security report pushed by an agent to a central `sentinel-monitor hub`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FleetNodeReport {
+    pub hostname: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub sentinel_version: String,
+    pub reported_at: i64,
+    pub uptime_secs: u64,
+    pub cpu_usage_percent: f32,
+    pub load_avg_1m: f64,
+    pub ram_used_bytes: u64,
+    pub ram_total_bytes: u64,
+    pub disk_max_used_percent: f64,
+    pub listening_ports_count: usize,
+    pub endpoints_total: usize,
+    pub endpoints_unhealthy: usize,
+    pub databases_total: usize,
+    pub databases_unhealthy: usize,
+    pub critical_cves: usize,
+    pub high_cves: usize,
+    pub medium_cves: usize,
+    pub low_cves: usize,
+    pub kev_cves: usize,
+    pub eol_issues: usize,
+    #[serde(default)]
+    pub top_cves: Vec<CveFinding>,
+    #[serde(default)]
+    pub eol_findings: Vec<EolCheckResult>,
+    #[serde(default)]
+    pub endpoints: Vec<EndpointCheckResult>,
+    #[serde(default)]
+    pub databases: Vec<DatabaseCheckResult>,
+}
+
+impl FleetNodeReport {
+    pub fn ram_usage_percent(&self) -> f64 {
+        if self.ram_total_bytes == 0 {
+            0.0
+        } else {
+            (self.ram_used_bytes as f64 / self.ram_total_bytes as f64) * 100.0
+        }
+    }
 }
 
 /// Format an uptime duration in seconds into a compact human-readable string
