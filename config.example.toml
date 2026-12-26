@@ -1,9 +1,12 @@
 # Sentinel-Monitor Configuration Example
-# Copy this file to config.toml and adjust values for your server.
+# Copy this file to ~/.config/sentinel-monitor/config.toml and adjust values for your server.
+# Supports ${ENV_VAR} expansion for secrets (e.g. bearer_token = "${SENTINEL_BEARER_TOKEN}").
 
 [server]
 # Optional hostname override. Leave commented out to detect the OS hostname automatically.
 # hostname = "prod-web-01"
+# Optional server tags for Fleet Hub grouping and filtering (e.g. ["prod", "web", "eu"]).
+tags = []
 # Metric and endpoint polling interval in seconds.
 poll_interval_secs = 30
 # Path to the local SQLite database file.
@@ -35,6 +38,8 @@ name = "local-web"
 url = "http://127.0.0.1:8080/health"
 expected_status = 200
 timeout_secs = 5
+# Warn when an https:// endpoint's TLS certificate expires within this many days (0 disables).
+tls_expiry_warn_days = 14
 
 [[endpoints]]
 name = "local-db-tcp"
@@ -81,6 +86,10 @@ lockfile_paths = [
   "/srv/app/package-lock.json",
   "/srv/app/composer.lock",
 ]
+# Optional directory roots to scan (bounded by lockfile_scan_depth) for auto-discovering
+# Cargo.lock, package-lock.json, and composer.lock without listing every project manually.
+lockfile_scan_roots = []
+lockfile_scan_depth = 3
 # Optional user-space runtime version commands to inspect (non-root only).
 extra_runtime_commands = [
   "php -v",
@@ -116,3 +125,18 @@ hmac_secret = "optional-shared-secret"
 [alerts.webhooks.headers]
 Authorization = "Bearer YOUR_WEBHOOK_TOKEN"
 Content-Type = "application/json"
+
+# Optional Fleet / Hub mode for aggregating dozens or hundreds of servers into one dashboard & MCP endpoint.
+# On agents, set push_enabled = true to push compact telemetry/CVE summaries over HTTPS without opening inbound ports.
+# On the central server, run `sentinel-monitor hub` with hub_bearer_token configured.
+[fleet]
+push_enabled = false
+# hub_url = "https://hub.example.com:8790/api/v1/ingest"
+# hub_token = "${SENTINEL_HUB_INGEST_TOKEN}"
+# hmac_secret = "${SENTINEL_HUB_HMAC_SECRET}"
+push_interval_secs = 60
+hub_bind_address = "127.0.0.1:8790"
+# hub_bearer_token = "${SENTINEL_HUB_BEARER_TOKEN}"
+# hub_ingest_token = "${SENTINEL_HUB_INGEST_TOKEN}"
+# hub_hmac_secret = "${SENTINEL_HUB_HMAC_SECRET}"
+stale_after_secs = 300

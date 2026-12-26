@@ -27,8 +27,14 @@ Quick start right after install:
 ```bash
 sentinel-monitor tui                              # interactive SSH dashboard (auto-scans CVEs & EOL)
 sentinel-monitor status                           # instant CPU, RAM, disk, and non-root port check
-sentinel-monitor scan                             # on-demand CVE, CISA KEV, DNF/YUM & EOL scan
+sentinel-monitor scan                             # on-demand CVE, CISA KEV, DNF/APT/NVD & EOL scan
 sentinel-monitor report -o report.html            # generate a standalone HTML security report
+```
+
+Install binary + enable persistent non-root `systemd --user` daemon in one line:
+
+```bash
+SENTINEL_SERVICE=1 curl -fsSL https://raw.githubusercontent.com/neshala/sentinel-monitor/main/scripts/install.sh | sh
 ```
 
 Or install from crates.io (Rust users):
@@ -112,8 +118,9 @@ Sentinel-Monitor generates self-contained, zero-CDN HTML reports (`sentinel-moni
 
 | Area | Highlights |
 | :--- | :--- |
-| **CVE, Advisory & EOL Scanner** | Non-root OS package inventory (`dpkg` / `rpm`), lockfiles (`Cargo.lock`, `package-lock.json`, `composer.lock`), **OSV.dev** batch API, **CISA KEV** correlation, non-root **DNF** security advisories (Fedora/RHEL/Alma/Rocky), AI/MCP supply-chain watchlist matching, and **endoflife.date** lifecycle & patch freshness checks. |
-| **Alerting Engine** | Instant deduplicated alerts for new `CRITICAL`/`HIGH`/CISA KEV CVEs, EOL runtimes, sustained CPU/RAM/Disk breaches, endpoint/DB outages, and log error spikes. Supports **Telegram Bot API** and **multiple named Webhooks** with custom headers, `min_severity` filtering, `X-Sentinel-Signature-256` (HMAC-SHA256), exponential backoff retries, and SQLite cooldowns. |
+| **CVE, Advisory & EOL Scanner** | Non-root OS package inventory (`dpkg` / `rpm` / Alpine `apk`), lockfiles (`Cargo.lock`, `package-lock.json`, `composer.lock` + auto-discovery roots), **OSV.dev** batch API, **NVD 2.0 CPE** runtime scanner (with Linux OS-relevance filtering), **CISA KEV** correlation, non-root **DNF/YUM** & **APT** security advisories, AI/MCP watchlist matching, and **endoflife.date** lifecycle checks. |
+| **Fleet / Hub Mode (`hub`)** | Aggregate 10-200+ heterogeneous Linux servers into one central non-root Hub over HTTPS (Bearer + HMAC-SHA256 push, zero inbound ports on agents) with a unified Fleet HTML dashboard (`/report`), JSON API (`/api/v1/nodes`), read-only Fleet MCP (`/mcp`), `${ENV_VAR}` config expansion, and a ready-to-use non-root Ansible playbook (`deploy/ansible/`). |
+| **Alerting Engine** | Instant deduplicated alerts for new `CRITICAL`/`HIGH`/CISA KEV CVEs, EOL runtimes, expiring TLS certificates, sustained CPU/RAM/Disk breaches, endpoint/DB outages, and log error spikes. Supports **Telegram Bot API** and **multiple named Webhooks** with custom headers, `min_severity` filtering, `X-Sentinel-Signature-256` (HMAC-SHA256), exponential backoff retries, and SQLite cooldowns. |
 | **System & Network Collector** | CPU, load average, RAM/swap, disks & inodes (`statvfs`), top processes, non-root `/proc/net/{tcp,tcp6,udp,udp6}` socket parsing with best-effort PID/process attribution, HTTP/HTTPS & TCP endpoint probes. |
 | **Read-Only Database Monitor** | Non-root health checks for **MariaDB**, **MySQL**, and **PostgreSQL** (latency, connections vs `max_connections`, slow query spikes, database size, plus strictly validated read-only `SELECT` threshold checks). |
 | **Log Triage & Redaction** | Rotation-aware (`inode` + truncation) log tailing strictly limited to allowlisted `[[logs]]` paths in `config.toml`, with mandatory secret/PII redaction. |
@@ -161,10 +168,13 @@ sentinel-monitor --config config.toml report --refresh-scan --format json
 sentinel-monitor --config config.toml tui
 
 # Run the full background monitoring daemon + MCP HTTP server + GET /report
-sentinel-monitor --config config.toml run
+sentinel-monitor run
+
+# Run a central Fleet Hub aggregating multiple servers (/api/v1/ingest, /api/v1/nodes, /report, /mcp)
+sentinel-monitor hub
 
 # Run the read-only MCP server over stdio directly
-sentinel-monitor --config config.toml mcp
+sentinel-monitor mcp
 ```
 
 ### Interactive TUI Hotkeys (`sentinel-monitor tui`)

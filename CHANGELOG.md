@@ -2,6 +2,20 @@
 
 All notable changes to Sentinel-Monitor are documented in this file.
 
+## [0.5.0] - 2026-12-26
+
+### Added
+- **Central Fleet / Hub Mode (`sentinel-monitor hub` & `[fleet]` push):** Run a single non-root Hub server that aggregates telemetry, CVE/KEV counts, and EOL status pushed by dozens or hundreds of Linux agents over HTTPS (Bearer + optional HMAC-SHA256 signature, zero open inbound ports on agents). Includes a unified Fleet HTML Dashboard (`GET /report`), JSON API (`GET /api/v1/nodes`), and a strictly read-only **Fleet MCP Server** (`/mcp`) with 4 fleet-wide tools (`list_fleet_nodes`, `get_fleet_node_details`, `search_fleet_cves`, `get_fleet_eol_summary`).
+- **Pure-Rust TLS Certificate Expiry Monitoring:** Automatically inspects leaf X.509 certificate `notAfter` dates on `https://` endpoints via `rustls` (zero OpenSSL) and alerts when certificates expire within `tls_expiry_warn_days` (default 14 days).
+- **Broader Linux Distribution & Runtime Coverage:** Added Alpine Linux (`/lib/apk/db/installed`) inventory, Debian/Ubuntu non-root simulated security upgrade scanning (`apt-get -s -o Debug::NoLocking=true upgrade`), bounded lockfile auto-discovery (`lockfile_scan_roots`), and additional auto-detected runtimes (`openssh`, `curl`, `haproxy`, `caddy`, `go`, `ruby`, `memcached`, `clickhouse-server`).
+- **Config Environment Variable Expansion (`${ENV_VAR}`) & Server Tags:** Supports `${VAR_NAME}` substitution in `config.toml` so fleet configs can be shared without embedding secrets, plus `[server].tags` for fleet grouping.
+- **One-Line Service Installer & Non-Root Ansible Playbook:** Added `SENTINEL_SERVICE=1` support to `scripts/install.sh` (`systemd --user` + `linger` auto-setup) and a non-root multi-server Ansible playbook in `deploy/ansible/`.
+
+### Improved
+- **Linux OS-Relevance Filtering for NVD CVEs:** Filters out Windows-only and macOS-only NVD records (such as Windows PHP-CGI CVEs like `CVE-2024-4577`) on Linux hosts to eliminate false positives.
+- **HTML Report Polish:** Added `white-space: nowrap` and direct clickable links (NVD, GitHub Advisories, Fedora Bodhi, Red Hat/AlmaLinux Errata) on CVE/advisory IDs, explanatory tooltips and a legend for `KEV` and `AI` badges, and a dedicated Endpoints table displaying TLS certificate days remaining.
+- **Clean `Ctrl+C` Exit & Automatic Config Discovery:** Fixed `Ctrl+C` shutdown in `stdio` MCP mode so Tokio's blocking `stdin` reader never stalls process exit, and auto-discover `~/.config/sentinel-monitor/config.toml` when `--config` is omitted.
+
 ## [0.4.3] - 2026-12-26
 
 ### Added

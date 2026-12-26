@@ -4,7 +4,8 @@
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/neshala/sentinel-monitor/main/scripts/install.sh | sh
-#   SENTINEL_VERSION=v0.4.3 curl -fsSL https://raw.githubusercontent.com/neshala/sentinel-monitor/main/scripts/install.sh | sh
+#   SENTINEL_SERVICE=1 curl -fsSL https://raw.githubusercontent.com/neshala/sentinel-monitor/main/scripts/install.sh | sh
+#   SENTINEL_VERSION=v0.5.0 curl -fsSL https://raw.githubusercontent.com/neshala/sentinel-monitor/main/scripts/install.sh | sh
 
 set -eu
 
@@ -101,10 +102,29 @@ else
     echo "Existing config preserved at ${CFG_DIR}/config.toml."
 fi
 
+if [ "${SENTINEL_SERVICE:-0}" = "1" ]; then
+    UNIT_DIR="${HOME}/.config/systemd/user"
+    UNIT_FILE="${UNIT_DIR}/sentinel-monitor.service"
+    mkdir -p "$UNIT_DIR"
+    echo "Installing non-root systemd --user service into ${UNIT_FILE}..."
+    curl -fsSL "https://raw.githubusercontent.com/${REPO}/main/deploy/sentinel-monitor.service" -o "$UNIT_FILE"
+    if command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload >/dev/null 2>&1; then
+        systemctl --user enable --now sentinel-monitor
+        if command -v loginctl >/dev/null 2>&1; then
+            loginctl enable-linger "$USER" >/dev/null 2>&1 || true
+        fi
+        echo "Enabled and started systemd --user service: sentinel-monitor."
+    else
+        echo "Note: systemd --user is unavailable in this session."
+        echo "Start in background instead:"
+        echo "  nohup ${BIN_DIR}/sentinel-monitor --config ${CFG_DIR}/config.toml run >> /tmp/sentinel-monitor-${USER}.log 2>&1 &"
+    fi
+fi
+
 echo ""
 echo "Installed: ${BIN_DIR}/sentinel-monitor ($("${BIN_DIR}/sentinel-monitor" --version))"
 echo "Next steps:"
-echo "  1. Edit ${CFG_DIR}/config.toml (set bearer_token, sqlite_path, endpoints, logs)"
-echo "  2. Validate: ${BIN_DIR}/sentinel-monitor --config ${CFG_DIR}/config.toml check-config"
-echo "  3. Try TUI:  ${BIN_DIR}/sentinel-monitor --config ${CFG_DIR}/config.toml tui"
-echo "  4. Run:      ${BIN_DIR}/sentinel-monitor --config ${CFG_DIR}/config.toml run"
+echo "  1. Edit ${CFG_DIR}/config.toml (set bearer_token, endpoints, logs, alerts, or [fleet])"
+echo "  2. Validate: ${BIN_DIR}/sentinel-monitor check-config"
+echo "  3. Try TUI:  ${BIN_DIR}/sentinel-monitor tui"
+echo "  4. Run:      ${BIN_DIR}/sentinel-monitor run"

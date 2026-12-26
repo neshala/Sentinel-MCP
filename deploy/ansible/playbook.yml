@@ -1,0 +1,56 @@
+---
+# Non-root Ansible playbook to deploy or upgrade Sentinel-Monitor across a Linux fleet.
+# Requires NO root/sudo (`become: false`).
+#
+# Usage:
+#   ansible-playbook -i inventory.ini deploy/ansible/playbook.yml \
+#     -e sentinel_hub_url="https://hub.example.com:8790/api/v1/ingest" \
+#     -e sentinel_hub_token="YOUR_INGEST_TOKEN"
+- name: Deploy Sentinel-Monitor (Non-Root Fleet Agent)
+  hosts: all
+  become: false
+  gather_facts: false
+  vars:
+    sentinel_version: ""
+    sentinel_enable_service: true
+    sentinel_hub_url: ""
+    sentinel_hub_token: ""
+    sentinel_hub_hmac_secret: ""
+    sentinel_server_tags: []
+
+  tasks:
+    - name: Install or upgrade Sentinel-Monitor static musl binary without root
+      ansible.builtin.shell: |
+        set -euo pipefail
+        curl -fsSL https://raw.githubusercontent.com/neshala/sentinel-monitor/main/scripts/install.sh | sh
+      environment:
+        SENTINEL_VERSION: "{{ sentinel_version }}"
+        SENTINEL_SERVICE: "{{ '1' if sentinel_enable_service else '0' }}"
+      args:
+        executable: /bin/bash
+      changed_when: true
+
+    - name: Configure Fleet Hub push block when sentinel_hub_url is provided
+      when: sentinel_hub_url | length > 0
+      ansible.builtin.blockinfile:
+        path: "{{ ansible_env.HOME | default('~') }}/.config/sentinel-monitor/config.toml"
+        marker: "# {mark} ANSIBLE MANAGED SENTINEL FLEET BLOCK"
+        block: |
+          [fleet]
+          push_enabled = true
+          hub_url = "{{ sentinel_hub_url }}"
+          hub_token = "{{ sentinel_hub_token }}"
+          hmac_secret = "{{ sentinel_hub_hmac_secret }}"
+          push_interval_secs = 60
+
+    - name: Validate configuration
+      ansible.builtin.command:
+        cmd: "{{ ansible_env.HOME | default('~') }}/.local/bin/sentinel-monitor check-config"
+      changed_when: false
+
+    - name: Restart systemd --user service if active
+      when: sentinel_enable_service
+      ansible.builtin.command:
+        cmd: systemctl --user restart sentinel-monitor
+      failed_when: false
+      changed_when: true
