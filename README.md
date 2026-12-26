@@ -1,20 +1,31 @@
-# Sentinel-MCP
+<p align="center">
+  <img src="docs/assets/logo.png" alt="Sentinel-MCP - Non-Root Rust Server Monitor & Read-Only MCP" width="760">
+</p>
 
-[![Release](https://img.shields.io/github/v/release/neshala/Sentinel-MCP?style=flat-square)](https://github.com/neshala/Sentinel-MCP/releases)
-[![Build](https://img.shields.io/github/actions/workflow/status/neshala/Sentinel-MCP/release.yml?style=flat-square&label=static%20musl%20build)](https://github.com/neshala/Sentinel-MCP/actions/workflows/release.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
-[![Rust](https://img.shields.io/badge/rust-1.88%2B-orange?style=flat-square)](https://www.rust-lang.org/)
-[![Platform](https://img.shields.io/badge/linux-x86__64%20%7C%20aarch64%20(musl)-lightgrey?style=flat-square)](DEPLOY.md)
+<p align="center">
+  <a href="https://github.com/neshala/Sentinel-MCP/releases"><img src="https://img.shields.io/github/v/release/neshala/Sentinel-MCP?style=flat-square" alt="Release"></a>
+  <a href="https://github.com/neshala/Sentinel-MCP/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/neshala/Sentinel-MCP/ci.yml?branch=main&style=flat-square&label=CI" alt="CI"></a>
+  <a href="https://github.com/neshala/Sentinel-MCP/actions/workflows/release.yml"><img src="https://img.shields.io/github/actions/workflow/status/neshala/Sentinel-MCP/release.yml?style=flat-square&label=static%20musl%20build" alt="Static musl build"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="License: MIT"></a>
+  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-1.88%2B-orange?style=flat-square" alt="Rust"></a>
+  <a href="DEPLOY.md"><img src="https://img.shields.io/badge/linux-x86__64%20%7C%20aarch64%20(musl)-lightgrey?style=flat-square" alt="Platform"></a>
+</p>
 
-**Sentinel-MCP** is a lightweight (~5 MiB, ~4 MiB RAM), single-binary, **strictly non-root** Linux server monitoring and security triage daemon written in **Rust**. It combines continuous host, database, log, and vulnerability monitoring with a built-in **read-only MCP (Model Context Protocol)** server, an interactive **terminal dashboard (TUI)**, and **standalone HTML reports**.
+**Sentinel-MCP** is a lightweight (~5 MiB static binary, ~4 MiB RAM), single-binary, **strictly non-root** Linux server monitoring and security triage daemon written in **Rust**. It combines continuous host, database, log, and vulnerability monitoring with a built-in **read-only MCP (Model Context Protocol)** server, an interactive **terminal dashboard (`tui`)**, and **standalone HTML reports**.
 
 ---
 
-## Interactive Terminal Dashboard (`sentinel-mcp tui`)
+## Why Sentinel-MCP?
 
-Inspect live CPU/RAM gauges, non-root listening ports, MariaDB/PostgreSQL health, CVE/DNF advisories, EOL runtimes, and redacted logs directly over SSH with zero extra dependencies:
-
-![Sentinel-MCP Interactive Terminal Dashboard](docs/screenshots/tui-demo.gif)
+| Feature | Sentinel-MCP | Prometheus + Exporters | Netdata | SSH-based MCP Servers |
+| :--- | :---: | :---: | :---: | :---: |
+| **Zero Root / Zero `sudo`** | Yes (strict) | Partial | Often root / caps | Depends on SSH user |
+| **Memory Footprint** | **~4 MiB RAM** | 150-500+ MiB | 100-300+ MiB | Low |
+| **Single Static Binary (musl)** | **Yes (~5 MiB)** | Multi-service stack | Agent + plugins | Usually Node/Python |
+| **Strictly Read-Only MCP** | **Yes (9 tools, no shell)** | No | No | Arbitrary shell risk |
+| **Mandatory Secret Redaction** | **Built-in pipeline** | Manual | Manual | Rare |
+| **CVE + CISA KEV + EOL Scanner** | **Built-in** | External | External | Manual |
+| **Interactive SSH TUI + HTML Report** | **Built-in** | Grafana needed | Web UI | No |
 
 ---
 
@@ -45,7 +56,7 @@ Sentinel-MCP generates self-contained, zero-CDN HTML reports (`sentinel-mcp repo
 ### Read-Only Databases, Listening Ports, Redacted Logs & Alerts (Light Mode)
 ![Sentinel-MCP HTML Report Details (Light Mode)](docs/screenshots/report-details-light.png)
 
-> Want to preview the interactive HTML report locally? Run:
+> Preview the interactive HTML report locally without a server:
 > ```bash
 > cargo run --example demo_report > demo-report.html
 > ```
@@ -95,20 +106,13 @@ Sentinel-MCP supports both **`stdio`** (local AI clients) and **`Streamable HTTP
 
 ## Quick Start
 
-### 1. Download Static Linux Binary (No Rust Required)
-
-See [DEPLOY.md](DEPLOY.md) for complete non-root server installation, `SHA256SUMS.txt` verification, `systemd --user` setup, and `nohup`/`cron @reboot` fallback.
+### 1. One-Line Non-Root Linux Install (SHA-256 Verified, No `sudo`)
 
 ```bash
-VERSION="v0.4.0"
-TARGET="x86_64-unknown-linux-musl"
-
-curl -fsSLO "https://github.com/neshala/Sentinel-MCP/releases/download/${VERSION}/sentinel-mcp-${TARGET}.tar.gz"
-tar -xzf "sentinel-mcp-${TARGET}.tar.gz"
-install -m 0755 sentinel-mcp ~/.local/bin/sentinel-mcp
-cp config.example.toml ~/.config/sentinel-mcp/config.toml
-chmod 0600 ~/.config/sentinel-mcp/config.toml
+curl -fsSL https://raw.githubusercontent.com/neshala/Sentinel-MCP/main/scripts/install.sh | sh
 ```
+
+Or download manually (`x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl`) from [GitHub Releases](https://github.com/neshala/Sentinel-MCP/releases) (see [DEPLOY.md](DEPLOY.md) for `SHA256SUMS.txt` verification, `systemd --user`, and `nohup`/`cron @reboot` setup).
 
 ### 2. CLI Commands
 
@@ -185,6 +189,7 @@ Keep `bind_address = "127.0.0.1:8787"` on the server, forward over SSH (`ssh -N 
 ## Development & Testing
 
 ```bash
+cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 ```
