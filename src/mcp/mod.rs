@@ -309,7 +309,7 @@ impl SentinelMcpServer {
 impl ServerHandler for SentinelMcpServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "Sentinel-MCP is a strictly read-only server monitoring and security triage assistant. \
+            "Sentinel-Monitor is a strictly read-only server monitoring and security triage assistant. \
              All log outputs are redacted for secrets and PII.",
         )
     }

@@ -27,7 +27,7 @@ pub struct AlertEngine {
 impl AlertEngine {
     pub fn new(config: Config, storage: Storage) -> Result<Self, reqwest::Error> {
         let client = Client::builder()
-            .user_agent(concat!("sentinel-mcp/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("sentinel-monitor/", env!("CARGO_PKG_VERSION")))
             .build()?;
         Ok(Self {
             config,

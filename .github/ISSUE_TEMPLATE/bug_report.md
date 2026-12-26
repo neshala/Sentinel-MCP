@@ -1,6 +1,6 @@
 ---
 name: Bug report
-about: Report a bug or unexpected behavior in Sentinel-MCP
+about: Report a bug or unexpected behavior in Sentinel-Monitor
 title: "[Bug]: "
 labels: bug
 ---
@@ -9,7 +9,7 @@ labels: bug
 A clear and concise description of the bug.
 
 ## Environment
-- Sentinel-MCP version (`sentinel-mcp --version`):
+- Sentinel-Monitor version (`sentinel-monitor --version`):
 - OS & kernel (`uname -a`, `/etc/os-release`):
 - Architecture (`x86_64` / `aarch64`):
 - Running as non-root user? (yes/no):

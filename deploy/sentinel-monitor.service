@@ -1,0 +1,22 @@
+[Unit]
+Description=Sentinel-Monitor Non-Root Server Monitor and Security Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/sentinel-monitor --config %h/.config/sentinel-monitor/config.toml run
+WorkingDirectory=%h/.local/share/sentinel-monitor
+Restart=on-failure
+RestartSec=5s
+Environment=RUST_LOG=sentinel_monitor=info,warn
+
+# Ensure local data directory exists before startup
+ExecStartPre=/bin/mkdir -p %h/.local/share/sentinel-monitor
+
+# Non-root hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

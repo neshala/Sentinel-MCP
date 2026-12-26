@@ -9,7 +9,7 @@ labels: enhancement
 Describe the monitoring or security triage problem you want to solve.
 
 ## Proposed Solution
-Describe how you envision it working while preserving Sentinel-MCP's core guarantees (non-root, read-only MCP, static musl build).
+Describe how you envision it working while preserving Sentinel-Monitor's core guarantees (non-root, read-only MCP, static musl build).
 
 ## Alternatives Considered
 Any alternative workarounds or designs you considered.

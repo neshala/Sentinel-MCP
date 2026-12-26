@@ -1,4 +1,4 @@
-/// Initial SQLite schema for Sentinel-MCP.
+/// Initial SQLite schema for Sentinel-Monitor.
 ///
 /// Includes Phase 1 metric & endpoint history tables as well as forward-compatible
 /// tables for Phase 3 (alert history & cooldowns) and Phase 4 (CVE cache).

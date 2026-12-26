@@ -1,14 +1,14 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json",
-  "name": "io.github.neshala/sentinel-mcp",
-  "title": "Sentinel-MCP",
+  "name": "io.github.neshala/sentinel-monitor",
+  "title": "Sentinel-Monitor",
   "description": "Lightweight, strictly non-root Rust Linux server monitor, CVE/EOL scanner, and read-only MCP server with mandatory secret redaction.",
   "version": "0.4.0",
   "repository": {
-    "url": "https://github.com/neshala/Sentinel-MCP",
+    "url": "https://github.com/neshala/sentinel-monitor",
     "source": "github"
   },
-  "websiteUrl": "https://github.com/neshala/Sentinel-MCP",
+  "websiteUrl": "https://github.com/neshala/sentinel-monitor",
   "remotes": [
     {
       "type": "streamable-http",

@@ -9,7 +9,7 @@ use ratatui::Frame;
 use crate::models::{EolStatus, ProcessInfo};
 use crate::tui::{CveFilter, Tab, TuiApp};
 
-/// Render the complete Sentinel-MCP terminal UI frame.
+/// Render the complete Sentinel-Monitor terminal UI frame.
 pub fn draw(frame: &mut Frame, app: &TuiApp) {
     let outer = Layout::default()
         .direction(Direction::Vertical)
@@ -67,7 +67,7 @@ fn render_header(frame: &mut Frame, area: Rect, app: &TuiApp) {
 
     let header_line = Line::from(vec![
         Span::styled(
-            " Sentinel-MCP ",
+            " Sentinel-Monitor ",
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),

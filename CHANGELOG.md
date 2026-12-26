@@ -1,12 +1,12 @@
 # Changelog
 
-All notable changes to Sentinel-MCP are documented in this file.
+All notable changes to Sentinel-Monitor are documented in this file.
 
 ## [0.4.0] - 2026-12-26
 
 ### Added
-- **Interactive Terminal Dashboard (`sentinel-mcp tui` / `ui` / `dashboard`):** Pure-Rust `ratatui` + `crossterm` TUI with 7 views (Overview, Security & CVEs, EOL/Outdated, Databases & Endpoints, Ports & Processes, Redacted Logs, Alerts), async live refresh, background CVE/EOL scan trigger, severity filters, and one-key HTML report export.
-- **Standalone HTML & JSON Report Generator (`sentinel-mcp report` and `GET /report`):** Self-contained, zero-CDN HTML report with light/dark mode support, responsive tables, instant client-side CVE search and severity filtering, and strict HTML escaping.
+- **Interactive Terminal Dashboard (`sentinel-monitor tui` / `ui` / `dashboard`):** Pure-Rust `ratatui` + `crossterm` TUI with 7 views (Overview, Security & CVEs, EOL/Outdated, Databases & Endpoints, Ports & Processes, Redacted Logs, Alerts), async live refresh, background CVE/EOL scan trigger, severity filters, and one-key HTML report export.
+- **Standalone HTML & JSON Report Generator (`sentinel-monitor report` and `GET /report`):** Self-contained, zero-CDN HTML report with light/dark mode support, responsive tables, instant client-side CVE search and severity filtering, and strict HTML escaping.
 - **Read-Only Database Health Monitor (`[[databases]]`):** Non-root health checks for MariaDB, MySQL, and PostgreSQL (latency, connections, slow queries, database size, and strictly validated read-only `SELECT` checks) plus `get_database_health` MCP tool.
 - **OS & Runtime Lifecycle Checker (`endoflife.date`):** Detects EOL, nearing-EOL, and outdated patch versions across Linux distributions and runtimes (PHP, MariaDB, MySQL, PostgreSQL, OpenSSL, Nginx, Node.js, Python, Docker, Redis) plus `get_outdated_software` MCP tool.
 - **Non-Root DNF Security Advisories:** Automatically surfaces pending security advisories on Fedora, RHEL, AlmaLinux, and Rocky Linux via non-root `dnf advisory list`, complementing OSV.dev batch scanning and CISA KEV correlation.

@@ -1,12 +1,12 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use sentinel_mcp::logs::{redact_text, LogLine, LogQueryResult};
-use sentinel_mcp::models::{
+use sentinel_monitor::logs::{redact_text, LogLine, LogQueryResult};
+use sentinel_monitor::models::{
     AlertRecord, CveFinding, DatabaseCheckResult, DatabaseCustomCheckResult, DiskMetric,
     EndpointCheckResult, EolCheckResult, EolStatus, ListeningPort, ProcessInfo, SocketProtocol,
     SystemSnapshot,
 };
-use sentinel_mcp::report::{render_html, ReportData};
+use sentinel_monitor::report::{render_html, ReportData};
 
 fn main() {
     let data = ReportData {
@@ -52,7 +52,7 @@ fn main() {
             top_cpu_processes: vec![
                 ProcessInfo {
                     pid: 4821,
-                    name: "sentinel-mcp".to_string(),
+                    name: "sentinel-monitor".to_string(),
                     cpu_usage_percent: 0.4,
                     memory_bytes: 4 * 1024 * 1024,
                 },
@@ -108,7 +108,7 @@ fn main() {
                     uid: 1000,
                     inode: 44912,
                     pid: Some(4821),
-                    process_name: Some("sentinel-mcp".to_string()),
+                    process_name: Some("sentinel-monitor".to_string()),
                 },
                 ListeningPort {
                     protocol: SocketProtocol::Tcp6,

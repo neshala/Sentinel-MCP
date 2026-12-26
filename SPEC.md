@@ -1,4 +1,4 @@
-# Project Specification: Sentinel-MCP (Non-Root Rust Server Monitor & Security Agent)
+# Project Specification: Sentinel-Monitor (Non-Root Rust Server Monitor & Security Agent)
 
 ## 1. Overview & Goals
 Build a lightweight, single-binary, **non-root** Linux server monitoring and security triage daemon written in **Rust**.
@@ -160,14 +160,14 @@ Create a GitHub Actions workflow that builds static Linux binaries automatically
 - **Build Steps:**
   - Run `cargo clippy` and `cargo test` before building release binaries.
   - Use `taiki-e/setup-cross-toolchain-action` to compile cleanly for `musl`.
-  - Package each binary as `sentinel-mcp-<target>.tar.gz` containing the binary and `config.example.toml`.
+  - Package each binary as `sentinel-monitor-<target>.tar.gz` containing the binary and `config.example.toml`.
   - Generate `SHA256SUMS.txt` for all release archives.
   - Upload archives and checksums as workflow artifacts (and to the GitHub Release on tag pushes).
 
-### C. Non-Root Server Deployment (`deploy/sentinel-mcp.service`)
+### C. Non-Root Server Deployment (`deploy/sentinel-monitor.service`)
 Provide a `systemd --user` unit file template so the binary runs as a persistent background daemon under a regular unprivileged Linux user (no `sudo` required):
-- Binary path: `%h/.local/bin/sentinel-mcp`
-- Config path: `%h/.config/sentinel-mcp/config.toml`
-- Data/SQLite path: `%h/.local/share/sentinel-mcp/sentinel.db`
+- Binary path: `%h/.local/bin/sentinel-monitor`
+- Config path: `%h/.config/sentinel-monitor/config.toml`
+- Data/SQLite path: `%h/.local/share/sentinel-monitor/sentinel.db`
 - `Restart=on-failure`, `RestartSec=5s`
-- Include `DEPLOY.md` showing how to download the binary, place `config.toml`, and enable it with `systemctl --user enable --now sentinel-mcp` (noting `loginctl enable-linger $USER` if available, or `nohup` / `cron @reboot` fallback if lingering is restricted).
+- Include `DEPLOY.md` showing how to download the binary, place `config.toml`, and enable it with `systemctl --user enable --now sentinel-monitor` (noting `loginctl enable-linger $USER` if available, or `nohup` / `cron @reboot` fallback if lingering is restricted).

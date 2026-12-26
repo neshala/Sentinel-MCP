@@ -24,7 +24,7 @@ pub enum ConfigError {
     Validation(Vec<String>),
 }
 
-/// Top-level Sentinel-MCP configuration loaded from `config.toml`.
+/// Top-level Sentinel-Monitor configuration loaded from `config.toml`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Config {

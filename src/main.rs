@@ -11,17 +11,17 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
-use sentinel_mcp::alerts::AlertEngine;
-use sentinel_mcp::cli::{Cli, Command};
-use sentinel_mcp::collector::Collector;
-use sentinel_mcp::config::{Config, McpTransport};
-use sentinel_mcp::logs::{self, LogQuery, LogTracker};
-use sentinel_mcp::mcp::{self, SentinelMcpServer};
-use sentinel_mcp::models::{DatabaseCheckResult, EndpointCheckResult, SystemSnapshot};
-use sentinel_mcp::report::{self, ReportData};
-use sentinel_mcp::security::SecurityScanner;
-use sentinel_mcp::storage::Storage;
-use sentinel_mcp::tui;
+use sentinel_monitor::alerts::AlertEngine;
+use sentinel_monitor::cli::{Cli, Command};
+use sentinel_monitor::collector::Collector;
+use sentinel_monitor::config::{Config, McpTransport};
+use sentinel_monitor::logs::{self, LogQuery, LogTracker};
+use sentinel_monitor::mcp::{self, SentinelMcpServer};
+use sentinel_monitor::models::{DatabaseCheckResult, EndpointCheckResult, SystemSnapshot};
+use sentinel_monitor::report::{self, ReportData};
+use sentinel_monitor::security::SecurityScanner;
+use sentinel_monitor::storage::Storage;
+use sentinel_monitor::tui;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -45,7 +45,7 @@ async fn main() -> Result<()> {
 
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("sentinel_mcp=info,warn"));
+        .unwrap_or_else(|_| EnvFilter::new("sentinel_monitor=info,warn"));
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(filter)
@@ -147,7 +147,7 @@ async fn cmd_mcp_stdio(path: &Path) -> Result<()> {
         .context("failed to initialize security scanner")?;
     let server = SentinelMcpServer::new(cfg, storage, scanner);
 
-    info!("starting sentinel-mcp read-only MCP server on stdio");
+    info!("starting sentinel-monitor read-only MCP server on stdio");
     mcp::serve_stdio(server).await
 }
 
@@ -169,7 +169,7 @@ async fn cmd_scan(path: &Path, json: bool) -> Result<()> {
     }
 
     println!(
-        "Sentinel-MCP Security Scan Complete ({}ms)",
+        "Sentinel-Monitor Security Scan Complete ({}ms)",
         report.duration_ms
     );
     println!("  Inventory packages:   {}", report.inventory_packages);
@@ -445,7 +445,7 @@ async fn cmd_run(path: &Path) -> Result<()> {
         poll_interval_secs = poll_interval.as_secs(),
         mcp_enabled = cfg.mcp.enabled,
         mcp_transport = ?cfg.mcp.transport,
-        "sentinel-mcp daemon started"
+        "sentinel-monitor daemon started"
     );
 
     if cfg.mcp.enabled {
@@ -521,7 +521,7 @@ fn print_human_status(
     endpoints: &[EndpointCheckResult],
     databases: &[DatabaseCheckResult],
 ) {
-    println!("Sentinel-MCP Status: {}", snapshot.hostname);
+    println!("Sentinel-Monitor Status: {}", snapshot.hostname);
     println!(
         "  Uptime: {}s | Load avg: {:.2} {:.2} {:.2}",
         snapshot.uptime_secs, snapshot.load_avg_1m, snapshot.load_avg_5m, snapshot.load_avg_15m

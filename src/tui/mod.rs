@@ -408,7 +408,7 @@ impl Drop for TerminalGuard {
     }
 }
 
-/// Launch the interactive non-root Sentinel-MCP terminal dashboard.
+/// Launch the interactive non-root Sentinel-Monitor terminal dashboard.
 pub async fn run_tui(config: Config, storage: Storage, refresh_secs: u64) -> Result<()> {
     let mut initial_collector = Collector::new(config.clone())?;
     let (snapshot, endpoints, databases) = initial_collector.collect_once().await;

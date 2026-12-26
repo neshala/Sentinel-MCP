@@ -4,7 +4,7 @@ use clap::{Parser, Subcommand};
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "sentinel-mcp",
+    name = "sentinel-monitor",
     version,
     about = "Lightweight, non-root Linux server monitor and security triage daemon"
 )]

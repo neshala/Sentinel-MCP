@@ -79,7 +79,7 @@ pub fn render_html(data: &ReportData) -> String {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>Sentinel-MCP Report: {hostname}</title>
+<title>Sentinel-Monitor Report: {hostname}</title>
 <style>
 :root {{
   --bg-light: #f6f8fa;
@@ -327,8 +327,8 @@ code {{
 <div class="container">
 <header class="hero">
   <div>
-    <h1>Sentinel-MCP Report: <code>{hostname}</code></h1>
-    <div class="meta">Generated {generated_at} | Sentinel-MCP v{version} | Non-root read-only report</div>
+    <h1>Sentinel-Monitor Report: <code>{hostname}</code></h1>
+    <div class="meta">Generated {generated_at} | Sentinel-Monitor v{version} | Non-root read-only report</div>
   </div>
   <div class="meta">Uptime: {uptime} | Load: {l1:.2} / {l5:.2} / {l15:.2}</div>
 </header>

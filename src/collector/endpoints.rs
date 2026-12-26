@@ -17,7 +17,7 @@ pub struct EndpointChecker {
 impl EndpointChecker {
     pub fn new() -> Result<Self, reqwest::Error> {
         let client = Client::builder()
-            .user_agent(concat!("sentinel-mcp/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("sentinel-monitor/", env!("CARGO_PKG_VERSION")))
             .redirect(reqwest::redirect::Policy::limited(5))
             .build()?;
         Ok(Self { client })

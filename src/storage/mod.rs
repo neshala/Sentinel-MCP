@@ -706,13 +706,13 @@ mod tests {
             }],
             top_cpu_processes: vec![ProcessInfo {
                 pid: 4242,
-                name: "sentinel-mcp".to_string(),
+                name: "sentinel-monitor".to_string(),
                 cpu_usage_percent: 1.5,
                 memory_bytes: 12_000_000,
             }],
             top_memory_processes: vec![ProcessInfo {
                 pid: 4242,
-                name: "sentinel-mcp".to_string(),
+                name: "sentinel-monitor".to_string(),
                 cpu_usage_percent: 1.5,
                 memory_bytes: 12_000_000,
             }],
@@ -724,7 +724,7 @@ mod tests {
                 uid: 1000,
                 inode: 98765,
                 pid: Some(4242),
-                process_name: Some("sentinel-mcp".to_string()),
+                process_name: Some("sentinel-monitor".to_string()),
             }],
         }
     }

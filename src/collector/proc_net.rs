@@ -312,7 +312,7 @@ mod tests {
         assert_eq!(entries[0].inode, 18421);
         assert!(entries[0].is_listening());
 
-        // 127.0.0.1:8787 LISTEN (uid 1000, user-owned sentinel-mcp)
+        // 127.0.0.1:8787 LISTEN (uid 1000, user-owned sentinel-monitor)
         assert_eq!(entries[1].local_addr, IpAddr::V4(Ipv4Addr::LOCALHOST));
         assert_eq!(entries[1].local_port, 8787);
         assert_eq!(entries[1].uid, 1000);
@@ -392,10 +392,10 @@ mod tests {
         fs::write(proc_root.join("net/tcp6"), SAMPLE_PROC_NET_TCP6).unwrap();
         fs::write(proc_root.join("net/udp"), SAMPLE_PROC_NET_UDP).unwrap();
 
-        // Readable user-owned process (PID 2048 -> sentinel-mcp holding inodes 55102 and 66001)
+        // Readable user-owned process (PID 2048 -> sentinel-monitor holding inodes 55102 and 66001)
         let user_pid_fd = proc_root.join("2048/fd");
         fs::create_dir_all(&user_pid_fd).unwrap();
-        fs::write(proc_root.join("2048/comm"), "sentinel-mcp\n").unwrap();
+        fs::write(proc_root.join("2048/comm"), "sentinel-monitor\n").unwrap();
         symlink("socket:[55102]", user_pid_fd.join("3")).unwrap();
         symlink("socket:[66001]", user_pid_fd.join("4")).unwrap();
         symlink("/dev/null", user_pid_fd.join("0")).unwrap();
@@ -438,14 +438,20 @@ mod tests {
             .find(|p| p.local_port == 8787 && p.protocol == SocketProtocol::Tcp)
             .unwrap();
         assert_eq!(sentinel_v4.pid, Some(2048));
-        assert_eq!(sentinel_v4.process_name.as_deref(), Some("sentinel-mcp"));
+        assert_eq!(
+            sentinel_v4.process_name.as_deref(),
+            Some("sentinel-monitor")
+        );
 
         let sentinel_v6 = ports
             .iter()
             .find(|p| p.local_port == 8787 && p.protocol == SocketProtocol::Tcp6)
             .unwrap();
         assert_eq!(sentinel_v6.pid, Some(2048));
-        assert_eq!(sentinel_v6.process_name.as_deref(), Some("sentinel-mcp"));
+        assert_eq!(
+            sentinel_v6.process_name.as_deref(),
+            Some("sentinel-monitor")
+        );
 
         let dns = ports.iter().find(|p| p.local_port == 53).unwrap();
         assert_eq!(dns.protocol, SocketProtocol::Udp);

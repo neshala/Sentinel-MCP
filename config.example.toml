@@ -1,4 +1,4 @@
-# Sentinel-MCP Configuration Example
+# Sentinel-Monitor Configuration Example
 # Copy this file to config.toml and adjust values for your server.
 
 [server]

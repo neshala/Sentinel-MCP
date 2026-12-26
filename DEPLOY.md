@@ -1,41 +1,41 @@
-# Deploying Sentinel-MCP (Non-Root Linux)
+# Deploying Sentinel-Monitor (Non-Root Linux)
 
-Sentinel-MCP is packaged as a **fully static musl Linux binary** with zero external runtime dependencies (no `glibc`, no system `OpenSSL`, no system `libsqlite3`, and no `sudo` required).
+Sentinel-Monitor is packaged as a **fully static musl Linux binary** with zero external runtime dependencies (no `glibc`, no system `OpenSSL`, no system `libsqlite3`, and no `sudo` required).
 
 ## 1. Download and Verify the Static Binary
 
-Pick the archive matching your server architecture (`x86_64-unknown-linux-musl` or `aarch64-unknown-linux-musl`) from [GitHub Releases](https://github.com/neshala/Sentinel-MCP/releases):
+Pick the archive matching your server architecture (`x86_64-unknown-linux-musl` or `aarch64-unknown-linux-musl`) from [GitHub Releases](https://github.com/neshala/sentinel-monitor/releases):
 
 ```bash
 VERSION="v0.4.0"
 TARGET="x86_64-unknown-linux-musl"
 
-mkdir -p ~/.local/bin ~/.config/sentinel-mcp ~/.local/share/sentinel-mcp
+mkdir -p ~/.local/bin ~/.config/sentinel-monitor ~/.local/share/sentinel-monitor
 cd /tmp
 
-curl -fsSLO "https://github.com/neshala/Sentinel-MCP/releases/download/${VERSION}/sentinel-mcp-${TARGET}.tar.gz"
-curl -fsSLO "https://github.com/neshala/Sentinel-MCP/releases/download/${VERSION}/SHA256SUMS.txt"
+curl -fsSLO "https://github.com/neshala/sentinel-monitor/releases/download/${VERSION}/sentinel-monitor-${TARGET}.tar.gz"
+curl -fsSLO "https://github.com/neshala/sentinel-monitor/releases/download/${VERSION}/SHA256SUMS.txt"
 
 sha256sum --ignore-missing -c SHA256SUMS.txt
 
-tar -xzf "sentinel-mcp-${TARGET}.tar.gz"
-install -m 0755 sentinel-mcp ~/.local/bin/sentinel-mcp
+tar -xzf "sentinel-monitor-${TARGET}.tar.gz"
+install -m 0755 sentinel-monitor ~/.local/bin/sentinel-monitor
 ```
 
 ## 2. Configure `config.toml`
 
-Copy the bundled `config.example.toml` into `~/.config/sentinel-mcp/config.toml` and edit it for your server:
+Copy the bundled `config.example.toml` into `~/.config/sentinel-monitor/config.toml` and edit it for your server:
 
 ```bash
-cp -n config.example.toml ~/.config/sentinel-mcp/config.toml
-chmod 0600 ~/.config/sentinel-mcp/config.toml
+cp -n config.example.toml ~/.config/sentinel-monitor/config.toml
+chmod 0600 ~/.config/sentinel-monitor/config.toml
 ```
 
 Make sure `sqlite_path` points to the user data directory and set a strong random `bearer_token`:
 
 ```toml
 [server]
-sqlite_path = "/home/<your-user>/.local/share/sentinel-mcp/sentinel.db"
+sqlite_path = "/home/<your-user>/.local/share/sentinel-monitor/sentinel.db"
 
 [mcp]
 enabled = true
@@ -47,35 +47,35 @@ bearer_token = "replace-with-openssl-rand-hex-32"
 Validate your configuration and test one-shot commands before starting the daemon:
 
 ```bash
-~/.local/bin/sentinel-mcp --config ~/.config/sentinel-mcp/config.toml check-config
-~/.local/bin/sentinel-mcp --config ~/.config/sentinel-mcp/config.toml status
-~/.local/bin/sentinel-mcp --config ~/.config/sentinel-mcp/config.toml scan
-~/.local/bin/sentinel-mcp --config ~/.config/sentinel-mcp/config.toml report --output /tmp/report.html
+~/.local/bin/sentinel-monitor --config ~/.config/sentinel-monitor/config.toml check-config
+~/.local/bin/sentinel-monitor --config ~/.config/sentinel-monitor/config.toml status
+~/.local/bin/sentinel-monitor --config ~/.config/sentinel-monitor/config.toml scan
+~/.local/bin/sentinel-monitor --config ~/.config/sentinel-monitor/config.toml report --output /tmp/report.html
 ```
 
 Or launch the interactive terminal dashboard right over SSH:
 
 ```bash
-~/.local/bin/sentinel-mcp --config ~/.config/sentinel-mcp/config.toml tui
+~/.local/bin/sentinel-monitor --config ~/.config/sentinel-monitor/config.toml tui
 ```
 
 ## 3. Run as a Persistent `systemd --user` Service (Recommended)
 
-Install the user unit template from `deploy/sentinel-mcp.service`:
+Install the user unit template from `deploy/sentinel-monitor.service`:
 
 ```bash
 mkdir -p ~/.config/systemd/user
-cp deploy/sentinel-mcp.service ~/.config/systemd/user/sentinel-mcp.service
+cp deploy/sentinel-monitor.service ~/.config/systemd/user/sentinel-monitor.service
 
 systemctl --user daemon-reload
-systemctl --user enable --now sentinel-mcp
-systemctl --user status sentinel-mcp
+systemctl --user enable --now sentinel-monitor
+systemctl --user status sentinel-monitor
 ```
 
 View logs:
 
 ```bash
-journalctl --user -u sentinel-mcp -f
+journalctl --user -u sentinel-monitor -f
 ```
 
 ### Keep Running After SSH Logout (`linger`)
@@ -88,17 +88,17 @@ loginctl enable-linger "$USER"
 
 ## 4. Fallback When `systemd --user` or `linger` Is Restricted
 
-If your hosting environment restricts `systemd --user` or `loginctl enable-linger`, you can start Sentinel-MCP in the background with `nohup` and ensure it starts automatically on reboot via user `crontab`:
+If your hosting environment restricts `systemd --user` or `loginctl enable-linger`, you can start Sentinel-Monitor in the background with `nohup` and ensure it starts automatically on reboot via user `crontab`:
 
 ```bash
 # Start immediately in background
-nohup ~/.local/bin/sentinel-mcp \
-  --config ~/.config/sentinel-mcp/config.toml \
-  run >> ~/.local/share/sentinel-mcp/sentinel.log 2>&1 &
+nohup ~/.local/bin/sentinel-monitor \
+  --config ~/.config/sentinel-monitor/config.toml \
+  run >> ~/.local/share/sentinel-monitor/sentinel.log 2>&1 &
 ```
 
 Add an `@reboot` entry via `crontab -e`:
 
 ```cron
-@reboot /bin/sh -c 'nohup "$HOME/.local/bin/sentinel-mcp" --config "$HOME/.config/sentinel-mcp/config.toml" run >> "$HOME/.local/share/sentinel-mcp/sentinel.log" 2>&1 &'
+@reboot /bin/sh -c 'nohup "$HOME/.local/bin/sentinel-monitor" --config "$HOME/.config/sentinel-monitor/config.toml" run >> "$HOME/.local/share/sentinel-monitor/sentinel.log" 2>&1 &'
 ```

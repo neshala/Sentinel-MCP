@@ -1,17 +1,17 @@
 #!/bin/sh
-# Sentinel-MCP Non-Root Linux Installer
+# Sentinel-Monitor Non-Root Linux Installer
 # Installs the static musl binary into ~/.local/bin without sudo.
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/neshala/Sentinel-MCP/main/scripts/install.sh | sh
-#   SENTINEL_VERSION=v0.4.0 curl -fsSL https://raw.githubusercontent.com/neshala/Sentinel-MCP/main/scripts/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/neshala/sentinel-monitor/main/scripts/install.sh | sh
+#   SENTINEL_VERSION=v0.4.0 curl -fsSL https://raw.githubusercontent.com/neshala/sentinel-monitor/main/scripts/install.sh | sh
 
 set -eu
 
-REPO="neshala/Sentinel-MCP"
+REPO="neshala/sentinel-monitor"
 BIN_DIR="${SENTINEL_BIN_DIR:-$HOME/.local/bin}"
-CFG_DIR="${SENTINEL_CONFIG_DIR:-$HOME/.config/sentinel-mcp}"
-DATA_DIR="${SENTINEL_DATA_DIR:-$HOME/.local/share/sentinel-mcp}"
+CFG_DIR="${SENTINEL_CONFIG_DIR:-$HOME/.config/sentinel-monitor}"
+DATA_DIR="${SENTINEL_DATA_DIR:-$HOME/.local/share/sentinel-monitor}"
 
 need_cmd() {
     if ! command -v "$1" >/dev/null 2>&1; then
@@ -57,7 +57,7 @@ else
     fi
 fi
 
-ARCHIVE="sentinel-mcp-${TARGET}.tar.gz"
+ARCHIVE="sentinel-monitor-${TARGET}.tar.gz"
 BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 
 TMP_DIR="$(mktemp -d)"
@@ -66,7 +66,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-echo "Installing Sentinel-MCP ${VERSION} (${TARGET}) without root..."
+echo "Installing Sentinel-Monitor ${VERSION} (${TARGET}) without root..."
 curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
 curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
 
@@ -90,7 +90,7 @@ echo "Verifying SHA-256 checksum..."
 
 mkdir -p "$BIN_DIR" "$CFG_DIR" "$DATA_DIR"
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$TMP_DIR"
-install -m 0755 "${TMP_DIR}/sentinel-mcp" "${BIN_DIR}/sentinel-mcp"
+install -m 0755 "${TMP_DIR}/sentinel-monitor" "${BIN_DIR}/sentinel-monitor"
 cp "${TMP_DIR}/config.example.toml" "${CFG_DIR}/config.example.toml"
 
 if [ ! -f "${CFG_DIR}/config.toml" ]; then
@@ -102,9 +102,9 @@ else
 fi
 
 echo ""
-echo "Installed: ${BIN_DIR}/sentinel-mcp ($("${BIN_DIR}/sentinel-mcp" --version))"
+echo "Installed: ${BIN_DIR}/sentinel-monitor ($("${BIN_DIR}/sentinel-monitor" --version))"
 echo "Next steps:"
 echo "  1. Edit ${CFG_DIR}/config.toml (set bearer_token, sqlite_path, endpoints, logs)"
-echo "  2. Validate: ${BIN_DIR}/sentinel-mcp --config ${CFG_DIR}/config.toml check-config"
-echo "  3. Try TUI:  ${BIN_DIR}/sentinel-mcp --config ${CFG_DIR}/config.toml tui"
-echo "  4. Run:      ${BIN_DIR}/sentinel-mcp --config ${CFG_DIR}/config.toml run"
+echo "  2. Validate: ${BIN_DIR}/sentinel-monitor --config ${CFG_DIR}/config.toml check-config"
+echo "  3. Try TUI:  ${BIN_DIR}/sentinel-monitor --config ${CFG_DIR}/config.toml tui"
+echo "  4. Run:      ${BIN_DIR}/sentinel-monitor --config ${CFG_DIR}/config.toml run"
