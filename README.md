@@ -10,6 +10,31 @@
 
 ---
 
+## Interactive Terminal Dashboard (`sentinel-mcp tui`)
+
+Inspect live CPU/RAM gauges, non-root listening ports, MariaDB/PostgreSQL health, CVE/DNF advisories, EOL runtimes, and redacted logs directly over SSH with zero extra dependencies:
+
+![Sentinel-MCP Interactive Terminal Dashboard](docs/screenshots/tui-demo.gif)
+
+---
+
+## Real-World MCP Agent Session
+
+Once connected over `stdio` or `Streamable HTTP` (`/mcp` with Bearer auth), an AI assistant can triage production issues strictly read-only without ever touching SSH or running shell commands:
+
+> **User:** *"Check why load spiked on `prod-web-01` and whether we have any critical CVEs or outdated runtimes."*
+>
+> **Agent tool calls (read-only):**
+> 1. `get_system_health()` -> CPU `18.4%`, Load `0.42 / 0.38 / 0.31`, RAM `42.6%`, MariaDB `18/151` connections (`slow=0`, `14ms`).
+> 2. `get_top_processes({ "sort_by": "cpu", "limit": 5 })` -> `php-fpm` (`8.6% CPU`, `182 MiB`), `mariadbd` (`3.1% CPU`, `612 MiB`).
+> 3. `query_logs({ "source": "nginx-error", "errors_only": true, "max_lines": 10 })` -> returns redacted lines (tokens and emails automatically masked as `[REDACTED_TOKEN]` / `[REDACTED_EMAIL]`), spotting `upstream timed out` at `16:14:22 UTC`.
+> 4. `get_cve_report({ "severity": "CRITICAL" })` -> `1` critical CISA KEV + AI watchlist match (`CVE-2026-0412` on `@mcp/example-bridge 1.2.0`).
+> 5. `get_outdated_software({ "only_issues": true })` -> `nodejs 18.20.4` (**EOL** since `2025-04-30`), plus minor patch updates available for `php` (`8.5.13 -> 8.5.14`), `openssl` (`4.0.3 -> 4.0.4`), and `nginx` (`1.30.7 -> 1.30.9`).
+>
+> **Agent summary:** *"Load has already recovered (`0.42`); the brief spike correlates with a `php-fpm` upstream timeout in `nginx-error` at 16:14 UTC while MariaDB remained healthy (`14ms`, 0 slow queries). Priority security actions: patch `CVE-2026-0412` (CISA KEV), upgrade EOL `nodejs 18.20.4`, and apply the pending `php`/`openssl`/`nginx` patch updates."*
+
+---
+
 ## Report Previews
 
 Sentinel-MCP generates self-contained, zero-CDN HTML reports (`sentinel-mcp report --output report.html` or `GET /report`) with automatic Light/Dark mode, instant CVE search and severity filtering, EOL/outdated runtime tracking, read-only database health, non-root socket attribution, and redacted log snippets.
