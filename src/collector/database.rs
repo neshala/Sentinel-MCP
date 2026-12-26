@@ -5,7 +5,9 @@ use tokio::process::Command;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
-use crate::config::{validate_readonly_sql, DatabaseConfig, DatabaseEngine, DatabaseQueryCheckConfig};
+use crate::config::{
+    validate_readonly_sql, DatabaseConfig, DatabaseEngine, DatabaseQueryCheckConfig,
+};
 use crate::logs::redact_text;
 use crate::models::{DatabaseCheckResult, DatabaseCustomCheckResult};
 
@@ -237,8 +239,14 @@ async fn check_postgres(cfg: &DatabaseConfig) -> DatabaseCheckResult {
 
     let latency_ms = start.elapsed().as_millis() as u64;
     let cols: Vec<&str> = raw.trim().split('\t').collect();
-    let server_version = cols.first().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    let database_name = cols.get(1).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let server_version = cols
+        .first()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let database_name = cols
+        .get(1)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let threads_connected = cols.get(2).and_then(|s| s.trim().parse::<u64>().ok());
     let max_connections = cols.get(3).and_then(|s| s.trim().parse::<u64>().ok());
     let threads_running = cols.get(4).and_then(|s| s.trim().parse::<u64>().ok());

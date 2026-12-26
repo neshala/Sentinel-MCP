@@ -105,7 +105,11 @@ fn render_tabs(frame: &mut Frame, area: Rect, app: &TuiApp) {
                 Tab::Overview => format!("[{}] Overview", idx + 1),
                 Tab::Security => format!("[{}] Security ({})", idx + 1, app.cve_findings.len()),
                 Tab::Eol => {
-                    let issues = app.eol_findings.iter().filter(|e| e.status.is_issue()).count();
+                    let issues = app
+                        .eol_findings
+                        .iter()
+                        .filter(|e| e.status.is_issue())
+                        .count();
                     format!("[{}] EOL/Outdated ({})", idx + 1, issues)
                 }
                 Tab::Databases => format!(
@@ -206,10 +210,18 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &TuiApp) {
             Span::styled(format!("KEV:{kev}"), Style::default().fg(Color::Magenta)),
         ]),
     ])
-    .block(Block::default().title(" Security / CVEs ").borders(Borders::ALL));
+    .block(
+        Block::default()
+            .title(" Security / CVEs ")
+            .borders(Borders::ALL),
+    );
     frame.render_widget(sec_card, card_cols[0]);
 
-    let eol_issues = app.eol_findings.iter().filter(|e| e.status.is_issue()).count();
+    let eol_issues = app
+        .eol_findings
+        .iter()
+        .filter(|e| e.status.is_issue())
+        .count();
     let eol_color = if eol_issues > 0 {
         Color::Yellow
     } else {
@@ -222,7 +234,11 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &TuiApp) {
         )),
         Line::from("Checked via endoflife.date"),
     ])
-    .block(Block::default().title(" EOL / Outdated ").borders(Borders::ALL));
+    .block(
+        Block::default()
+            .title(" EOL / Outdated ")
+            .borders(Borders::ALL),
+    );
     frame.render_widget(eol_card, card_cols[1]);
 
     let db_ok = app.databases.iter().filter(|d| d.healthy).count();
@@ -234,12 +250,23 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &TuiApp) {
     };
     let db_card = Paragraph::new(vec![
         Line::from(Span::styled(
-            format!("DB: {db_ok}/{} | EP: {ep_ok}/{}", app.databases.len(), app.endpoints.len()),
+            format!(
+                "DB: {db_ok}/{} | EP: {ep_ok}/{}",
+                app.databases.len(),
+                app.endpoints.len()
+            ),
             Style::default().fg(db_color).add_modifier(Modifier::BOLD),
         )),
-        Line::from(format!("{} listening sockets", app.snapshot.listening_ports.len())),
+        Line::from(format!(
+            "{} listening sockets",
+            app.snapshot.listening_ports.len()
+        )),
     ])
-    .block(Block::default().title(" Databases & Probes ").borders(Borders::ALL));
+    .block(
+        Block::default()
+            .title(" Databases & Probes ")
+            .borders(Borders::ALL),
+    );
     frame.render_widget(db_card, card_cols[2]);
 
     let log_card = Paragraph::new(vec![
@@ -249,7 +276,11 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &TuiApp) {
         )),
         Line::from(format!("{} alerts in history", app.recent_alerts.len())),
     ])
-    .block(Block::default().title(" Logs & Alerts ").borders(Borders::ALL));
+    .block(
+        Block::default()
+            .title(" Logs & Alerts ")
+            .borders(Borders::ALL),
+    );
     frame.render_widget(log_card, card_cols[3]);
 
     // 3. Disks + Top Processes side-by-side
@@ -286,7 +317,11 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &TuiApp) {
         ],
     )
     .header(header_row(&["Mount", "FS", "Used %", "Used / Total"]))
-    .block(Block::default().title(" Mounted Disks ").borders(Borders::ALL));
+    .block(
+        Block::default()
+            .title(" Mounted Disks ")
+            .borders(Borders::ALL),
+    );
     frame.render_widget(disk_table, bottom_cols[0]);
 
     let proc_rows: Vec<Row> = app
@@ -306,7 +341,11 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &TuiApp) {
         ],
     )
     .header(header_row(&["PID", "Process", "CPU %", "Memory"]))
-    .block(Block::default().title(" Top Processes (CPU) ").borders(Borders::ALL));
+    .block(
+        Block::default()
+            .title(" Top Processes (CPU) ")
+            .borders(Borders::ALL),
+    );
     frame.render_widget(proc_table, bottom_cols[1]);
 }
 
@@ -377,10 +416,17 @@ fn render_security(frame: &mut Frame, area: Rect, app: &TuiApp) {
     }
     frame.render_stateful_widget(table, chunks[0], &mut state);
 
-    let detail_text = if let Some(selected) = filtered.get(app.selected_row.min(filtered.len().saturating_sub(1))) {
+    let detail_text = if let Some(selected) =
+        filtered.get(app.selected_row.min(filtered.len().saturating_sub(1)))
+    {
         vec![
             Line::from(vec![
-                Span::styled(&selected.cve_id, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    &selected.cve_id,
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::raw(format!(
                     " | {} {} ({}) | Severity: {} | CISA KEV: {} | AI Watchlist: {}",
                     selected.package_name,
@@ -399,9 +445,11 @@ fn render_security(frame: &mut Frame, area: Rect, app: &TuiApp) {
         )]
     };
 
-    let detail = Paragraph::new(detail_text)
-        .wrap(Wrap { trim: true })
-        .block(Block::default().title(" Selected Finding Details ").borders(Borders::ALL));
+    let detail = Paragraph::new(detail_text).wrap(Wrap { trim: true }).block(
+        Block::default()
+            .title(" Selected Finding Details ")
+            .borders(Borders::ALL),
+    );
     frame.render_widget(detail, chunks[1]);
 }
 
@@ -412,8 +460,12 @@ fn render_eol(frame: &mut Frame, area: Rect, app: &TuiApp) {
         .map(|item| {
             let st_style = match item.status {
                 EolStatus::Eol => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-                EolStatus::EolSoon => Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD),
-                EolStatus::Outdated => Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                EolStatus::EolSoon => Style::default()
+                    .fg(Color::LightRed)
+                    .add_modifier(Modifier::BOLD),
+                EolStatus::Outdated => Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
                 EolStatus::Current => Style::default().fg(Color::Green),
                 EolStatus::Unknown => Style::default().fg(Color::DarkGray),
             };
@@ -421,7 +473,11 @@ fn render_eol(frame: &mut Frame, area: Rect, app: &TuiApp) {
                 Cell::from(item.status.as_str()).style(st_style),
                 Cell::from(item.product.clone()),
                 Cell::from(item.installed_version.clone()),
-                Cell::from(item.latest_in_cycle.clone().unwrap_or_else(|| "-".to_string())),
+                Cell::from(
+                    item.latest_in_cycle
+                        .clone()
+                        .unwrap_or_else(|| "-".to_string()),
+                ),
                 Cell::from(item.eol_date.clone().unwrap_or_else(|| "-".to_string())),
                 Cell::from(item.summary.clone()),
             ])
@@ -472,9 +528,17 @@ fn render_databases_and_endpoints(frame: &mut Frame, area: Rect, app: &TuiApp) {
         .iter()
         .map(|db| {
             let (st, style) = if db.healthy {
-                ("OK", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD))
+                (
+                    "OK",
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                )
             } else {
-                ("FAIL", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD))
+                (
+                    "FAIL",
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )
             };
             let conns = match (db.threads_connected, db.max_connections) {
                 (Some(c), Some(m)) => format!("{c}/{m}"),
@@ -532,7 +596,11 @@ fn render_databases_and_endpoints(frame: &mut Frame, area: Rect, app: &TuiApp) {
         "Size",
         "Notes",
     ]))
-    .block(Block::default().title(" Databases (Read-Only) ").borders(Borders::ALL));
+    .block(
+        Block::default()
+            .title(" Databases (Read-Only) ")
+            .borders(Borders::ALL),
+    );
     frame.render_widget(db_table, chunks[0]);
 
     let ep_rows: Vec<Row> = app
@@ -540,9 +608,17 @@ fn render_databases_and_endpoints(frame: &mut Frame, area: Rect, app: &TuiApp) {
         .iter()
         .map(|ep| {
             let (st, style) = if ep.healthy {
-                ("OK", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD))
+                (
+                    "OK",
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                )
             } else {
-                ("FAIL", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD))
+                (
+                    "FAIL",
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )
             };
             Row::new(vec![
                 Cell::from(st).style(style),
@@ -554,7 +630,11 @@ fn render_databases_and_endpoints(frame: &mut Frame, area: Rect, app: &TuiApp) {
                         .unwrap_or_else(|| "-".to_string()),
                 ),
                 Cell::from(format!("{}ms", ep.latency_ms)),
-                Cell::from(ep.error_message.clone().unwrap_or_else(|| "healthy".to_string())),
+                Cell::from(
+                    ep.error_message
+                        .clone()
+                        .unwrap_or_else(|| "healthy".to_string()),
+                ),
             ])
         })
         .collect();
@@ -570,8 +650,14 @@ fn render_databases_and_endpoints(frame: &mut Frame, area: Rect, app: &TuiApp) {
             Constraint::Min(16),
         ],
     )
-    .header(header_row(&["State", "Name", "URL", "HTTP", "Latency", "Detail"]))
-    .block(Block::default().title(" Configured Endpoints ").borders(Borders::ALL));
+    .header(header_row(&[
+        "State", "Name", "URL", "HTTP", "Latency", "Detail",
+    ]))
+    .block(
+        Block::default()
+            .title(" Configured Endpoints ")
+            .borders(Borders::ALL),
+    );
     frame.render_widget(ep_table, chunks[1]);
 }
 
@@ -618,7 +704,9 @@ fn render_ports_and_processes(frame: &mut Frame, area: Rect, app: &TuiApp) {
             Constraint::Min(20),
         ],
     )
-    .header(header_row(&["Proto", "Address", "Port", "State", "UID", "Process"]))
+    .header(header_row(&[
+        "Proto", "Address", "Port", "State", "UID", "Process",
+    ]))
     .block(
         Block::default()
             .title(format!(
@@ -672,9 +760,7 @@ fn render_logs(frame: &mut Frame, area: Rect, app: &TuiApp) {
     } else {
         "All Recent"
     };
-    let source_label = app
-        .selected_log_source_name()
-        .unwrap_or("ALL");
+    let source_label = app.selected_log_source_name().unwrap_or("ALL");
 
     let rows: Vec<Row> = app
         .log_result
@@ -734,12 +820,7 @@ fn render_alerts(frame: &mut Frame, area: Rect, app: &TuiApp) {
         ],
     )
     .header(header_row(&[
-        "Severity",
-        "Channel",
-        "Category",
-        "Title",
-        "Summary",
-        "Sent",
+        "Severity", "Channel", "Category", "Title", "Summary", "Sent",
     ]))
     .block(
         Block::default()
@@ -808,8 +889,12 @@ fn usage_color(pct: f64) -> Color {
 fn severity_style(sev: &str) -> Style {
     match sev {
         "CRITICAL" => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-        "HIGH" => Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD),
-        "MEDIUM" | "WARNING" => Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        "HIGH" => Style::default()
+            .fg(Color::LightRed)
+            .add_modifier(Modifier::BOLD),
+        "MEDIUM" | "WARNING" => Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD),
         "LOW" => Style::default().fg(Color::Cyan),
         _ => Style::default().fg(Color::Gray),
     }

@@ -85,8 +85,14 @@ pub async fn serve_http(
 
 async fn render_live_http_report(server: SentinelMcpServer) -> Html<String> {
     let snapshot = server.load_or_collect_snapshot().await;
-    let endpoints = server.storage().latest_endpoint_checks().unwrap_or_default();
-    let databases = server.storage().latest_database_checks().unwrap_or_default();
+    let endpoints = server
+        .storage()
+        .latest_endpoint_checks()
+        .unwrap_or_default();
+    let databases = server
+        .storage()
+        .latest_database_checks()
+        .unwrap_or_default();
     let cve_findings = server
         .storage()
         .query_cve_findings(None, false)
@@ -290,8 +296,9 @@ mod tests {
             .filter_map(|l| l.strip_prefix("data: ").map(str::trim))
             .find(|s| !s.is_empty())
             .unwrap_or(body_text.trim());
-        let parsed: Value = serde_json::from_str(json_payload)
-            .unwrap_or_else(|e| panic!("failed to parse MCP tools/list response '{body_text}': {e}"));
+        let parsed: Value = serde_json::from_str(json_payload).unwrap_or_else(|e| {
+            panic!("failed to parse MCP tools/list response '{body_text}': {e}")
+        });
 
         let tool_names: Vec<&str> = parsed["result"]["tools"]
             .as_array()

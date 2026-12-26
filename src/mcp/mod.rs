@@ -210,10 +210,7 @@ impl SentinelMcpServer {
     #[tool(
         description = "Query recent lines strictly from allowlisted [[logs]] files in config.toml with optional regex or keyword filtering. All secrets and PII are automatically redacted."
     )]
-    async fn query_logs(
-        &self,
-        Parameters(params): Parameters<QueryLogsParams>,
-    ) -> CallToolResult {
+    async fn query_logs(&self, Parameters(params): Parameters<QueryLogsParams>) -> CallToolResult {
         let req = LogQuery {
             source: params.source,
             pattern: params.pattern,
@@ -249,9 +246,7 @@ impl SentinelMcpServer {
         }
     }
 
-    #[tool(
-        description = "Retrieve recent alert delivery history stored in SQLite."
-    )]
+    #[tool(description = "Retrieve recent alert delivery history stored in SQLite.")]
     async fn get_recent_alerts(
         &self,
         Parameters(params): Parameters<RecentAlertsParams>,

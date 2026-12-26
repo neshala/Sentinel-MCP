@@ -79,7 +79,11 @@ impl AlertEngine {
     ) {
         let now = Utc::now().timestamp();
         let mut pending = RuleEvaluator::evaluate_new_cves(hostname, now, new_findings);
-        pending.extend(RuleEvaluator::evaluate_eol_results(hostname, now, eol_results));
+        pending.extend(RuleEvaluator::evaluate_eol_results(
+            hostname,
+            now,
+            eol_results,
+        ));
         self.dispatch_all(pending);
     }
 
@@ -104,7 +108,8 @@ impl AlertEngine {
                         let pending = alert.clone();
 
                         tokio::spawn(async move {
-                            let res = channels::send_telegram(&client, &tg_cfg, &pending.payload).await;
+                            let res =
+                                channels::send_telegram(&client, &tg_cfg, &pending.payload).await;
                             let delivered = res.is_ok();
                             if let Err(err) = res {
                                 warn!(channel = "telegram", rule = %pending.rule_key, error = %err, "alert delivery failed");
@@ -157,9 +162,7 @@ impl AlertEngine {
                 .unwrap_or(false)
                 || self.config.alerts.webhooks.iter().any(|w| w.enabled);
 
-            if !any_channel_enabled
-                && self.claim_cooldown(&alert.rule_key, "local", now, 15 * 60)
-            {
+            if !any_channel_enabled && self.claim_cooldown(&alert.rule_key, "local", now, 15 * 60) {
                 record_history(&self.storage, &alert, "local", now, true);
             }
         }

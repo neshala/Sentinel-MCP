@@ -97,7 +97,10 @@ fn rules() -> &'static [RedactionRule] {
 pub fn redact_text(input: &str) -> String {
     let mut output = input.to_string();
     for rule in rules() {
-        output = rule.regex.replace_all(&output, rule.replacement).into_owned();
+        output = rule
+            .regex
+            .replace_all(&output, rule.replacement)
+            .into_owned();
     }
     output
 }
@@ -144,7 +147,8 @@ mod tests {
 
     #[test]
     fn preserves_non_sensitive_log_messages() {
-        let line = "2026-12-26T14:00:00Z INFO upstream 127.0.0.1:8080 returned 502 Bad Gateway in 143ms";
+        let line =
+            "2026-12-26T14:00:00Z INFO upstream 127.0.0.1:8080 returned 502 Bad Gateway in 143ms";
         assert_eq!(redact_text(line), line);
     }
 }

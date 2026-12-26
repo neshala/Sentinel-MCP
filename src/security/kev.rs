@@ -25,7 +25,12 @@ struct KevEntry {
 /// Fails softly (returning an empty set with a warning) so offline hosts or transient
 /// upstream outages do not break local CVE scanning.
 pub async fn fetch_kev_set(client: &Client, url: &str) -> HashSet<String> {
-    let resp = match client.get(url).timeout(Duration::from_secs(15)).send().await {
+    let resp = match client
+        .get(url)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+    {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
             warn!(status = %r.status(), "CISA KEV feed returned non-200 status");

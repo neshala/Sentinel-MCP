@@ -463,7 +463,9 @@ mod tests {
     #[test]
     fn handles_empty_invalid_hex_and_zero_inode_gracefully() {
         assert!(parse_proc_net("", SocketProtocol::Tcp).is_empty());
-        assert!(parse_proc_net("  sl local_address rem_address st\n", SocketProtocol::Tcp).is_empty());
+        assert!(
+            parse_proc_net("  sl local_address rem_address st\n", SocketProtocol::Tcp).is_empty()
+        );
 
         // Short IPv4 hex, invalid IPv6 hex, invalid port
         assert!(parse_hex_endpoint("1234:0050", false).is_none());

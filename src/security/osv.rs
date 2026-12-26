@@ -148,7 +148,12 @@ pub async fn query_osv_batch(
     let mut details_map: HashMap<String, OsvVulnDetail> = HashMap::new();
     for vuln_id in unique_vuln_ids.into_iter().take(MAX_DETAIL_FETCHES) {
         let url = format!("{base}/v1/vulns/{vuln_id}");
-        match client.get(&url).timeout(Duration::from_secs(10)).send().await {
+        match client
+            .get(&url)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+        {
             Ok(r) if r.status().is_success() => {
                 if let Ok(detail) = r.json::<OsvVulnDetail>().await {
                     details_map.insert(vuln_id, detail);
@@ -175,12 +180,7 @@ pub async fn query_osv_batch(
     for (pkg, osv_id) in matched_pairs {
         let detail = details_map.get(&osv_id);
         let cve_id = detail
-            .and_then(|d| {
-                d.aliases
-                    .iter()
-                    .find(|a| a.starts_with("CVE-"))
-                    .cloned()
-            })
+            .and_then(|d| d.aliases.iter().find(|a| a.starts_with("CVE-")).cloned())
             .unwrap_or_else(|| osv_id.clone());
 
         let dedup_key = (
@@ -207,11 +207,8 @@ pub async fn query_osv_batch(
             .unwrap_or_else(|| format!("Vulnerability {cve_id} reported by OSV"));
         let summary = truncate_summary(&summary, 280);
 
-        let haystack = format!(
-            "{} {} {} {}",
-            cve_id, pkg.name, pkg.ecosystem, summary
-        )
-        .to_ascii_lowercase();
+        let haystack =
+            format!("{} {} {} {}", cve_id, pkg.name, pkg.ecosystem, summary).to_ascii_lowercase();
         let ai_watchlist_match = normalized_keywords
             .iter()
             .any(|kw| haystack.contains(kw.as_str()));
@@ -285,7 +282,10 @@ fn truncate_summary(input: &str, max_chars: usize) -> String {
     if single_line.chars().count() <= max_chars {
         single_line.to_string()
     } else {
-        let prefix: String = single_line.chars().take(max_chars.saturating_sub(3)).collect();
+        let prefix: String = single_line
+            .chars()
+            .take(max_chars.saturating_sub(3))
+            .collect();
         format!("{prefix}...")
     }
 }

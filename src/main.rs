@@ -85,7 +85,11 @@ fn cmd_check_config(path: &Path) -> Result<()> {
     println!("  Retention:     {} days", cfg.server.retention_days);
     println!(
         "  MCP server:    {} ({:?}, bind: {})",
-        if cfg.mcp.enabled { "enabled" } else { "disabled" },
+        if cfg.mcp.enabled {
+            "enabled"
+        } else {
+            "disabled"
+        },
         cfg.mcp.transport,
         cfg.mcp.bind_address
     );
@@ -155,8 +159,8 @@ async fn cmd_scan(path: &Path, json: bool) -> Result<()> {
             cfg.server.sqlite_path.display()
         )
     })?;
-    let scanner = SecurityScanner::new(cfg, storage)
-        .context("failed to initialize security scanner")?;
+    let scanner =
+        SecurityScanner::new(cfg, storage).context("failed to initialize security scanner")?;
 
     let report = scanner.run_scan(false).await?;
     if json {
@@ -164,7 +168,10 @@ async fn cmd_scan(path: &Path, json: bool) -> Result<()> {
         return Ok(());
     }
 
-    println!("Sentinel-MCP Security Scan Complete ({}ms)", report.duration_ms);
+    println!(
+        "Sentinel-MCP Security Scan Complete ({}ms)",
+        report.duration_ms
+    );
     println!("  Inventory packages:   {}", report.inventory_packages);
     println!("  Total CVE findings:   {}", report.total_findings);
     println!("  Newly discovered:     {}", report.newly_discovered.len());
@@ -371,7 +378,8 @@ async fn cmd_run(path: &Path) -> Result<()> {
         let storage_loop = storage.clone();
         let alerts = alert_engine.clone();
         let ct = ct.clone();
-        let mut collector = Collector::new(cfg.clone()).context("failed to initialize collector")?;
+        let mut collector =
+            Collector::new(cfg.clone()).context("failed to initialize collector")?;
         let mut log_tracker = LogTracker::new();
         log_tracker.prime(&cfg.logs);
 
@@ -456,16 +464,14 @@ async fn cmd_run(path: &Path) -> Result<()> {
                 }
             }
             McpTransport::Http => {
-                let bearer = cfg
-                    .mcp
-                    .bearer_token
-                    .clone()
-                    .unwrap_or_default();
+                let bearer = cfg.mcp.bearer_token.clone().unwrap_or_default();
                 let bind = cfg.mcp.bind_address.clone();
                 let http_ct = ct.clone();
 
                 let http_task = tokio::spawn(async move {
-                    if let Err(err) = mcp::http::serve_http(mcp_server, &bind, bearer, http_ct).await {
+                    if let Err(err) =
+                        mcp::http::serve_http(mcp_server, &bind, bearer, http_ct).await
+                    {
                         error!(error = %err, "MCP HTTP server failed");
                     }
                 });

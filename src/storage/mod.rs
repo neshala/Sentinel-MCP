@@ -357,7 +357,10 @@ impl Storage {
     }
 
     /// Query cached EOL / outdated software checks, optionally returning only issues.
-    pub fn query_eol_findings(&self, only_issues: bool) -> Result<Vec<EolCheckResult>, StorageError> {
+    pub fn query_eol_findings(
+        &self,
+        only_issues: bool,
+    ) -> Result<Vec<EolCheckResult>, StorageError> {
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
         let mut stmt = conn.prepare(
             r#"
@@ -765,11 +768,21 @@ mod tests {
         let storage = Storage::open_in_memory().expect("in-memory sqlite");
 
         // Cooldown behavior
-        assert!(!storage.is_in_cooldown("metric:cpu", "webhook:ops-bot", 1000, 900).unwrap());
-        storage.record_cooldown("metric:cpu", "webhook:ops-bot", 1000).unwrap();
-        assert!(storage.is_in_cooldown("metric:cpu", "webhook:ops-bot", 1500, 900).unwrap());
-        assert!(!storage.is_in_cooldown("metric:cpu", "webhook:ops-bot", 1900, 900).unwrap());
-        assert!(!storage.is_in_cooldown("metric:cpu", "telegram", 1500, 900).unwrap());
+        assert!(!storage
+            .is_in_cooldown("metric:cpu", "webhook:ops-bot", 1000, 900)
+            .unwrap());
+        storage
+            .record_cooldown("metric:cpu", "webhook:ops-bot", 1000)
+            .unwrap();
+        assert!(storage
+            .is_in_cooldown("metric:cpu", "webhook:ops-bot", 1500, 900)
+            .unwrap());
+        assert!(!storage
+            .is_in_cooldown("metric:cpu", "webhook:ops-bot", 1900, 900)
+            .unwrap());
+        assert!(!storage
+            .is_in_cooldown("metric:cpu", "telegram", 1500, 900)
+            .unwrap());
 
         // Alert history
         let record = AlertRecord {

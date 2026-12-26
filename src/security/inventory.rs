@@ -418,6 +418,9 @@ version = "3.17.0"
             extract_version_token("OpenSSL 3.0.15 3 Sep 2024"),
             Some("3.0.15".to_string())
         );
-        assert_eq!(extract_version_token("v22.11.0"), Some("22.11.0".to_string()));
+        assert_eq!(
+            extract_version_token("v22.11.0"),
+            Some("22.11.0".to_string())
+        );
     }
 }

@@ -254,5 +254,3 @@ pub struct DatabaseCheckResult {
     pub custom_checks: Vec<DatabaseCustomCheckResult>,
     pub error_message: Option<String>,
 }
-
-

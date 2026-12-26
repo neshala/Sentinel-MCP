@@ -156,13 +156,8 @@ FEDORA-2026-31f8f9a32a security Moderate                            certbot-5.11
 FEDORA-2026-37b304a832 security Low                                   curl-8.21.0-13.fc45.x86_64 2026-12-11 01:33:01
 "#;
 
-        let findings = parse_dnf_advisory_output(
-            sample,
-            "Fedora",
-            &HashSet::new(),
-            &[],
-            1_700_000_000,
-        );
+        let findings =
+            parse_dnf_advisory_output(sample, "Fedora", &HashSet::new(), &[], 1_700_000_000);
         assert_eq!(findings.len(), 3);
 
         assert_eq!(findings[0].cve_id, "FEDORA-2026-42f7acc23b");

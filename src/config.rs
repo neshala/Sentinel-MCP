@@ -102,9 +102,21 @@ impl Config {
         }
 
         // [thresholds]
-        validate_percentage("thresholds.cpu_percent", self.thresholds.cpu_percent, &mut errors);
-        validate_percentage("thresholds.ram_percent", self.thresholds.ram_percent, &mut errors);
-        validate_percentage("thresholds.disk_percent", self.thresholds.disk_percent, &mut errors);
+        validate_percentage(
+            "thresholds.cpu_percent",
+            self.thresholds.cpu_percent,
+            &mut errors,
+        );
+        validate_percentage(
+            "thresholds.ram_percent",
+            self.thresholds.ram_percent,
+            &mut errors,
+        );
+        validate_percentage(
+            "thresholds.disk_percent",
+            self.thresholds.disk_percent,
+            &mut errors,
+        );
 
         // [[endpoints]]
         let mut endpoint_names = HashSet::new();
@@ -160,14 +172,19 @@ impl Config {
                 ));
             }
             validate_percentage(
-                &format!("databases[{}] ('{}').max_connection_usage_percent", idx, db.name),
+                &format!(
+                    "databases[{}] ('{}').max_connection_usage_percent",
+                    idx, db.name
+                ),
                 db.max_connection_usage_percent,
                 &mut errors,
             );
             let mut check_names = HashSet::new();
             for (c_idx, check) in db.checks.iter().enumerate() {
                 if check.name.trim().is_empty() {
-                    errors.push(format!("databases[{idx}].checks[{c_idx}].name cannot be empty"));
+                    errors.push(format!(
+                        "databases[{idx}].checks[{c_idx}].name cannot be empty"
+                    ));
                 } else if !check_names.insert(check.name.clone()) {
                     errors.push(format!(
                         "duplicate database check name '{}' in database '{}'",
@@ -193,7 +210,10 @@ impl Config {
             }
 
             if log.path.as_os_str().is_empty() {
-                errors.push(format!("logs[{}] ('{}').path cannot be empty", idx, log.name));
+                errors.push(format!(
+                    "logs[{}] ('{}').path cannot be empty",
+                    idx, log.name
+                ));
             }
 
             if let Err(err) = Regex::new(&log.error_regex) {
@@ -251,9 +271,7 @@ impl Config {
                 ));
             }
 
-            if wh.enabled
-                && !(wh.url.starts_with("http://") || wh.url.starts_with("https://"))
-            {
+            if wh.enabled && !(wh.url.starts_with("http://") || wh.url.starts_with("https://")) {
                 errors.push(format!(
                     "alerts.webhooks[{}] ('{}').url '{}' must start with http:// or https://",
                     idx, wh.name, wh.url
@@ -282,7 +300,9 @@ impl Config {
 
 fn validate_percentage(field: &str, value: f32, errors: &mut Vec<String>) {
     if !value.is_finite() || value <= 0.0 || value > 100.0 {
-        errors.push(format!("{field} must be between 0.0 (exclusive) and 100.0 (inclusive), got {value}"));
+        errors.push(format!(
+            "{field} must be between 0.0 (exclusive) and 100.0 (inclusive), got {value}"
+        ));
     }
 }
 
@@ -300,7 +320,9 @@ fn is_valid_host_port(addr: &str) -> bool {
     let Some((host, port_str)) = addr.rsplit_once(':') else {
         return false;
     };
-    !host.is_empty() && !host.contains('/') && port_str.parse::<u16>().map(|p| p > 0).unwrap_or(false)
+    !host.is_empty()
+        && !host.contains('/')
+        && port_str.parse::<u16>().map(|p| p > 0).unwrap_or(false)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -514,13 +536,36 @@ pub fn validate_readonly_sql(query: &str) -> Result<(), String> {
     }
 
     let forbidden = [
-        "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "TRUNCATE", "CREATE", "REPLACE",
-        "GRANT", "REVOKE", "SET", "CALL", "EXEC", "EXECUTE", "OUTFILE", "DUMPFILE",
-        "LOAD_FILE", "INTO", "LOCK", "UNLOCK", "FLUSH", "RESET", "KILL", "SHUTDOWN",
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "DROP",
+        "ALTER",
+        "TRUNCATE",
+        "CREATE",
+        "REPLACE",
+        "GRANT",
+        "REVOKE",
+        "SET",
+        "CALL",
+        "EXEC",
+        "EXECUTE",
+        "OUTFILE",
+        "DUMPFILE",
+        "LOAD_FILE",
+        "INTO",
+        "LOCK",
+        "UNLOCK",
+        "FLUSH",
+        "RESET",
+        "KILL",
+        "SHUTDOWN",
     ];
     for token in upper.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
         if forbidden.contains(&token) {
-            return Err(format!("forbidden SQL keyword '{token}' in read-only check"));
+            return Err(format!(
+                "forbidden SQL keyword '{token}' in read-only check"
+            ));
         }
     }
 

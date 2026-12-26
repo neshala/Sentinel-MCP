@@ -68,7 +68,10 @@ pub struct LogErrorBatch {
 ///
 /// Every returned line passes through [`redact_text`]. Unreadable or missing files
 /// are reported in `skipped_sources` without failing the entire query.
-pub fn query_logs(sources: &[LogSourceConfig], query: &LogQuery) -> Result<LogQueryResult, LogError> {
+pub fn query_logs(
+    sources: &[LogSourceConfig],
+    query: &LogQuery,
+) -> Result<LogQueryResult, LogError> {
     let selected: Vec<&LogSourceConfig> = if let Some(ref name) = query.source {
         let found: Vec<_> = sources.iter().filter(|s| &s.name == name).collect();
         if found.is_empty() {

@@ -193,7 +193,10 @@ impl RuleEvaluator {
                         AlertCategory::Endpoint,
                         AlertSeverity::Critical,
                         format!("Endpoint Down: {}", res.name),
-                        format!("Endpoint '{}' ({}) is unreachable: {}", res.name, res.url, err_detail),
+                        format!(
+                            "Endpoint '{}' ({}) is unreachable: {}",
+                            res.name, res.url, err_detail
+                        ),
                         json!({
                             "endpoint": res.name,
                             "url": res.url,
@@ -261,11 +264,7 @@ impl RuleEvaluator {
             } else {
                 AlertSeverity::High
             };
-            let snippet = batch
-                .redacted_samples
-                .first()
-                .cloned()
-                .unwrap_or_default();
+            let snippet = batch.redacted_samples.first().cloned().unwrap_or_default();
 
             alerts.push(PendingAlert {
                 rule_key: format!("log:spike:{}", batch.source_name),
@@ -384,7 +383,10 @@ impl RuleEvaluator {
                         AlertCategory::Endpoint,
                         AlertSeverity::Critical,
                         format!("Database Unreachable: {}", res.name),
-                        format!("Database '{}' ({}) failed health check: {}", res.name, res.engine, err),
+                        format!(
+                            "Database '{}' ({}) failed health check: {}",
+                            res.name, res.engine, err
+                        ),
                         json!({
                             "database": res.name,
                             "engine": res.engine,
@@ -433,7 +435,10 @@ impl RuleEvaluator {
 
             if let Some(current_slow) = res.slow_queries {
                 let threshold = db_cfg.map(|c| c.slow_query_spike_threshold).unwrap_or(5);
-                if let Some(prev) = self.prev_slow_queries.insert(res.name.clone(), current_slow) {
+                if let Some(prev) = self
+                    .prev_slow_queries
+                    .insert(res.name.clone(), current_slow)
+                {
                     let delta = current_slow.saturating_sub(prev);
                     if threshold > 0 && delta >= threshold {
                         alerts.push(PendingAlert {

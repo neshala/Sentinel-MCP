@@ -392,7 +392,9 @@ code {{
     // Section 1: Security & CVE Advisories (interactive filterable table)
     html.push_str("<section id=\"cves\"><h2>Security Findings &amp; Advisories</h2>");
     if data.cve_findings.is_empty() {
-        html.push_str("<div class=\"empty\">No active CVE or security advisory findings cached.</div>");
+        html.push_str(
+            "<div class=\"empty\">No active CVE or security advisory findings cached.</div>",
+        );
     } else {
         let _ = write!(
             html,
@@ -592,7 +594,9 @@ code {{
     // Section 5: Redacted Log Errors
     html.push_str("<section id=\"logs\"><h2>Recent Log Errors (Redacted)</h2>");
     if data.recent_log_errors.lines.is_empty() {
-        html.push_str("<div class=\"empty\">No recent error lines matched configured [[logs]] sources.</div>");
+        html.push_str(
+            "<div class=\"empty\">No recent error lines matched configured [[logs]] sources.</div>",
+        );
     } else {
         html.push_str("<div class=\"log-box\">");
         for entry in &data.recent_log_errors.lines {

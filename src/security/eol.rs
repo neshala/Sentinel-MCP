@@ -73,7 +73,11 @@ pub fn parse_os_release_target(content: &str) -> Option<EolTarget> {
     for line in content.lines() {
         let trimmed = line.trim();
         if let Some(val) = trimmed.strip_prefix("ID=") {
-            id = Some(val.trim_matches('"').trim_matches('\'').to_ascii_lowercase());
+            id = Some(
+                val.trim_matches('"')
+                    .trim_matches('\'')
+                    .to_ascii_lowercase(),
+            );
         } else if let Some(val) = trimmed.strip_prefix("VERSION_ID=") {
             version_id = Some(val.trim_matches('"').trim_matches('\'').to_string());
         }
@@ -120,7 +124,10 @@ pub fn map_runtime_to_eol_product(runtime_name: &str) -> Option<&'static str> {
 }
 
 /// Build the deduplicated list of EOL targets from `/etc/os-release` and discovered runtimes.
-pub fn collect_eol_targets(inventory: &[InventoryPackage], os_release_path: &Path) -> Vec<EolTarget> {
+pub fn collect_eol_targets(
+    inventory: &[InventoryPackage],
+    os_release_path: &Path,
+) -> Vec<EolTarget> {
     let mut targets = Vec::new();
     let mut seen_products = HashSet::new();
 
@@ -161,7 +168,12 @@ pub async fn check_eol_targets(
 
     for target in targets {
         let url = format!("{base}/api/{}.json", target.product);
-        match client.get(&url).timeout(Duration::from_secs(10)).send().await {
+        match client
+            .get(&url)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+        {
             Ok(resp) if resp.status().is_success() => match resp.json::<Vec<EolCycle>>().await {
                 Ok(cycles) => {
                     results.push(evaluate_cycles(
@@ -214,9 +226,7 @@ pub fn evaluate_cycles(
             eol_date: None,
             days_until_eol: None,
             status: EolStatus::Unknown,
-            summary: format!(
-                "{product} {installed_version} did not match a known release cycle"
-            ),
+            summary: format!("{product} {installed_version} did not match a known release cycle"),
             checked_at,
         };
     };
@@ -309,7 +319,12 @@ fn find_matching_cycle<'a>(installed: &str, cycles: &'a [EolCycle]) -> Option<&'
 /// Compare dotted numeric versions (e.g. `8.5.13` < `8.5.14`, `12.3.4` == `12.3.4`).
 pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
     let parse_parts = |s: &str| -> Vec<u64> {
-        let core = s.trim().trim_start_matches('v').split(['-', '+']).next().unwrap_or("");
+        let core = s
+            .trim()
+            .trim_start_matches('v')
+            .split(['-', '+'])
+            .next()
+            .unwrap_or("");
         core.split('.')
             .filter_map(|part| part.parse::<u64>().ok())
             .collect()
