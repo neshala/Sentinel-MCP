@@ -25,7 +25,8 @@ use sentinel_monitor::security::SecurityScanner;
 use sentinel_monitor::storage::{self, Storage};
 use sentinel_monitor::tui;
 
-#[tokio::main]
+// Cap async worker threads so large 40-192 core servers do not spawn dozens of idle Tokio workers.
+#[tokio::main(worker_threads = 4)]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     // Keep tracing off stderr during interactive TUI mode so background scan/storage

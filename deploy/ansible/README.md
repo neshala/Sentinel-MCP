@@ -36,4 +36,4 @@ ansible-playbook -i inventory.ini deploy/ansible/playbook.yml \
   -e 'sentinel_hub_hmac_secret={{ lookup("env", "SENTINEL_HUB_HMAC_SECRET") }}'
 ```
 
-The playbook pins `install.sh` to `sentinel_version` (default `v0.5.2`), writes `config.toml` with mode `0600`, and sets `no_log: true` on tasks handling Hub credentials.
+The playbook pins `install.sh` to `sentinel_version` (default `v0.5.3`), writes `config.toml` with mode `0600`, and sets `no_log: true` on tasks handling Hub credentials.

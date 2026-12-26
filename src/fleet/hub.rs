@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -33,7 +33,9 @@ use uuid::Uuid;
 
 use crate::alerts::channels::compute_hmac_signature;
 use crate::mcp::http::security_headers_middleware;
-use crate::models::{format_memory_pair, format_uptime, EolStatus, FleetNodeReport};
+use crate::models::{
+    format_memory_pair, format_uptime, EolStatus, FleetAlertEvent, FleetNodeReport,
+};
 use crate::report::{advisory_reference_url, csp_sha256_source, escape_html, REPORT_INLINE_SCRIPT};
 use crate::storage::Storage;
 
@@ -483,6 +485,7 @@ pub fn build_hub_router(
     let read_routes = Router::new()
         .route("/api/v1/nodes", get(handle_list_nodes))
         .route("/api/v1/nodes/{hostname}", get(handle_get_node))
+        .route("/api/v1/alerts", get(handle_list_alerts))
         .route("/report", get(handle_fleet_report))
         .route("/report/node/{hostname}", get(handle_fleet_node_report))
         .with_state(read_state)
@@ -605,7 +608,18 @@ async fn handle_ingest(
 
     let hostname = report.hostname.clone();
     let storage = state.storage.clone();
-    match tokio::task::spawn_blocking(move || storage.upsert_fleet_node(&report)).await {
+    match tokio::task::spawn_blocking(move || {
+        let (admitted, prev) = storage.upsert_fleet_node_returning_prev(&report)?;
+        if admitted {
+            let events = detect_fleet_events(prev.as_ref(), &report, now);
+            if !events.is_empty() {
+                let _ = storage.insert_fleet_events(&events);
+            }
+        }
+        Ok::<bool, crate::storage::StorageError>(admitted)
+    })
+    .await
+    {
         Ok(Ok(true)) => {
             info!(hostname = %hostname, "ingested fleet node report");
             StatusCode::ACCEPTED
@@ -620,6 +634,277 @@ async fn handle_ingest(
         }
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
+}
+
+/// Compare an incoming `FleetNodeReport` against the previously stored report for the same host
+/// and emit deduplicated fleet alert events for newly discovered KEVs, Critical/High CVEs, EOL
+/// transitions, or service outages.
+fn detect_fleet_events(
+    prev: Option<&FleetNodeReport>,
+    curr: &FleetNodeReport,
+    now: i64,
+) -> Vec<FleetAlertEvent> {
+    let Some(old) = prev else {
+        return Vec::new();
+    };
+    let mut events = Vec::new();
+
+    let old_kevs: HashSet<&str> = old
+        .top_cves
+        .iter()
+        .filter(|c| c.in_kev)
+        .map(|c| c.cve_id.as_str())
+        .collect();
+    let new_kevs: Vec<_> = curr
+        .top_cves
+        .iter()
+        .filter(|c| c.in_kev && !old_kevs.contains(c.cve_id.as_str()))
+        .collect();
+    if !new_kevs.is_empty() {
+        let preview: Vec<String> = new_kevs
+            .iter()
+            .take(3)
+            .map(|c| format!("{} ({})", c.cve_id, c.package_name))
+            .collect();
+        let extra = if new_kevs.len() > 3 {
+            format!(" +{} more", new_kevs.len() - 3)
+        } else {
+            String::new()
+        };
+        events.push(FleetAlertEvent {
+            id: 0,
+            created_at: now,
+            hostname: curr.hostname.clone(),
+            severity: "critical".to_string(),
+            category: "kev".to_string(),
+            title: format!("New CISA KEV ({}) on {}", new_kevs.len(), curr.hostname),
+            summary: format!("{}{}", preview.join(", "), extra),
+        });
+    }
+
+    let old_crits: HashSet<&str> = old
+        .top_cves
+        .iter()
+        .filter(|c| c.severity.eq_ignore_ascii_case("CRITICAL"))
+        .map(|c| c.cve_id.as_str())
+        .collect();
+    let new_crits: Vec<_> = curr
+        .top_cves
+        .iter()
+        .filter(|c| {
+            !c.in_kev
+                && c.severity.eq_ignore_ascii_case("CRITICAL")
+                && !old_crits.contains(c.cve_id.as_str())
+        })
+        .collect();
+    if !new_crits.is_empty() {
+        let preview: Vec<String> = new_crits
+            .iter()
+            .take(3)
+            .map(|c| format!("{} ({})", c.cve_id, c.package_name))
+            .collect();
+        let extra = if new_crits.len() > 3 {
+            format!(" +{} more", new_crits.len() - 3)
+        } else {
+            String::new()
+        };
+        events.push(FleetAlertEvent {
+            id: 0,
+            created_at: now,
+            hostname: curr.hostname.clone(),
+            severity: "critical".to_string(),
+            category: "cve".to_string(),
+            title: format!(
+                "New CRITICAL CVE ({}) on {}",
+                new_crits.len(),
+                curr.hostname
+            ),
+            summary: format!("{}{}", preview.join(", "), extra),
+        });
+    }
+
+    let old_highs: HashSet<&str> = old
+        .top_cves
+        .iter()
+        .filter(|c| c.severity.eq_ignore_ascii_case("HIGH"))
+        .map(|c| c.cve_id.as_str())
+        .collect();
+    let new_highs: Vec<_> = curr
+        .top_cves
+        .iter()
+        .filter(|c| {
+            !c.in_kev
+                && c.severity.eq_ignore_ascii_case("HIGH")
+                && !old_highs.contains(c.cve_id.as_str())
+        })
+        .collect();
+    if !new_highs.is_empty() {
+        let preview: Vec<String> = new_highs
+            .iter()
+            .take(3)
+            .map(|c| format!("{} ({})", c.cve_id, c.package_name))
+            .collect();
+        let extra = if new_highs.len() > 3 {
+            format!(" +{} more", new_highs.len() - 3)
+        } else {
+            String::new()
+        };
+        events.push(FleetAlertEvent {
+            id: 0,
+            created_at: now,
+            hostname: curr.hostname.clone(),
+            severity: "high".to_string(),
+            category: "cve".to_string(),
+            title: format!("New HIGH CVE ({}) on {}", new_highs.len(), curr.hostname),
+            summary: format!("{}{}", preview.join(", "), extra),
+        });
+    }
+
+    let old_eols: HashSet<(&str, &str)> = old
+        .eol_findings
+        .iter()
+        .filter(|e| e.status.is_issue())
+        .map(|e| (e.product.as_str(), e.status.as_str()))
+        .collect();
+    let new_eols: Vec<_> = curr
+        .eol_findings
+        .iter()
+        .filter(|e| {
+            e.status.is_issue() && !old_eols.contains(&(e.product.as_str(), e.status.as_str()))
+        })
+        .collect();
+    if !new_eols.is_empty() {
+        let preview: Vec<String> = new_eols
+            .iter()
+            .take(3)
+            .map(|e| {
+                format!(
+                    "{} {} ({})",
+                    e.product,
+                    e.installed_version,
+                    e.status.as_str()
+                )
+            })
+            .collect();
+        events.push(FleetAlertEvent {
+            id: 0,
+            created_at: now,
+            hostname: curr.hostname.clone(),
+            severity: "warning".to_string(),
+            category: "eol".to_string(),
+            title: format!("New EOL / Outdated issue on {}", curr.hostname),
+            summary: preview.join(", "),
+        });
+    }
+
+    if curr.endpoints_unhealthy > old.endpoints_unhealthy {
+        events.push(FleetAlertEvent {
+            id: 0,
+            created_at: now,
+            hostname: curr.hostname.clone(),
+            severity: "high".to_string(),
+            category: "endpoint".to_string(),
+            title: format!("Endpoint failure on {}", curr.hostname),
+            summary: format!(
+                "{} of {} configured endpoints are unhealthy",
+                curr.endpoints_unhealthy, curr.endpoints_total
+            ),
+        });
+    }
+
+    if curr.databases_unhealthy > old.databases_unhealthy {
+        events.push(FleetAlertEvent {
+            id: 0,
+            created_at: now,
+            hostname: curr.hostname.clone(),
+            severity: "high".to_string(),
+            category: "database".to_string(),
+            title: format!("Database health failure on {}", curr.hostname),
+            summary: format!(
+                "{} of {} configured databases are unhealthy",
+                curr.databases_unhealthy, curr.databases_total
+            ),
+        });
+    }
+
+    events
+}
+
+async fn handle_list_alerts(State(state): State<ReadState>) -> Json<serde_json::Value> {
+    let storage = state.storage.clone();
+    let (events, nodes) = tokio::task::spawn_blocking(move || {
+        let events = storage.recent_fleet_events(50).unwrap_or_default();
+        let nodes = storage.list_fleet_nodes().unwrap_or_default();
+        (events, nodes)
+    })
+    .await
+    .unwrap_or_default();
+
+    let now = Utc::now().timestamp();
+    let latest_event_id = events.first().map(|e| e.id).unwrap_or(0);
+
+    let mut active_issues = Vec::new();
+    for n in &nodes {
+        let age = now.saturating_sub(n.reported_at);
+        if age > state.stale_after_secs {
+            active_issues.push(json!({
+                "key": format!("stale:{}", n.hostname),
+                "hostname": n.hostname,
+                "severity": "critical",
+                "category": "node",
+                "title": format!("Server stale / offline: {}", n.hostname),
+                "summary": format!("No heartbeat for {}m", age / 60),
+                "urgent": true,
+            }));
+        }
+        if n.databases_unhealthy > 0 || n.endpoints_unhealthy > 0 {
+            active_issues.push(json!({
+                "key": format!("outage:{}:{}:{}", n.hostname, n.databases_unhealthy, n.endpoints_unhealthy),
+                "hostname": n.hostname,
+                "severity": "high",
+                "category": "outage",
+                "title": format!("Service check failing on {}", n.hostname),
+                "summary": format!("{} DB(s) failed, {} endpoint(s) failed", n.databases_unhealthy, n.endpoints_unhealthy),
+                "urgent": true,
+            }));
+        }
+        if n.kev_cves > 0 {
+            active_issues.push(json!({
+                "key": format!("kev:{}:{}", n.hostname, n.kev_cves),
+                "hostname": n.hostname,
+                "severity": "critical",
+                "category": "kev",
+                "title": format!("{} active CISA KEV on {}", n.kev_cves, n.hostname),
+                "summary": format!("{} Critical CVEs, {} High CVEs, {} EOL issues", n.critical_cves, n.high_cves, n.eol_issues),
+                "urgent": false,
+            }));
+        }
+    }
+
+    let event_items: Vec<serde_json::Value> = events
+        .into_iter()
+        .map(|e| {
+            let ts = chrono::DateTime::from_timestamp(e.created_at, 0)
+                .map(|dt| dt.to_rfc3339())
+                .unwrap_or_else(|| e.created_at.to_string());
+            json!({
+                "id": e.id,
+                "created_at": ts,
+                "hostname": e.hostname,
+                "severity": e.severity,
+                "category": e.category,
+                "title": e.title,
+                "summary": e.summary,
+            })
+        })
+        .collect();
+
+    Json(json!({
+        "generated_at": Utc::now().to_rfc3339(),
+        "latest_event_id": latest_event_id,
+        "events": event_items,
+        "active_issues": active_issues,
+    }))
 }
 
 async fn handle_get_node(
@@ -859,6 +1144,248 @@ const FLEET_OVERVIEW_SCRIPT: &str = r#"
     return tr;
   }
 
+  const alertsBtn = document.getElementById('fleet-alerts-btn');
+  const alertsBadge = document.getElementById('fleet-alerts-badge');
+  const alertsPanel = document.getElementById('fleet-alerts-panel');
+  const alertsMarkReadBtn = document.getElementById('fleet-alerts-mark-read');
+  const alertsEventsList = document.getElementById('fleet-alerts-events');
+  const alertsActiveList = document.getElementById('fleet-alerts-active');
+  const toastRegion = document.getElementById('fleet-toast-region');
+  const alertLive = document.getElementById('fleet-alert-live');
+  const BASE_TITLE = document.title;
+  const ACK_KEY = 'sentinel_fleet_ack_event_id';
+
+  let latestEventId = 0;
+  let lastToastedEventId = null;
+  let ackEventId = 0;
+  try {
+    ackEventId = Number(window.localStorage.getItem(ACK_KEY) || '0') || 0;
+  } catch (_e) {
+    ackEventId = 0;
+  }
+
+  function announceAlert(text) {
+    if (typeof document.ariaNotify === 'function') {
+      try {
+        document.ariaNotify(text);
+        return;
+      } catch (_e) {}
+    }
+    if (alertLive) {
+      alertLive.textContent = '';
+      window.setTimeout(() => { alertLive.textContent = text; }, 30);
+    }
+  }
+
+  function sevBadgeClass(sev, cat) {
+    if (cat === 'kev') return 'st-kev';
+    if (sev === 'critical') return 'st-fail';
+    if (sev === 'high') return 'st-high';
+    if (sev === 'warning') return 'st-warn';
+    return 'st-ok';
+  }
+
+  function showToast(ev) {
+    if (!toastRegion) return;
+    const toast = document.createElement('div');
+    toast.className = 'toast-card';
+    toast.setAttribute('popover', 'manual');
+
+    const head = document.createElement('div');
+    head.className = 'toast-head';
+    head.appendChild(makeBadge(sevBadgeClass(ev.severity, ev.category), (ev.category || ev.severity || 'ALERT').toUpperCase()));
+    const titleEl = document.createElement('strong');
+    titleEl.textContent = ev.title || 'New Fleet Alert';
+    head.appendChild(titleEl);
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'toast-close';
+    closeBtn.setAttribute('aria-label', 'Close notification');
+    closeBtn.textContent = '×';
+    head.appendChild(closeBtn);
+    toast.appendChild(head);
+
+    const body = document.createElement('div');
+    body.className = 'toast-body';
+    body.textContent = ev.summary || '';
+    toast.appendChild(body);
+
+    if (ev.hostname) {
+      const link = document.createElement('a');
+      link.className = 'toast-link';
+      link.href = `/report/node/${encodeURIComponent(ev.hostname)}`;
+      link.textContent = `Inspect ${ev.hostname} ->`;
+      toast.appendChild(link);
+    }
+
+    toastRegion.appendChild(toast);
+    if (typeof toast.showPopover === 'function') {
+      try { toast.showPopover(); } catch (_e) {}
+    }
+
+    let dismissTimer = null;
+    const removeToast = () => {
+      if (dismissTimer) clearTimeout(dismissTimer);
+      if (typeof toast.hidePopover === 'function') {
+        try { toast.hidePopover(); } catch (_e) {}
+      }
+      toast.remove();
+    };
+    const armTimer = () => {
+      if (dismissTimer) clearTimeout(dismissTimer);
+      dismissTimer = setTimeout(() => {
+        if (!toast.matches(':focus-within') && !toast.matches(':hover')) {
+          removeToast();
+        }
+      }, 12000);
+    };
+
+    closeBtn.addEventListener('click', removeToast);
+    toast.addEventListener('mouseenter', () => { if (dismissTimer) clearTimeout(dismissTimer); });
+    toast.addEventListener('mouseleave', armTimer);
+    toast.addEventListener('focusin', () => { if (dismissTimer) clearTimeout(dismissTimer); });
+    toast.addEventListener('focusout', armTimer);
+    armTimer();
+    announceAlert(`${ev.title}: ${ev.summary}. Actions available.`);
+  }
+
+  function renderAlertRow(item, isUnread) {
+    const li = document.createElement('li');
+    li.className = isUnread ? 'alert-item alert-unread' : 'alert-item';
+
+    const top = document.createElement('div');
+    top.className = 'alert-item-top';
+    top.appendChild(makeBadge(sevBadgeClass(item.severity, item.category), (item.category || item.severity || 'alert').toUpperCase()));
+    const link = document.createElement('a');
+    link.className = 'host-link';
+    link.href = `/report/node/${encodeURIComponent(item.hostname || '')}`;
+    const title = document.createElement('strong');
+    title.textContent = item.title || '';
+    link.appendChild(title);
+    top.appendChild(link);
+    li.appendChild(top);
+
+    if (item.summary) {
+      const sum = document.createElement('div');
+      sum.className = 'alert-item-sum';
+      sum.textContent = item.summary;
+      li.appendChild(sum);
+    }
+    if (item.created_at) {
+      const ts = document.createElement('div');
+      ts.className = 'alert-item-ts';
+      ts.textContent = item.created_at;
+      li.appendChild(ts);
+    }
+    return li;
+  }
+
+  function renderAlerts(alertData) {
+    const events = Array.isArray(alertData.events) ? alertData.events : [];
+    const activeIssues = Array.isArray(alertData.active_issues) ? alertData.active_issues : [];
+    latestEventId = Number(alertData.latest_event_id || 0);
+
+    const unreadEvents = events.filter((e) => Number(e.id || 0) > ackEventId);
+    const urgentActive = activeIssues.filter((i) => Boolean(i.urgent));
+    const badgeCount = unreadEvents.length + urgentActive.length;
+
+    if (alertsBadge && alertsBtn) {
+      if (badgeCount > 0) {
+        alertsBadge.textContent = badgeCount > 99 ? '99+' : String(badgeCount);
+        alertsBadge.hidden = false;
+        alertsBtn.setAttribute('aria-label', `Fleet alerts (${badgeCount} unread)`);
+        document.title = `(${badgeCount}) ${BASE_TITLE}`;
+      } else {
+        alertsBadge.hidden = true;
+        alertsBadge.textContent = '0';
+        alertsBtn.setAttribute('aria-label', 'Fleet alerts (no unread alerts)');
+        document.title = BASE_TITLE;
+      }
+    }
+
+    if (alertsEventsList) {
+      const frag = document.createDocumentFragment();
+      if (events.length === 0) {
+        const empty = document.createElement('li');
+        empty.className = 'alert-empty';
+        empty.textContent = 'No new CVE, KEV, EOL, or outage events recorded yet.';
+        frag.appendChild(empty);
+      } else {
+        for (const ev of events.slice(0, 25)) {
+          frag.appendChild(renderAlertRow(ev, Number(ev.id || 0) > ackEventId));
+        }
+      }
+      alertsEventsList.replaceChildren(frag);
+    }
+
+    if (alertsActiveList) {
+      const frag = document.createDocumentFragment();
+      if (activeIssues.length === 0) {
+        const empty = document.createElement('li');
+        empty.className = 'alert-empty';
+        empty.textContent = 'No stale servers, failed checks, or active CISA KEVs.';
+        frag.appendChild(empty);
+      } else {
+        for (const issue of activeIssues) {
+          frag.appendChild(renderAlertRow(issue, Boolean(issue.urgent)));
+        }
+      }
+      alertsActiveList.replaceChildren(frag);
+    }
+
+    if (lastToastedEventId === null) {
+      lastToastedEventId = latestEventId;
+    } else if (latestEventId > lastToastedEventId) {
+      const fresh = events
+        .filter((e) => Number(e.id || 0) > lastToastedEventId)
+        .reverse();
+      lastToastedEventId = latestEventId;
+      for (const ev of fresh.slice(0, 3)) {
+        showToast(ev);
+      }
+    }
+  }
+
+  async function fetchAlerts() {
+    try {
+      const resp = await fetch('/api/v1/alerts', { cache: 'no-store' });
+      if (!resp.ok) return;
+      const data = await resp.json();
+      renderAlerts(data);
+    } catch (_err) {}
+  }
+
+  if (alertsBtn && alertsPanel) {
+    alertsBtn.hidden = false;
+    alertsBtn.addEventListener('click', () => {
+      const opening = alertsPanel.hidden;
+      alertsPanel.hidden = !opening;
+      alertsBtn.setAttribute('aria-expanded', String(opening));
+    });
+    document.addEventListener('click', (ev) => {
+      if (!alertsPanel.hidden && !alertsPanel.contains(ev.target) && !alertsBtn.contains(ev.target)) {
+        alertsPanel.hidden = true;
+        alertsBtn.setAttribute('aria-expanded', 'false');
+      }
+    });
+    document.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape' && !alertsPanel.hidden) {
+        alertsPanel.hidden = true;
+        alertsBtn.setAttribute('aria-expanded', 'false');
+        alertsBtn.focus();
+      }
+    });
+  }
+
+  if (alertsMarkReadBtn) {
+    alertsMarkReadBtn.addEventListener('click', () => {
+      ackEventId = Math.max(ackEventId, latestEventId);
+      try { window.localStorage.setItem(ACK_KEY, String(ackEventId)); } catch (_e) {}
+      void fetchAlerts();
+    });
+  }
+
   function scheduleNext() {
     if (pollTimer) clearTimeout(pollTimer);
     if (!autoEnabled || document.hidden || tableSkipped) return;
@@ -870,7 +1397,10 @@ const FLEET_OVERVIEW_SCRIPT: &str = r#"
     inFlight = true;
     if (refreshBtn && manual) refreshBtn.disabled = true;
     try {
-      const resp = await fetch('/api/v1/nodes', { cache: 'no-store' });
+      const [resp] = await Promise.all([
+        fetch('/api/v1/nodes', { cache: 'no-store' }),
+        fetchAlerts(),
+      ]);
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = await resp.json();
       const nodes = Array.isArray(data.nodes) ? data.nodes : [];
@@ -946,6 +1476,7 @@ const FLEET_OVERVIEW_SCRIPT: &str = r#"
     });
   }
 
+  void fetchAlerts();
   scheduleNext();
 })();
 "#;
@@ -999,8 +1530,33 @@ h1 {{ margin: 0; font-size: 1.6rem; }}
 .badge {{ display: inline-block; padding: 0.14rem 0.55rem; border: 1px solid transparent; border-radius: 999px; font-size: 0.75rem; font-weight: 700; white-space: nowrap; }}
 .st-ok {{ background: #1a7f37; color: #ffffff; }}
 .st-fail {{ background: #cf222e; color: #ffffff; }}
+.st-high {{ background: #b84a00; color: #ffffff; }}
 .st-warn {{ background: #8a6800; color: #ffffff; }}
 .st-kev {{ background: #8250df; color: #ffffff; }}
+.header-right {{ display: flex; align-items: center; gap: 0.9rem; position: relative; }}
+.alerts-btn {{ position: relative; display: inline-flex; align-items: center; gap: 0.4rem; padding: 0.45rem 0.85rem; border: 1px solid var(--control-border); border-radius: 8px; background: var(--surface); color: var(--text); font-size: 0.86rem; font-weight: 600; cursor: pointer; }}
+.alerts-btn:hover {{ border-color: var(--accent); }}
+.alerts-badge {{ position: absolute; inset-block-start: -0.45rem; inset-inline-end: -0.45rem; min-inline-size: 1.35rem; block-size: 1.35rem; padding: 0 0.32rem; border-radius: 999px; background: #cf222e; color: #ffffff; font-size: 0.72rem; font-weight: 800; display: inline-flex; align-items: center; justify-content: center; border: 2px solid var(--bg); line-height: 1; }}
+.alerts-badge[hidden] {{ display: none; }}
+.alerts-panel {{ position: absolute; inset-block-start: calc(100% + 0.5rem); inset-inline-end: 0; inline-size: min(440px, 92vw); max-block-size: 72vh; overflow: auto; z-index: 60; background: var(--surface); border: 1px solid var(--control-border); border-radius: 12px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28); padding: 0.9rem 1rem; }}
+.alerts-panel-head {{ display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; padding-bottom: 0.55rem; border-bottom: 1px solid var(--border); margin-bottom: 0.6rem; }}
+.alerts-panel-section {{ font-size: 0.76rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); margin: 0.75rem 0 0.4rem; font-weight: 700; }}
+.alerts-list {{ list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.45rem; }}
+.alert-item {{ padding: 0.55rem 0.65rem; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); }}
+.alert-unread {{ border-inline-start: 4px solid #cf222e; }}
+.alert-item-top {{ display: flex; align-items: center; gap: 0.45rem; flex-wrap: wrap; font-size: 0.85rem; }}
+.alert-item-sum {{ font-size: 0.81rem; color: var(--text); margin-top: 0.25rem; white-space: normal; word-break: break-word; }}
+.alert-item-ts {{ font-size: 0.74rem; color: var(--muted); margin-top: 0.2rem; }}
+.alert-empty {{ font-size: 0.82rem; color: var(--muted); font-style: italic; padding: 0.35rem 0; }}
+.toast-stack {{ position: fixed; inset-block-end: 1rem; inset-inline-end: 1rem; z-index: 80; display: flex; flex-direction: column; gap: 0.6rem; max-inline-size: min(380px, 92vw); pointer-events: none; }}
+.toast-card {{ position: relative; inset: auto; margin: 0; pointer-events: auto; background: var(--surface); color: var(--text); border: 1px solid #cf222e; border-inline-start: 5px solid #cf222e; border-radius: 10px; padding: 0.75rem 0.9rem; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.32); display: flex; flex-direction: column; gap: 0.35rem; }}
+.toast-head {{ display: flex; align-items: center; gap: 0.45rem; font-size: 0.86rem; }}
+.toast-close {{ margin-inline-start: auto; background: transparent; border: 1px solid var(--control-border); color: var(--text); border-radius: 6px; inline-size: 1.65rem; block-size: 1.65rem; cursor: pointer; font-weight: 700; line-height: 1; }}
+.toast-body {{ font-size: 0.82rem; color: var(--muted); word-break: break-word; }}
+.toast-link {{ font-size: 0.82rem; font-weight: 600; color: var(--accent); text-decoration: none; }}
+.toast-link:hover {{ text-decoration: underline; }}
+.sr-only {{ position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }}
+@media (prefers-reduced-motion: reduce) {{ * {{ transition: none !important; animation: none !important; }} }}
 .table-wrapper {{ overflow: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); content-visibility: auto; contain-intrinsic-size: auto 320px; }}
 table {{ width: 100%; border-collapse: separate; border-spacing: 0; font-size: 0.88rem; }}
 th, td {{ text-align: left; padding: 0.6rem 0.85rem; border-bottom: 1px solid var(--border); white-space: nowrap; }}
@@ -1034,7 +1590,23 @@ a:focus-visible, button:focus-visible, input:focus-visible, .table-wrapper:focus
     <h1>Sentinel-Monitor Fleet Dashboard</h1>
     <div class="meta">Updated <span id="fleet-generated-at">{generated_at}</span> | Sentinel-Monitor Hub v{version}</div>
   </div>
-  <div id="header-online" class="meta">{online}/{total} nodes online</div>
+  <div class="header-right">
+    <div id="header-online" class="meta">{online}/{total} nodes online</div>
+    <button id="fleet-alerts-btn" class="alerts-btn" type="button" aria-expanded="false" aria-controls="fleet-alerts-panel" aria-label="Fleet alerts" hidden>
+      <span>Alerts</span>
+      <span id="fleet-alerts-badge" class="alerts-badge" hidden>0</span>
+    </button>
+    <div id="fleet-alerts-panel" class="alerts-panel" role="region" aria-label="Fleet alert notifications" hidden>
+      <div class="alerts-panel-head">
+        <strong>Fleet Notifications</strong>
+        <button id="fleet-alerts-mark-read" class="ctrl-btn" type="button">Mark all read</button>
+      </div>
+      <div class="alerts-panel-section">New CVE / KEV / Outage Events</div>
+      <ul id="fleet-alerts-events" class="alerts-list"></ul>
+      <div class="alerts-panel-section">Active CISA KEV &amp; Urgent Issues</div>
+      <ul id="fleet-alerts-active" class="alerts-list"></ul>
+    </div>
+  </div>
 </header>
 <main id="main-content" tabindex="-1">
 <div class="kpi-grid">
@@ -1131,7 +1703,9 @@ a:focus-visible, button:focus-visible, input:focus-visible, .table-wrapper:focus
 
     html.push_str(
         "<tr id=\"fleet-empty-row\" hidden><td colspan=\"9\" class=\"empty-cell\">No servers match the active filter.</td></tr>\n\
-         </tbody></table></div></main></div>\n<script>",
+         </tbody></table></div></main></div>\n\
+         <div id=\"fleet-toast-region\" role=\"region\" aria-label=\"Notifications\" class=\"toast-stack\"></div>\n\
+         <div id=\"fleet-alert-live\" class=\"sr-only\" aria-live=\"polite\" aria-atomic=\"true\"></div>\n<script>",
     );
     html.push_str(FLEET_OVERVIEW_SCRIPT);
     html.push_str("</script>\n</body></html>");
@@ -1675,8 +2249,70 @@ mod tests {
         assert!(html.contains("id=\"fleet-empty-row\""));
         assert!(html.contains("id=\"fleet-refresh-now\""));
         assert!(html.contains("id=\"fleet-autorefresh-toggle\""));
+        assert!(html.contains("id=\"fleet-alerts-btn\""));
+        assert!(html.contains("id=\"fleet-alerts-badge\""));
+        assert!(html.contains("id=\"fleet-alerts-panel\""));
+        assert!(html.contains("id=\"fleet-toast-region\""));
         assert!(html.contains("visibilitychange"));
         assert!(html.contains("contentvisibilityautostatechange"));
+
+        // 3a. Push an updated report introducing a new CISA KEV and new CRITICAL CVE -> verify /api/v1/alerts
+        let mut updated_report = report.clone();
+        updated_report.reported_at = Utc::now().timestamp() + 2;
+        updated_report.kev_cves = 2;
+        updated_report.critical_cves = 2;
+        updated_report.top_cves.push(CveFinding {
+            cve_id: "CVE-2026-99999".to_string(),
+            package_name: "openssl".to_string(),
+            package_version: "3.0.1".to_string(),
+            ecosystem: "NVD/Runtime".to_string(),
+            severity: "CRITICAL".to_string(),
+            in_kev: true,
+            ai_watchlist_match: false,
+            summary: "New KEV vulnerability".to_string(),
+            first_seen_at: 2000,
+            last_seen_at: 2000,
+        });
+        updated_report.top_cves.push(CveFinding {
+            cve_id: "CVE-2026-88888".to_string(),
+            package_name: "php".to_string(),
+            package_version: "8.1.18".to_string(),
+            ecosystem: "NVD/Runtime".to_string(),
+            severity: "CRITICAL".to_string(),
+            in_kev: false,
+            ai_watchlist_match: false,
+            summary: "New Critical vulnerability".to_string(),
+            first_seen_at: 2000,
+            last_seen_at: 2000,
+        });
+        push_node_report(&client, &good_cfg, &updated_report)
+            .await
+            .expect("updated fleet push should succeed");
+
+        let alerts_resp: serde_json::Value = client
+            .get(format!("http://{addr}/api/v1/alerts"))
+            .header("Authorization", "Bearer hub-read-token")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let events = alerts_resp["events"].as_array().unwrap();
+        assert_eq!(
+            events.len(),
+            2,
+            "expected 1 new KEV + 1 new CRITICAL CVE event"
+        );
+        assert!(events
+            .iter()
+            .any(|e| e["category"] == "kev"
+                && e["summary"].as_str().unwrap().contains("CVE-2026-99999")));
+        assert!(events
+            .iter()
+            .any(|e| e["category"] == "cve"
+                && e["summary"].as_str().unwrap().contains("CVE-2026-88888")));
+        assert!(alerts_resp["latest_event_id"].as_i64().unwrap() >= 2);
 
         // 3b. Query per-node JSON and per-node full HTML detail report
         let node_json: serde_json::Value = client

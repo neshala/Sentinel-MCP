@@ -293,6 +293,20 @@ pub struct FleetNodeReport {
     pub databases: Vec<DatabaseCheckResult>,
 }
 
+/// Persisted fleet-level change or alert event generated on a central Hub (e.g. new KEV/CVE/EOL/outage).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FleetAlertEvent {
+    pub id: i64,
+    pub created_at: i64,
+    pub hostname: String,
+    /// One of `"critical"`, `"high"`, `"warning"`, `"info"`.
+    pub severity: String,
+    /// One of `"kev"`, `"cve"`, `"eol"`, `"endpoint"`, `"database"`, `"node"`.
+    pub category: String,
+    pub title: String,
+    pub summary: String,
+}
+
 impl FleetNodeReport {
     pub fn ram_usage_percent(&self) -> f64 {
         if self.ram_total_bytes == 0 {

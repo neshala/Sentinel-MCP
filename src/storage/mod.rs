@@ -11,7 +11,7 @@ use tracing::warn;
 
 use crate::models::{
     AlertRecord, CveFinding, DatabaseCheckResult, EndpointCheckResult, EolCheckResult,
-    FleetNodeReport, SystemSnapshot,
+    FleetAlertEvent, FleetNodeReport, SystemSnapshot,
 };
 
 const READ_POOL_SIZE: usize = 3;
@@ -864,28 +864,40 @@ impl Storage {
     /// telemetry) and bounds total tracked hosts to `MAX_FLEET_NODES`. Returns `Ok(false)` when
     /// a new unknown hostname cannot be admitted because the Hub node cap is full.
     pub fn upsert_fleet_node(&self, report: &FleetNodeReport) -> Result<bool, StorageError> {
+        let (admitted, _) = self.upsert_fleet_node_returning_prev(report)?;
+        Ok(admitted)
+    }
+
+    /// Upsert a `FleetNodeReport` atomically and return `(admitted, previous_report)` so the Hub
+    /// can detect newly introduced CVEs, CISA KEVs, EOL issues, or service outages without races.
+    ///
+    /// When an older/replayed timestamp is ignored by the monotonic `WHERE` clause, returns
+    /// `(true, None)` so duplicate/replayed reports never generate false alerts.
+    pub fn upsert_fleet_node_returning_prev(
+        &self,
+        report: &FleetNodeReport,
+    ) -> Result<(bool, Option<FleetNodeReport>), StorageError> {
         let tags_json = serde_json::to_string(&report.tags)?;
         let payload_json = serde_json::to_string(report)?;
         let mut conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
         let tx = conn.transaction()?;
 
-        let exists: bool = tx
+        let existing: Option<(i64, String)> = tx
             .query_row(
-                "SELECT 1 FROM fleet_nodes WHERE hostname = ?1",
+                "SELECT last_seen_at, payload_json FROM fleet_nodes WHERE hostname = ?1",
                 params![report.hostname],
-                |_| Ok(()),
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
             )
-            .optional()?
-            .is_some();
+            .optional()?;
 
-        if !exists {
+        if existing.is_none() {
             let count: i64 = tx.query_row("SELECT COUNT(*) FROM fleet_nodes", [], |r| r.get(0))?;
             if count as usize >= MAX_FLEET_NODES {
-                return Ok(false);
+                return Ok((false, None));
             }
         }
 
-        tx.execute(
+        let updated = tx.execute(
             r#"
             INSERT INTO fleet_nodes (hostname, last_seen_at, tags_json, payload_json)
             VALUES (?1, ?2, ?3, ?4)
@@ -898,7 +910,80 @@ impl Storage {
             params![report.hostname, report.reported_at, tags_json, payload_json],
         )?;
         tx.commit()?;
-        Ok(true)
+
+        if updated == 0 {
+            return Ok((true, None));
+        }
+
+        let prev = existing.and_then(|(_, raw)| serde_json::from_str::<FleetNodeReport>(&raw).ok());
+        Ok((true, prev))
+    }
+
+    /// Insert newly detected fleet alert events and cap the table to the latest 500 events.
+    pub fn insert_fleet_events(&self, events: &[FleetAlertEvent]) -> Result<usize, StorageError> {
+        if events.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                r#"
+                INSERT INTO fleet_events (created_at, hostname, severity, category, title, summary)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                "#,
+            )?;
+            for ev in events {
+                stmt.execute(params![
+                    ev.created_at,
+                    ev.hostname,
+                    ev.severity,
+                    ev.category,
+                    ev.title,
+                    ev.summary,
+                ])?;
+            }
+        }
+        tx.execute(
+            r#"
+            DELETE FROM fleet_events
+            WHERE id NOT IN (SELECT id FROM fleet_events ORDER BY id DESC LIMIT 500)
+            "#,
+            [],
+        )?;
+        tx.commit()?;
+        Ok(events.len())
+    }
+
+    /// Return the most recent `limit` fleet alert events ordered newest-first.
+    pub fn recent_fleet_events(&self, limit: usize) -> Result<Vec<FleetAlertEvent>, StorageError> {
+        let cap = limit.clamp(1, 200) as i64;
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(
+                r#"
+                SELECT id, created_at, hostname, severity, category, title, summary
+                FROM fleet_events
+                ORDER BY id DESC
+                LIMIT ?1
+                "#,
+            )?;
+            let rows = stmt.query_map(params![cap], |r| {
+                Ok(FleetAlertEvent {
+                    id: r.get(0)?,
+                    created_at: r.get(1)?,
+                    hostname: r.get(2)?,
+                    severity: r.get(3)?,
+                    category: r.get(4)?,
+                    title: r.get(5)?,
+                    summary: r.get(6)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
     }
 
     /// List all fleet nodes known to this Hub ordered by hostname.

@@ -126,4 +126,17 @@ CREATE TABLE IF NOT EXISTS fleet_nodes (
 
 CREATE INDEX IF NOT EXISTS idx_fleet_nodes_last_seen
     ON fleet_nodes (last_seen_at DESC);
+
+CREATE TABLE IF NOT EXISTS fleet_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at INTEGER NOT NULL,
+    hostname TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    category TEXT NOT NULL,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_fleet_events_created_at
+    ON fleet_events (created_at DESC, id DESC);
 "#;

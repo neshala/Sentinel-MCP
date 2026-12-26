@@ -179,7 +179,7 @@ import urllib.request
 TOKEN = os.environ["SENTINEL_HUB_TOKEN"]
 UPSTREAM = os.environ["SENTINEL_UPSTREAM"]
 PORT = int(os.environ["SENTINEL_WEB_PORT"])
-ALLOWED_EXACT = {"/", "/report", "/api/v1/nodes", "/healthz"}
+ALLOWED_EXACT = {"/", "/report", "/api/v1/nodes", "/api/v1/alerts", "/healthz"}
 ALLOWED_PREFIXES = ("/report/node/", "/api/v1/nodes/")
 
 def is_allowed_path(path: str) -> bool:
@@ -326,30 +326,39 @@ remote_agent_action() {
     if ssh -n "${SSH_OPTS[@]}" "$host" "
         set -e
         has_sd=0
-        systemctl --user status >/dev/null 2>&1 && [ -f \"\$HOME/.config/systemd/user/sentinel-monitor.service\" ] && has_sd=1 || true
+        linger=\$(loginctl show-user \"\$USER\" -p Linger 2>/dev/null || echo 'Linger=no')
+        if [ \"\$linger\" = 'Linger=yes' ] && systemctl --user status >/dev/null 2>&1 && [ -f \"\$HOME/.config/systemd/user/sentinel-monitor.service\" ]; then
+            has_sd=1
+        fi
+        stop_bg() {
+            pids=\$(ps -u \"\$USER\" -o pid=,args= | awk '/\/sentinel-monitor / && / run(\$| )/ && !/awk/ {print \$1}')
+            if [ -n \"\$pids\" ]; then
+                kill \$pids >/dev/null 2>&1 || true
+            fi
+        }
         case '$action' in
             start)
                 if [ \"\$has_sd\" -eq 1 ]; then
                     systemctl --user start sentinel-monitor
                 elif ! curl -fsS --max-time 2 http://127.0.0.1:8787/healthz >/dev/null 2>&1; then
                     mkdir -p \"\$HOME/.local/share/sentinel-monitor\"
-                    nohup \"\$HOME/.local/bin/sentinel-monitor\" run </dev/null >> \"\$HOME/.local/share/sentinel-monitor/sentinel.log\" 2>&1 &
+                    nohup \"\$HOME/.local/bin/sentinel-monitor\" --config \"\$HOME/.config/sentinel-monitor/config.toml\" run </dev/null >> \"\$HOME/.local/share/sentinel-monitor/sentinel.log\" 2>&1 &
                 fi
                 ;;
             stop)
                 if [ \"\$has_sd\" -eq 1 ]; then
                     systemctl --user stop sentinel-monitor || true
                 fi
-                pkill -u \"\$USER\" -f 'sentinel-monitor.*run' >/dev/null 2>&1 || true
+                stop_bg
                 ;;
             restart)
                 if [ \"\$has_sd\" -eq 1 ]; then
                     systemctl --user restart sentinel-monitor
                 else
-                    pkill -u \"\$USER\" -f 'sentinel-monitor.*run' >/dev/null 2>&1 || true
+                    stop_bg
                     sleep 1
                     mkdir -p \"\$HOME/.local/share/sentinel-monitor\"
-                    nohup \"\$HOME/.local/bin/sentinel-monitor\" run </dev/null >> \"\$HOME/.local/share/sentinel-monitor/sentinel.log\" 2>&1 &
+                    nohup \"\$HOME/.local/bin/sentinel-monitor\" --config \"\$HOME/.config/sentinel-monitor/config.toml\" run </dev/null >> \"\$HOME/.local/share/sentinel-monitor/sentinel.log\" 2>&1 &
                 fi
                 ;;
             upgrade)
@@ -357,10 +366,10 @@ remote_agent_action() {
                 if [ \"\$has_sd\" -eq 1 ]; then
                     systemctl --user restart sentinel-monitor
                 else
-                    pkill -u \"\$USER\" -f 'sentinel-monitor.*run' >/dev/null 2>&1 || true
+                    stop_bg
                     sleep 1
                     mkdir -p \"\$HOME/.local/share/sentinel-monitor\"
-                    nohup \"\$HOME/.local/bin/sentinel-monitor\" run </dev/null >> \"\$HOME/.local/share/sentinel-monitor/sentinel.log\" 2>&1 &
+                    nohup \"\$HOME/.local/bin/sentinel-monitor\" --config \"\$HOME/.config/sentinel-monitor/config.toml\" run </dev/null >> \"\$HOME/.local/share/sentinel-monitor/sentinel.log\" 2>&1 &
                 fi
                 ;;
         esac
@@ -439,6 +448,10 @@ EOF
             chmod 600 \"\$CFG_DIR/config.toml\"
         fi
         if systemctl --user status >/dev/null 2>&1; then
+            loginctl enable-linger \"\$USER\" >/dev/null 2>&1 || true
+        fi
+        linger=\$(loginctl show-user \"\$USER\" -p Linger 2>/dev/null || echo 'Linger=no')
+        if [ \"\$linger\" = 'Linger=yes' ] && systemctl --user status >/dev/null 2>&1; then
             mkdir -p \"\$HOME/.config/systemd/user\"
             if [ ! -f \"\$HOME/.config/systemd/user/sentinel-monitor.service\" ]; then
                 curl -fsSL \"https://raw.githubusercontent.com/neshala/sentinel-monitor/${ref}/deploy/sentinel-monitor.service\" -o \"\$HOME/.config/systemd/user/sentinel-monitor.service\"
@@ -446,12 +459,11 @@ EOF
             sed -i \"s|%h|\$HOME|g\" \"\$HOME/.config/systemd/user/sentinel-monitor.service\"
             systemctl --user daemon-reload
             systemctl --user enable --now sentinel-monitor
-            loginctl enable-linger \"\$USER\" >/dev/null 2>&1 || true
         else
             if ! curl -fsS --max-time 2 http://127.0.0.1:8787/healthz >/dev/null 2>&1; then
-                nohup \"\$HOME/.local/bin/sentinel-monitor\" run </dev/null >> \"\$DATA_DIR/sentinel.log\" 2>&1 &
+                nohup \"\$HOME/.local/bin/sentinel-monitor\" --config \"\$CFG_DIR/config.toml\" run </dev/null >> \"\$DATA_DIR/sentinel.log\" 2>&1 &
             fi
-            CRON_LINE=\"@reboot /bin/sh -c 'nohup \\\"\\\$HOME/.local/bin/sentinel-monitor\\\" run </dev/null >> \\\"\\\$HOME/.local/share/sentinel-monitor/sentinel.log\\\" 2>&1 &'\"
+            CRON_LINE=\"@reboot /bin/sh -c 'nohup \\\"\\\$HOME/.local/bin/sentinel-monitor\\\" --config \\\"\\\$HOME/.config/sentinel-monitor/config.toml\\\" run </dev/null >> \\\"\\\$HOME/.local/share/sentinel-monitor/sentinel.log\\\" 2>&1 &'\"
             (crontab -l 2>/dev/null | grep -v 'sentinel-monitor' || true; echo \"\$CRON_LINE\") | crontab -
         fi
         sleep 2

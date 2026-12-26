@@ -2,6 +2,15 @@
 
 All notable changes to Sentinel-Monitor are documented in this file.
 
+## [0.5.3] - 2026-12-26
+
+### Added
+- **Live Fleet Alert Notifications (`GET /api/v1/alerts`, Corner Red Badge, Drawer & Toasts):** Central Fleet Hub now diffs every incoming node report against the previous snapshot and persists new CISA KEVs, Critical/High CVEs, EOL transitions, and endpoint/database failures in SQLite (`fleet_events`). The Fleet Dashboard displays a top-right **Alerts** button with an unread red counter badge (and browser tab counter), a slide-down notifications drawer with **Mark all read** and active CISA KEV / stale-host summaries, and accessible bottom-right `popover="manual"` toast notifications for newly arriving events.
+
+### Improved
+- **Low-Thread Footprint on High-Core Servers:** Capped Tokio async worker threads to `4` (`#[tokio::main(worker_threads = 4)]`) so 40-192 core servers run with ~6-10 threads instead of 80-200 idle worker threads.
+- **Linger-Aware Persistence in `scripts/sentinel-fleet.sh`:** Automatically checks `Linger=yes` before using `systemd --user` and falls back to `nohup` + `crontab @reboot` when user lingering is disabled, plus forwards `/api/v1/alerts` in `sentinel-fleet.sh web`.
+
 ## [0.5.2] - 2026-12-26
 
 ### Added
