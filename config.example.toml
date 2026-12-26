@@ -69,6 +69,10 @@ scan_interval_hours = 6
 check_eol = true
 # Automatically probe common user-space runtimes (php, openssl, mariadb, mysql, nginx, node, python3, psql, docker, redis, httpd/apache2, lighttpd) without root.
 auto_detect_runtimes = true
+# Query NVD 2.0 CPE API for upstream runtime CVEs (works without an API key; catches CVEs on EOL distros and source builds).
+check_nvd = true
+# Optional NVD API key for higher rate limits (free at https://nvd.nist.gov/developers/request-an-api-key).
+# nvd_api_key = "your-nvd-api-key"
 # Warn when a release cycle reaches End-of-Life within this many days.
 eol_warn_days = 90
 # Optional project lockfiles to include in dependency CVE scans.

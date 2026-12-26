@@ -1,0 +1,558 @@
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use reqwest::Client;
+use serde::Deserialize;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+use tracing::warn;
+
+use crate::models::{CveFinding, InventoryPackage};
+
+pub const DEFAULT_NVD_BASE_URL: &str = "https://services.nvd.nist.gov";
+const MAX_CONCURRENT_NO_KEY: usize = 2;
+const MAX_CONCURRENT_WITH_KEY: usize = 5;
+const NVD_RESULTS_PER_PAGE: usize = 100;
+
+/// Target runtime mapped to its official NVD CPE 2.3 `(vendor, product)` tuple.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NvdRuntimeTarget {
+    pub runtime_name: String,
+    pub vendor: &'static str,
+    pub product: &'static str,
+    pub version: String,
+}
+
+impl NvdRuntimeTarget {
+    pub fn cpe_name(&self) -> String {
+        format!(
+            "cpe:2.3:a:{}:{}:{}:*:*:*:*:*:*:*",
+            self.vendor, self.product, self.version
+        )
+    }
+}
+
+/// Map a detected user-space runtime binary name to its official NVD CPE `(vendor, product)`.
+pub fn map_runtime_to_cpe(runtime_name: &str) -> Option<(&'static str, &'static str)> {
+    match runtime_name.trim().to_ascii_lowercase().as_str() {
+        "php" | "php-fpm" | "php-cli" => Some(("php", "php")),
+        "openssl" => Some(("openssl", "openssl")),
+        "httpd" | "apache2" | "apache" => Some(("apache", "http_server")),
+        "nginx" => Some(("f5", "nginx")),
+        "lighttpd" => Some(("lighttpd", "lighttpd")),
+        "mariadb" | "mariadbd" => Some(("mariadb", "mariadb")),
+        "mysql" | "mysqld" => Some(("oracle", "mysql")),
+        "psql" | "postgresql" | "postgres" => Some(("postgresql", "postgresql")),
+        "python" | "python3" => Some(("python", "python")),
+        "node" | "nodejs" => Some(("nodejs", "node.js")),
+        "redis" | "redis-server" | "redis-cli" => Some(("redis", "redis")),
+        "docker" | "dockerd" => Some(("docker", "docker")),
+        _ => None,
+    }
+}
+
+/// Extract clean numeric base version suitable for CPE matching (e.g. `8.1.18-1` -> `8.1.18`).
+fn normalize_cpe_version(version: &str) -> Option<String> {
+    let core = version
+        .trim()
+        .trim_start_matches('v')
+        .split(['-', '+', ' '])
+        .next()?
+        .trim();
+    if core.is_empty()
+        || !core.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')
+        || !core.contains('.')
+    {
+        return None;
+    }
+    Some(core.to_string())
+}
+
+/// Build the deduplicated list of NVD CPE targets from discovered `Runtime` packages.
+pub fn collect_nvd_targets(inventory: &[InventoryPackage]) -> Vec<NvdRuntimeTarget> {
+    let mut targets = Vec::new();
+    let mut seen = HashSet::new();
+
+    for pkg in inventory {
+        if pkg.ecosystem != "Runtime" {
+            continue;
+        }
+        let Some((vendor, product)) = map_runtime_to_cpe(&pkg.name) else {
+            continue;
+        };
+        let Some(version) = normalize_cpe_version(&pkg.version) else {
+            continue;
+        };
+        if seen.insert((vendor, product, version.clone())) {
+            targets.push(NvdRuntimeTarget {
+                runtime_name: pkg.name.clone(),
+                vendor,
+                product,
+                version,
+            });
+        }
+    }
+
+    targets
+}
+
+#[derive(Deserialize)]
+struct NvdResponse {
+    #[serde(default)]
+    vulnerabilities: Vec<NvdVulnerabilityWrapper>,
+}
+
+#[derive(Deserialize)]
+struct NvdVulnerabilityWrapper {
+    cve: NvdCveItem,
+}
+
+#[derive(Deserialize)]
+struct NvdCveItem {
+    id: String,
+    #[serde(default, rename = "vulnStatus")]
+    vuln_status: Option<String>,
+    #[serde(default)]
+    descriptions: Vec<NvdDescription>,
+    #[serde(default)]
+    metrics: NvdMetrics,
+}
+
+#[derive(Deserialize)]
+struct NvdDescription {
+    lang: String,
+    value: String,
+}
+
+#[derive(Default, Deserialize)]
+struct NvdMetrics {
+    #[serde(default, rename = "cvssMetricV40")]
+    cvss_v40: Vec<NvdCvssMetric>,
+    #[serde(default, rename = "cvssMetricV31")]
+    cvss_v31: Vec<NvdCvssMetric>,
+    #[serde(default, rename = "cvssMetricV30")]
+    cvss_v30: Vec<NvdCvssMetric>,
+}
+
+#[derive(Deserialize)]
+struct NvdCvssMetric {
+    #[serde(rename = "cvssData")]
+    cvss_data: NvdCvssData,
+}
+
+#[derive(Deserialize)]
+struct NvdCvssData {
+    #[serde(default, rename = "baseSeverity")]
+    base_severity: Option<String>,
+    #[serde(default, rename = "baseScore")]
+    base_score: Option<f32>,
+}
+
+/// Query the NVD 2.0 CVE API by CPE for all discovered user-space runtimes.
+///
+/// Fails softly per runtime so NVD rate limits or offline hosts never fail a security scan.
+/// Includes `CRITICAL`, `HIGH`, and `MEDIUM` CVSS v3/v4 findings (plus any CISA KEV match)
+/// while filtering out rejected, disputed, and ancient CVSS v2-only wildcard records.
+pub async fn query_nvd_runtimes(
+    client: &Client,
+    base_url: &str,
+    api_key: Option<&str>,
+    inventory: &[InventoryPackage],
+    kev_ids: &HashSet<String>,
+    watchlist_keywords: &[String],
+    now_secs: i64,
+) -> Vec<CveFinding> {
+    let targets = collect_nvd_targets(inventory);
+    if targets.is_empty() {
+        return Vec::new();
+    }
+
+    let base = base_url.trim_end_matches('/').to_string();
+    let api_key_owned = api_key
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(ToOwned::to_owned);
+    let max_conc = if api_key_owned.is_some() {
+        MAX_CONCURRENT_WITH_KEY
+    } else {
+        MAX_CONCURRENT_NO_KEY
+    };
+
+    let normalized_keywords: Arc<Vec<String>> = Arc::new(
+        watchlist_keywords
+            .iter()
+            .map(|k| k.trim().to_ascii_lowercase())
+            .filter(|k| !k.is_empty())
+            .collect(),
+    );
+    let kev_arc = Arc::new(kev_ids.clone());
+    let sem = Arc::new(Semaphore::new(max_conc));
+    let mut join_set = JoinSet::new();
+
+    for (idx, target) in targets.into_iter().enumerate() {
+        let client = client.clone();
+        let base = base.clone();
+        let api_key = api_key_owned.clone();
+        let kev = kev_arc.clone();
+        let keywords = normalized_keywords.clone();
+        let sem = sem.clone();
+
+        join_set.spawn(async move {
+            // Gently stagger unauthenticated requests to stay well inside NVD's burst limit.
+            if api_key.is_none() && idx > 0 {
+                tokio::time::sleep(Duration::from_millis((idx as u64).min(6) * 250)).await;
+            }
+            let _permit = sem.acquire_owned().await.ok();
+            fetch_nvd_for_target(
+                &client,
+                &base,
+                api_key.as_deref(),
+                &target,
+                &kev,
+                &keywords,
+                now_secs,
+            )
+            .await
+        });
+    }
+
+    let mut all_findings = Vec::new();
+    let mut seen = HashSet::new();
+    while let Some(res) = join_set.join_next().await {
+        if let Ok(items) = res {
+            for f in items {
+                let key = (
+                    f.cve_id.clone(),
+                    f.package_name.clone(),
+                    f.package_version.clone(),
+                );
+                if seen.insert(key) {
+                    all_findings.push(f);
+                }
+            }
+        }
+    }
+
+    all_findings
+}
+
+async fn fetch_nvd_for_target(
+    client: &Client,
+    base_url: &str,
+    api_key: Option<&str>,
+    target: &NvdRuntimeTarget,
+    kev_ids: &HashSet<String>,
+    normalized_keywords: &[String],
+    now_secs: i64,
+) -> Vec<CveFinding> {
+    let url = format!("{base_url}/rest/json/cves/2.0");
+    let cpe = target.cpe_name();
+
+    for attempt in 0..2 {
+        let mut req = client
+            .get(&url)
+            .query(&[
+                ("cpeName", cpe.as_str()),
+                ("isVulnerable", ""),
+                ("resultsPerPage", &NVD_RESULTS_PER_PAGE.to_string()),
+            ])
+            .timeout(Duration::from_secs(15));
+
+        if let Some(key) = api_key {
+            req = req.header("apiKey", key);
+        }
+
+        match req.send().await {
+            Ok(resp) if resp.status().is_success() => match resp.json::<NvdResponse>().await {
+                Ok(parsed) => {
+                    return parse_nvd_response(
+                        parsed,
+                        target,
+                        kev_ids,
+                        normalized_keywords,
+                        now_secs,
+                    );
+                }
+                Err(err) => {
+                    warn!(runtime = %target.runtime_name, error = %err, "failed to decode NVD 2.0 response");
+                    return Vec::new();
+                }
+            },
+            Ok(resp)
+                if (resp.status().as_u16() == 429 || resp.status().is_server_error())
+                    && attempt == 0 =>
+            {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                continue;
+            }
+            Ok(resp) => {
+                warn!(
+                    runtime = %target.runtime_name,
+                    status = %resp.status(),
+                    "NVD 2.0 API returned non-200 status"
+                );
+                return Vec::new();
+            }
+            Err(err) => {
+                warn!(
+                    runtime = %target.runtime_name,
+                    error = %err.without_url(),
+                    "failed to reach NVD 2.0 API"
+                );
+                return Vec::new();
+            }
+        }
+    }
+
+    Vec::new()
+}
+
+fn parse_nvd_response(
+    parsed: NvdResponse,
+    target: &NvdRuntimeTarget,
+    kev_ids: &HashSet<String>,
+    normalized_keywords: &[String],
+    now_secs: i64,
+) -> Vec<CveFinding> {
+    let mut findings = Vec::new();
+
+    for wrapper in parsed.vulnerabilities {
+        let cve = wrapper.cve;
+        if let Some(ref status) = cve.vuln_status {
+            if status.eq_ignore_ascii_case("Rejected") || status.eq_ignore_ascii_case("Disputed") {
+                continue;
+            }
+        }
+
+        let cve_id = cve.id.trim().to_ascii_uppercase();
+        if cve_id.is_empty() {
+            continue;
+        }
+        let in_kev = kev_ids.contains(&cve_id);
+
+        let severity = extract_nvd_severity(&cve.metrics);
+        // Keep CVSS v3/v4 CRITICAL, HIGH, MEDIUM findings (or any CISA KEV match).
+        // This filters out ancient CVSS v2-only wildcard records with no modern severity.
+        let keep = in_kev || matches!(severity.as_str(), "CRITICAL" | "HIGH" | "MEDIUM");
+        if !keep {
+            continue;
+        }
+
+        let raw_desc = cve
+            .descriptions
+            .iter()
+            .find(|d| d.lang.eq_ignore_ascii_case("en"))
+            .or_else(|| cve.descriptions.first())
+            .map(|d| d.value.as_str())
+            .unwrap_or("Upstream runtime vulnerability reported by NVD");
+
+        let summary = truncate_summary(raw_desc, 280);
+        let haystack = format!(
+            "{} {} {} {}",
+            cve_id, target.runtime_name, target.product, summary
+        )
+        .to_ascii_lowercase();
+        let ai_watchlist_match = normalized_keywords
+            .iter()
+            .any(|kw| haystack.contains(kw.as_str()));
+
+        findings.push(CveFinding {
+            cve_id,
+            package_name: target.runtime_name.clone(),
+            package_version: target.version.clone(),
+            ecosystem: "NVD/Runtime".to_string(),
+            severity,
+            in_kev,
+            ai_watchlist_match,
+            summary,
+            first_seen_at: now_secs,
+            last_seen_at: now_secs,
+        });
+    }
+
+    findings
+}
+
+fn extract_nvd_severity(metrics: &NvdMetrics) -> String {
+    let first = metrics
+        .cvss_v40
+        .first()
+        .or_else(|| metrics.cvss_v31.first())
+        .or_else(|| metrics.cvss_v30.first());
+
+    let Some(metric) = first else {
+        return "UNKNOWN".to_string();
+    };
+
+    if let Some(ref sev) = metric.cvss_data.base_severity {
+        match sev.trim().to_ascii_uppercase().as_str() {
+            "CRITICAL" => return "CRITICAL".to_string(),
+            "HIGH" => return "HIGH".to_string(),
+            "MEDIUM" | "MODERATE" => return "MEDIUM".to_string(),
+            "LOW" => return "LOW".to_string(),
+            _ => {}
+        }
+    }
+
+    if let Some(score) = metric.cvss_data.base_score {
+        if score >= 9.0 {
+            return "CRITICAL".to_string();
+        } else if score >= 7.0 {
+            return "HIGH".to_string();
+        } else if score >= 4.0 {
+            return "MEDIUM".to_string();
+        } else if score > 0.0 {
+            return "LOW".to_string();
+        }
+    }
+
+    "UNKNOWN".to_string()
+}
+
+fn truncate_summary(input: &str, max_chars: usize) -> String {
+    let collapsed: String = input.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        collapsed
+    } else {
+        let prefix: String = collapsed
+            .chars()
+            .take(max_chars.saturating_sub(3))
+            .collect();
+        format!("{prefix}...")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{routing::get, Json, Router};
+    use serde_json::json;
+
+    #[test]
+    fn maps_runtimes_to_official_cpe_names() {
+        let inv = vec![
+            InventoryPackage {
+                name: "php".to_string(),
+                version: "8.1.18".to_string(),
+                ecosystem: "Runtime".to_string(),
+                source: "php -v".to_string(),
+            },
+            InventoryPackage {
+                name: "httpd".to_string(),
+                version: "2.4.55".to_string(),
+                ecosystem: "Runtime".to_string(),
+                source: "httpd -v".to_string(),
+            },
+            InventoryPackage {
+                name: "openssl".to_string(),
+                version: "3.0.5".to_string(),
+                ecosystem: "Runtime".to_string(),
+                source: "openssl version".to_string(),
+            },
+        ];
+
+        let targets = collect_nvd_targets(&inv);
+        assert_eq!(targets.len(), 3);
+        assert_eq!(
+            targets[0].cpe_name(),
+            "cpe:2.3:a:php:php:8.1.18:*:*:*:*:*:*:*"
+        );
+        assert_eq!(
+            targets[1].cpe_name(),
+            "cpe:2.3:a:apache:http_server:2.4.55:*:*:*:*:*:*:*"
+        );
+        assert_eq!(
+            targets[2].cpe_name(),
+            "cpe:2.3:a:openssl:openssl:3.0.5:*:*:*:*:*:*:*"
+        );
+    }
+
+    #[tokio::test]
+    async fn queries_nvd_filters_rejected_and_tags_kev_and_critical_cves() {
+        let app = Router::new().route(
+            "/rest/json/cves/2.0",
+            get(|| async {
+                Json(json!({
+                    "totalResults": 3,
+                    "vulnerabilities": [
+                        {
+                            "cve": {
+                                "id": "CVE-2024-4577",
+                                "vulnStatus": "Analyzed",
+                                "descriptions": [
+                                    {"lang": "en", "value": "Critical PHP CGI argument injection affecting MCP gateway"}
+                                ],
+                                "metrics": {
+                                    "cvssMetricV31": [
+                                        {"cvssData": {"baseSeverity": "CRITICAL", "baseScore": 9.8}}
+                                    ]
+                                }
+                            }
+                        },
+                        {
+                            "cve": {
+                                "id": "CVE-2007-3205",
+                                "vulnStatus": "Modified",
+                                "descriptions": [
+                                    {"lang": "en", "value": "Legacy CVSS v2-only issue"}
+                                ],
+                                "metrics": {}
+                            }
+                        },
+                        {
+                            "cve": {
+                                "id": "CVE-2024-0000",
+                                "vulnStatus": "Rejected",
+                                "descriptions": [
+                                    {"lang": "en", "value": "Rejected CVE"}
+                                ],
+                                "metrics": {
+                                    "cvssMetricV31": [
+                                        {"cvssData": {"baseSeverity": "CRITICAL", "baseScore": 9.8}}
+                                    ]
+                                }
+                            }
+                        }
+                    ]
+                }))
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let inv = vec![InventoryPackage {
+            name: "php".to_string(),
+            version: "8.1.18".to_string(),
+            ecosystem: "Runtime".to_string(),
+            source: "php -v".to_string(),
+        }];
+        let mut kev = HashSet::new();
+        kev.insert("CVE-2024-4577".to_string());
+
+        let client = Client::new();
+        let findings = query_nvd_runtimes(
+            &client,
+            &format!("http://{addr}"),
+            None,
+            &inv,
+            &kev,
+            &["mcp".to_string()],
+            1_700_000_000,
+        )
+        .await;
+
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].cve_id, "CVE-2024-4577");
+        assert_eq!(findings[0].severity, "CRITICAL");
+        assert_eq!(findings[0].ecosystem, "NVD/Runtime");
+        assert!(findings[0].in_kev);
+        assert!(findings[0].ai_watchlist_match);
+
+        server.abort();
+    }
+}

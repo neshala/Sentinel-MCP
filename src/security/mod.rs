@@ -2,6 +2,7 @@ pub mod dnf;
 pub mod eol;
 pub mod inventory;
 pub mod kev;
+pub mod nvd;
 pub mod osv;
 
 use std::path::Path;
@@ -53,6 +54,7 @@ pub struct SecurityScanner {
     osv_base_url: String,
     kev_url: String,
     eol_base_url: String,
+    nvd_base_url: String,
     last_on_demand: Arc<Mutex<Option<Instant>>>,
 }
 
@@ -68,6 +70,7 @@ impl SecurityScanner {
             osv_base_url: osv::DEFAULT_OSV_BASE_URL.to_string(),
             kev_url: kev::DEFAULT_CISA_KEV_URL.to_string(),
             eol_base_url: eol::DEFAULT_ENDOFLIFE_BASE_URL.to_string(),
+            nvd_base_url: nvd::DEFAULT_NVD_BASE_URL.to_string(),
             last_on_demand: Arc::new(Mutex::new(None)),
         })
     }
@@ -124,14 +127,14 @@ impl SecurityScanner {
             }
         }
 
-        // Stage 2: Overlap OSV.dev batch + hydration with endoflife.date lifecycle checks.
+        // Stage 2: Overlap OSV.dev batch + NVD 2.0 runtime CPE queries + endoflife.date checks.
         let eol_targets = if self.config.security.check_eol {
             eol::collect_eol_targets(&inv, Path::new("/etc/os-release"))
         } else {
             Vec::new()
         };
 
-        let (osv_result, eol_results) = tokio::join!(
+        let (osv_result, nvd_findings, eol_results) = tokio::join!(
             osv::query_osv_batch(
                 &self.client,
                 &self.osv_base_url,
@@ -140,6 +143,22 @@ impl SecurityScanner {
                 &self.config.security.watchlist_keywords,
                 now_secs,
             ),
+            async {
+                if self.config.security.check_nvd {
+                    nvd::query_nvd_runtimes(
+                        &self.client,
+                        &self.nvd_base_url,
+                        self.config.security.nvd_api_key.as_deref(),
+                        &inv,
+                        &kev_ids,
+                        &self.config.security.watchlist_keywords,
+                        now_secs,
+                    )
+                    .await
+                } else {
+                    Vec::new()
+                }
+            },
             async {
                 if eol_targets.is_empty() {
                     Vec::new()
@@ -158,6 +177,7 @@ impl SecurityScanner {
         );
 
         let mut findings = osv_result.map_err(SecurityScanError::ScanFailed)?;
+        findings.extend(nvd_findings);
         findings.extend(dnf_findings);
 
         // Persist CVE and EOL caches off the Tokio worker pool.

@@ -96,8 +96,12 @@ pub async fn collect_inventory(cfg: &SecurityConfig) -> Vec<InventoryPackage> {
         });
     }
 
+    let mut seen_runtimes: HashSet<String> = HashSet::new();
     while let Some(res) = join_set.join_next().await {
         if let Ok(Some(pkg)) = res {
+            if pkg.ecosystem == "Runtime" && !seen_runtimes.insert(pkg.name.clone()) {
+                continue;
+            }
             if seen.insert((pkg.ecosystem.clone(), pkg.name.clone(), pkg.version.clone())) {
                 items.push(pkg);
             }
@@ -369,19 +373,67 @@ async fn inspect_runtime_command(cmd_line: &str) -> Option<InventoryPackage> {
     .ok()?
     .ok()?;
 
-    let combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let version = extract_version_token(&combined)?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let (name, version) = parse_runtime_output(bin_base, &stdout, &stderr)?;
 
     Some(InventoryPackage {
-        name: bin_base.to_string(),
+        name,
         version,
         ecosystem: "Runtime".to_string(),
         source: cmd_line.to_string(),
     })
+}
+
+/// Extract normalized `(runtime_name, version)` from a runtime command's stdout/stderr.
+///
+/// Prefers stdout over stderr so PHP extension warnings on stderr do not interfere,
+/// while still supporting tools like `nginx -v` / `httpd -v` that print to stderr.
+/// Also handles MariaDB's `Ver 15.1 Distrib 10.6.12-MariaDB` output properly.
+pub fn parse_runtime_output(
+    bin_base: &str,
+    stdout: &str,
+    stderr: &str,
+) -> Option<(String, String)> {
+    let primary = if !stdout.trim().is_empty() {
+        stdout
+    } else {
+        stderr
+    };
+    let combined_fallback = if primary.is_empty() {
+        ""
+    } else if std::ptr::eq(primary, stdout) {
+        stderr
+    } else {
+        stdout
+    };
+
+    for text in [primary, combined_fallback] {
+        if text.trim().is_empty() {
+            continue;
+        }
+        // Handle MariaDB client output: `Ver 15.1 Distrib 10.6.12-MariaDB, ...`
+        if let Some(idx) = text.find("Distrib ") {
+            let after = &text[idx + "Distrib ".len()..];
+            if let Some(ver) = extract_version_token(after) {
+                let clean_ver = ver
+                    .split_once('-')
+                    .map(|(v, _)| v.to_string())
+                    .unwrap_or(ver);
+                let name = if text.to_ascii_lowercase().contains("mariadb") {
+                    "mariadb".to_string()
+                } else {
+                    bin_base.to_string()
+                };
+                return Some((name, clean_ver));
+            }
+        }
+        if let Some(ver) = extract_version_token(text) {
+            return Some((bin_base.to_string(), ver));
+        }
+    }
+
+    None
 }
 
 pub fn extract_version_token(output: &str) -> Option<String> {
@@ -476,6 +528,26 @@ version = "3.17.0"
         assert_eq!(
             extract_version_token("v22.11.0"),
             Some("22.11.0".to_string())
+        );
+
+        // MariaDB Distrib format must extract 10.6.12 (not client protocol 15.1) and normalize name
+        assert_eq!(
+            parse_runtime_output(
+                "mysql",
+                "mysql  Ver 15.1 Distrib 10.6.12-MariaDB, for Linux (x86_64) using EditLine wrapper\n",
+                ""
+            ),
+            Some(("mariadb".to_string(), "10.6.12".to_string()))
+        );
+
+        // PHP stderr warning must not prevent stdout version extraction
+        assert_eq!(
+            parse_runtime_output(
+                "php",
+                "PHP 8.5.14 (cli) (built: Dec 1 2026)\n",
+                "PHP Warning: Failed loading Zend extension 'opcache' in Unknown on line 0\n"
+            ),
+            Some(("php".to_string(), "8.5.14".to_string()))
         );
     }
 }

@@ -7,57 +7,73 @@ use tokio::time::timeout;
 use crate::models::CveFinding;
 
 /// Run non-root `dnf advisory list` (Fedora / EL9+) or `dnf`/`yum updateinfo list security`
-/// (EL7 / EL8 / CentOS / AlmaLinux / Rocky) and parse pending security advisories.
+/// (EL7 / EL8 / Fedora 37 / CentOS / AlmaLinux / Rocky) and parse pending security advisories.
+///
+/// Prefers cached metadata (`-C`) first so EOL distributions or slow mirrors return in ~1s
+/// instead of stalling on repo metadata refreshes, falling back to an online query only if
+/// no local cache exists.
 pub async fn collect_dnf_security_advisories(
     ecosystem: &str,
     kev_ids: &HashSet<String>,
     watchlist_keywords: &[String],
     now_secs: i64,
 ) -> Vec<CveFinding> {
-    // 1. Try dnf5 `dnf advisory list --updates --security --quiet`
-    if let Some(stdout) = run_advisory_cmd(
-        "dnf",
-        &["advisory", "list", "--updates", "--security", "--quiet"],
-    )
-    .await
-    {
-        let parsed =
-            parse_dnf_advisory_output(&stdout, ecosystem, kev_ids, watchlist_keywords, now_secs);
-        if !parsed.is_empty() {
-            return parsed;
-        }
-    }
+    let attempts: &[(&str, &[&str], u64)] = &[
+        (
+            "dnf",
+            &[
+                "-C",
+                "advisory",
+                "list",
+                "--updates",
+                "--security",
+                "--quiet",
+            ],
+            10,
+        ),
+        (
+            "dnf",
+            &["-C", "updateinfo", "list", "security", "--quiet"],
+            10,
+        ),
+        (
+            "yum",
+            &["-C", "updateinfo", "list", "security", "--quiet"],
+            10,
+        ),
+        (
+            "dnf",
+            &["advisory", "list", "--updates", "--security", "--quiet"],
+            25,
+        ),
+        ("dnf", &["updateinfo", "list", "security", "--quiet"], 25),
+        ("yum", &["updateinfo", "list", "security", "--quiet"], 25),
+    ];
 
-    // 2. Fallback for dnf4 / EL8 / EL9: `dnf updateinfo list security --quiet`
-    if let Some(stdout) =
-        run_advisory_cmd("dnf", &["updateinfo", "list", "security", "--quiet"]).await
-    {
-        let parsed =
-            parse_dnf_advisory_output(&stdout, ecosystem, kev_ids, watchlist_keywords, now_secs);
-        if !parsed.is_empty() {
-            return parsed;
+    for (bin, args, timeout_secs) in attempts {
+        if let Some(stdout) = run_advisory_cmd(bin, args, *timeout_secs).await {
+            let parsed = parse_dnf_advisory_output(
+                &stdout,
+                ecosystem,
+                kev_ids,
+                watchlist_keywords,
+                now_secs,
+            );
+            if !parsed.is_empty() {
+                return parsed;
+            }
+            if !args.contains(&"-C") {
+                return Vec::new();
+            }
         }
-    }
-
-    // 3. Fallback for EL7 / CentOS 7: `yum updateinfo list security --quiet`
-    if let Some(stdout) =
-        run_advisory_cmd("yum", &["updateinfo", "list", "security", "--quiet"]).await
-    {
-        return parse_dnf_advisory_output(
-            &stdout,
-            ecosystem,
-            kev_ids,
-            watchlist_keywords,
-            now_secs,
-        );
     }
 
     Vec::new()
 }
 
-async fn run_advisory_cmd(bin: &str, args: &[&str]) -> Option<String> {
+async fn run_advisory_cmd(bin: &str, args: &[&str], timeout_secs: u64) -> Option<String> {
     let output = timeout(
-        Duration::from_secs(25),
+        Duration::from_secs(timeout_secs),
         Command::new(bin).args(args).output(),
     )
     .await

@@ -431,6 +431,8 @@ pub struct SecurityConfig {
     pub check_eol: bool,
     pub eol_warn_days: u64,
     pub auto_detect_runtimes: bool,
+    pub check_nvd: bool,
+    pub nvd_api_key: Option<String>,
     pub lockfile_paths: Vec<PathBuf>,
     pub extra_runtime_commands: Vec<String>,
     pub watchlist_keywords: Vec<String>,
@@ -443,6 +445,8 @@ impl Default for SecurityConfig {
             check_eol: true,
             eol_warn_days: 90,
             auto_detect_runtimes: true,
+            check_nvd: true,
+            nvd_api_key: None,
             lockfile_paths: Vec::new(),
             extra_runtime_commands: Vec::new(),
             watchlist_keywords: vec![

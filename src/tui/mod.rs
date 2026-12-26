@@ -431,7 +431,7 @@ pub async fn run_tui(config: Config, storage: Storage, refresh_secs: u64) -> Res
     if app.cve_findings.is_empty() && app.eol_findings.is_empty() {
         app.scan_in_progress = true;
         app.status_message =
-            "Running initial security & EOL scan (OSV, CISA KEV, DNF/YUM, endoflife.date)..."
+            "Running initial security & EOL scan (NVD, OSV, CISA KEV, DNF/YUM, endoflife.date)..."
                 .to_string();
         let scanner_clone = scanner.clone();
         let tx_clone = tx.clone();
