@@ -28,19 +28,20 @@ use sentinel_monitor::tui;
 async fn main() -> Result<()> {
     init_tracing();
     let cli = Cli::parse();
+    let config_path = cli.resolve_config_path();
 
     match cli.command {
-        Command::CheckConfig => cmd_check_config(&cli.config),
-        Command::Status { json } => cmd_status(&cli.config, json).await,
-        Command::Run => cmd_run(&cli.config).await,
-        Command::Mcp => cmd_mcp_stdio(&cli.config).await,
-        Command::Scan { json } => cmd_scan(&cli.config, json).await,
+        Command::CheckConfig => cmd_check_config(&config_path),
+        Command::Status { json } => cmd_status(&config_path, json).await,
+        Command::Run => cmd_run(&config_path).await,
+        Command::Mcp => cmd_mcp_stdio(&config_path).await,
+        Command::Scan { json } => cmd_scan(&config_path, json).await,
         Command::Report {
             output,
             format,
             refresh_scan,
-        } => cmd_report(&cli.config, output.as_deref(), &format, refresh_scan).await,
-        Command::Tui { refresh_secs } => cmd_tui(&cli.config, refresh_secs).await,
+        } => cmd_report(&config_path, output.as_deref(), &format, refresh_scan).await,
+        Command::Tui { refresh_secs } => cmd_tui(&config_path, refresh_secs).await,
     }
 }
 
@@ -149,7 +150,14 @@ async fn cmd_mcp_stdio(path: &Path) -> Result<()> {
     let server = SentinelMcpServer::new(cfg, storage, scanner);
 
     info!("starting sentinel-monitor read-only MCP server on stdio");
-    mcp::serve_stdio(server).await
+    tokio::select! {
+        _ = shutdown_signal() => {
+            info!("received shutdown signal, exiting stdio MCP server cleanly");
+            // Exit immediately so Tokio runtime drop does not block on stdin's blocking read thread.
+            std::process::exit(0);
+        }
+        res = mcp::serve_stdio(server) => res,
+    }
 }
 
 async fn cmd_scan(path: &Path, json: bool) -> Result<()> {
@@ -483,6 +491,8 @@ async fn cmd_run(path: &Path) -> Result<()> {
         "sentinel-monitor daemon started"
     );
 
+    let used_stdio = cfg.mcp.enabled && cfg.mcp.transport == McpTransport::Stdio;
+
     if cfg.mcp.enabled {
         let mcp_server = SentinelMcpServer::new(cfg.clone(), storage.clone(), scanner);
         match cfg.mcp.transport {
@@ -514,7 +524,7 @@ async fn cmd_run(path: &Path) -> Result<()> {
                 shutdown_signal().await;
                 info!("received shutdown signal, stopping services cleanly");
                 ct.cancel();
-                let _ = http_task.await;
+                let _ = tokio::time::timeout(Duration::from_secs(3), http_task).await;
             }
         }
     } else {
@@ -523,8 +533,17 @@ async fn cmd_run(path: &Path) -> Result<()> {
     }
 
     ct.cancel();
-    let _ = collector_task.await;
-    let _ = scanner_task.await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+        let _ = collector_task.await;
+        let _ = scanner_task.await;
+    })
+    .await;
+
+    if used_stdio {
+        // `tokio::io::stdin()` uses an uninterruptible blocking read thread; exit cleanly now
+        // that all background collector/scanner tasks have already been stopped.
+        std::process::exit(0);
+    }
 
     Ok(())
 }

@@ -9,18 +9,45 @@ use clap::{Parser, Subcommand};
     about = "Lightweight, non-root Linux server monitor and security triage daemon"
 )]
 pub struct Cli {
-    /// Path to configuration file (TOML)
-    #[arg(
-        short,
-        long,
-        global = true,
-        env = "SENTINEL_CONFIG",
-        default_value = "config.toml"
-    )]
-    pub config: PathBuf,
+    /// Path to configuration file (TOML). Defaults to ./config.toml or ~/.config/sentinel-monitor/config.toml.
+    #[arg(short, long, global = true, env = "SENTINEL_CONFIG")]
+    pub config: Option<PathBuf>,
 
     #[command(subcommand)]
     pub command: Command,
+}
+
+impl Cli {
+    /// Resolve the configuration file path: explicit `--config` / `SENTINEL_CONFIG`,
+    /// otherwise `./config.toml` if present, otherwise `$XDG_CONFIG_HOME/sentinel-monitor/config.toml`
+    /// or `$HOME/.config/sentinel-monitor/config.toml`.
+    pub fn resolve_config_path(&self) -> PathBuf {
+        if let Some(ref explicit) = self.config {
+            return explicit.clone();
+        }
+        let local = PathBuf::from("config.toml");
+        if local.exists() {
+            return local;
+        }
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+            let candidate = PathBuf::from(xdg)
+                .join("sentinel-monitor")
+                .join("config.toml");
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            let candidate = PathBuf::from(home)
+                .join(".config")
+                .join("sentinel-monitor")
+                .join("config.toml");
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+        local
+    }
 }
 
 #[derive(Debug, Subcommand)]
