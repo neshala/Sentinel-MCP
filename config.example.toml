@@ -2,8 +2,8 @@
 # Copy this file to config.toml and adjust values for your server.
 
 [server]
-# Optional hostname override. When omitted, the system hostname is detected automatically.
-hostname = "prod-web-01"
+# Optional hostname override. Leave commented out to detect the OS hostname automatically.
+# hostname = "prod-web-01"
 # Metric and endpoint polling interval in seconds.
 poll_interval_secs = 30
 # Path to the local SQLite database file.
@@ -67,6 +67,8 @@ error_regex = "(?i)(error|critical|fatal|oom|5\\d\\d)"
 scan_interval_hours = 6
 # Check installed OS distribution and runtimes against endoflife.date for EOL/outdated versions.
 check_eol = true
+# Automatically probe common user-space runtimes (php, openssl, mariadb, mysql, nginx, node, python3, psql, docker, redis, httpd/apache2, lighttpd) without root.
+auto_detect_runtimes = true
 # Warn when a release cycle reaches End-of-Life within this many days.
 eol_warn_days = 90
 # Optional project lockfiles to include in dependency CVE scans.

@@ -19,12 +19,23 @@
 ### Quick Install (Non-Root Linux, SHA-256 Verified, No `sudo`)
 
 ```bash
-# Prebuilt static musl binary (Linux x86_64 / aarch64, no Rust required)
 curl -fsSL https://raw.githubusercontent.com/neshala/sentinel-monitor/main/scripts/install.sh | sh
+```
 
-# Or install directly from crates.io (Rust users)
+Quick start right after install:
+
+```bash
+sentinel-monitor tui                              # interactive SSH dashboard (auto-scans CVEs & EOL)
+sentinel-monitor status                           # instant CPU, RAM, disk, and non-root port check
+sentinel-monitor scan                             # on-demand CVE, CISA KEV, DNF/YUM & EOL scan
+sentinel-monitor report -o report.html            # generate a standalone HTML security report
+```
+
+Or install from crates.io (Rust users):
+
+```bash
 cargo install sentinel-monitor
-# Fast prebuilt binary via cargo-binstall:
+# Or fast prebuilt binary via cargo-binstall:
 cargo binstall sentinel-monitor
 ```
 
