@@ -9,6 +9,13 @@ use crate::report::{advisory_reference_url, escape_html};
 /// stored user theme override before first paint (zero FOUC, pinned by SHA-256 CSP).
 pub(super) const THEME_INIT_SCRIPT: &str = r#"try{const s=localStorage.getItem('color-scheme');if(s==='light'||s==='dark'){document.querySelector('meta[name="color-scheme"]').content=s;}}catch(_e){}"#;
 
+/// Crisp inline SVG matching the Sentinel-Monitor GitHub shield emblem (orange-to-cyan double
+/// shield outline, `>_` terminal prompt, diagonal radar sweep, concentric cyan radar arcs).
+const SHIELD_LOGO_SVG: &str = r##"<svg class="brand-shield" viewBox="0 0 64 64" width="30" height="30" fill="none" aria-hidden="true"><defs><linearGradient id="sm-grad" x1="10" y1="8" x2="54" y2="56" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#f97316"/><stop offset="52%" stop-color="#94a3b8"/><stop offset="100%" stop-color="#38bdf8"/></linearGradient><clipPath id="sm-inner"><path d="M32 12L14 19v13c0 11.4 7.7 20.5 18 23.6 10.3-3.1 18-12.2 18-23.6V19L32 12z"/></clipPath></defs><path d="M32 4L9 13v18c0 14.8 9.9 26.6 23 30.5C45.1 57.6 55 45.8 55 31V13L32 4z" fill="#0d131d" stroke="url(#sm-grad)" stroke-width="2.6" stroke-linejoin="round"/><path d="M32 9.5L13.5 16.8v14.2c0 11.8 7.9 21.3 18.5 24.5 10.6-3.2 18.5-12.7 18.5-24.5V16.8L32 9.5z" fill="#0b111b" stroke="url(#sm-grad)" stroke-width="1.6" stroke-linejoin="round"/><g clip-path="url(#sm-inner)"><path d="M32 33L52 13v39H14l18-19z" fill="#38bdf8" fill-opacity="0.14"/><circle cx="32" cy="33" r="8" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="1.5"/><circle cx="32" cy="33" r="14.5" stroke="#38bdf8" stroke-opacity="0.38" stroke-width="1.4"/><circle cx="32" cy="33" r="21" stroke="#38bdf8" stroke-opacity="0.24" stroke-width="1.3"/><line x1="32" y1="33" x2="47" y2="18" stroke="#f97316" stroke-width="2.4" stroke-linecap="round"/><path d="M18.5 23.5l5.5 4.2-5.5 4.2" stroke="#f97316" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/><line x1="25.5" y1="32.5" x2="31" y2="32.5" stroke="#f97316" stroke-width="2.4" stroke-linecap="round"/></g></svg>"##;
+
+/// URL-encoded data URI of the shield emblem for the browser tab favicon.
+const SHIELD_FAVICON_DATA_URI: &str = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64' fill='none'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='10' y1='8' x2='54' y2='56' gradientUnits='userSpaceOnUse'%3E%3Cstop offset='0%25' stop-color='%23f97316'/%3E%3Cstop offset='52%25' stop-color='%2394a3b8'/%3E%3Cstop offset='100%25' stop-color='%2338bdf8'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath d='M32 4L9 13v18c0 14.8 9.9 26.6 23 30.5C45.1 57.6 55 45.8 55 31V13L32 4z' fill='%230d131d' stroke='url(%23g)' stroke-width='3' stroke-linejoin='round'/%3E%3Cpath d='M19 24l6 4.5-6 4.5' stroke='%23f97316' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cline x1='32' y1='33' x2='47' y2='18' stroke='%23f97316' stroke-width='3' stroke-linecap='round'/%3E%3Ccircle cx='32' cy='33' r='11' stroke='%2338bdf8' stroke-opacity='0.6' stroke-width='2'/%3E%3C/svg%3E";
+
 /// Inline client-side script embedded in the Fleet Overview dashboard (`/report`).
 pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
 (() => {
@@ -61,6 +68,10 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
   const refreshBtn = document.getElementById('fleet-refresh-now');
   const toggleBtn = document.getElementById('fleet-autorefresh-toggle');
   const tableRegion = document.getElementById('fleet-table-region');
+  const loadingEl = document.getElementById('fleet-loading');
+  const errorBanner = document.getElementById('fleet-error-banner');
+  const errorText = document.getElementById('fleet-error-text');
+  const errorRetryBtn = document.getElementById('fleet-error-retry');
 
   let filterTimer = null;
   let pollTimer = null;
@@ -68,7 +79,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
   let inFlight = false;
   let tableSkipped = false;
 
-  // Local workstation Fleet Controls state (enabled only when served via `my-fleet web` on 127.0.0.1).
+  // Local workstation Fleet Controls + Config/MCP modal state (enabled only via `my-fleet web`).
   let controlMeta = null;
   let controlBusy = false;
   const ctrlPanel = document.getElementById('fleet-controls-panel');
@@ -79,6 +90,45 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
   const ctrlOutputPre = document.getElementById('ctrl-output-pre');
   const ctrlClearBtn = document.getElementById('ctrl-output-clear');
   const ctrlColHeader = document.getElementById('ctrl-col-header');
+  const hubSettingsBtn = document.getElementById('ctrl-hub-settings');
+
+  // Settings / MCP Dialog elements
+  const settingsDialog = document.getElementById('settings-dialog');
+  const settingsTitle = document.getElementById('settings-title');
+  const settingsSub = document.getElementById('settings-sub');
+  const settingsCloseBtn = document.getElementById('settings-close');
+  const settingsTabConfig = document.getElementById('settings-tab-config');
+  const settingsTabMcp = document.getElementById('settings-tab-mcp');
+  const settingsPaneConfig = document.getElementById('settings-pane-config');
+  const settingsPaneMcp = document.getElementById('settings-pane-mcp');
+  const settingsEditor = document.getElementById('settings-editor');
+  const settingsRestartChk = document.getElementById('settings-restart-chk');
+  const settingsSaveBtn = document.getElementById('settings-save');
+  const settingsReloadBtn = document.getElementById('settings-reload');
+  const settingsStatus = document.getElementById('settings-status');
+  const mcpSnippetPre = document.getElementById('mcp-snippet-pre');
+  const mcpTunnelPre = document.getElementById('mcp-tunnel-pre');
+  const mcpCopyBtn = document.getElementById('mcp-copy-btn');
+  const mcpRevealBtn = document.getElementById('mcp-reveal-btn');
+
+  let activeSettingsTarget = { host: '', kind: 'agent' };
+  let activeMcpData = null;
+  let mcpRevealToken = false;
+
+  function setLoading(active) {
+    if (loadingEl) loadingEl.hidden = !active;
+    if (refreshBtn) refreshBtn.disabled = active;
+  }
+
+  function showError(msg) {
+    if (!errorBanner || !errorText) return;
+    errorText.textContent = msg;
+    errorBanner.hidden = false;
+  }
+
+  function clearError() {
+    if (errorBanner) errorBanner.hidden = true;
+  }
 
   function dataRows() {
     return Array.from(document.querySelectorAll('#fleet-table tbody tr:not(#fleet-empty-row)'));
@@ -87,8 +137,8 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
   function announce(shown, total) {
     if (!statusEl) return;
     statusEl.textContent = shown === 0
-      ? 'No servers match the active filter.'
-      : `Showing ${shown} of ${total} servers. Click any hostname for its full report.`;
+      ? 'No servers match.'
+      : `${shown}/${total} servers`;
   }
 
   function applyFilter(immediate) {
@@ -120,9 +170,9 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
 
   if (liveControls) liveControls.hidden = false;
 
-  function makeBadge(cls, text) {
+  function makeChip(cls, text) {
     const span = document.createElement('span');
-    span.className = `badge ${cls}`;
+    span.className = `chip ${cls}`;
     span.textContent = text;
     return span;
   }
@@ -149,6 +199,59 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       }
     }
     return null;
+  }
+
+  function isHubHost(hostname) {
+    if (!controlMeta || !controlMeta.hub_ssh) return false;
+    const hub = String(controlMeta.hub_ssh).toLowerCase();
+    const lower = String(hostname || '').toLowerCase();
+    const shortName = lower.split('.')[0];
+    return hub === lower || hub === shortName || lower.startsWith(`${hub}.`);
+  }
+
+  function makeHubBadge() {
+    const wrap = document.createElement('span');
+    wrap.className = 'hub-pill';
+    wrap.title = 'Central Fleet Hub Master';
+    const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    icon.setAttribute('viewBox', '0 0 16 16');
+    icon.setAttribute('width', '12');
+    icon.setAttribute('height', '12');
+    icon.setAttribute('fill', 'none');
+    icon.setAttribute('aria-hidden', 'true');
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    path.setAttribute('d', 'M8 2.2l1.6 3.5 3.9.5-2.8 2.7.7 3.9L8 11l-3.4 1.8.7-3.9-2.8-2.7 3.9-.5L8 2.2z');
+    path.setAttribute('stroke', 'currentColor');
+    path.setAttribute('stroke-width', '1.4');
+    path.setAttribute('stroke-linejoin', 'round');
+    icon.appendChild(path);
+    wrap.appendChild(icon);
+    const lbl = document.createElement('span');
+    lbl.textContent = 'HUB';
+    wrap.appendChild(lbl);
+    return wrap;
+  }
+
+  function makeGearIcon() {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 16 16');
+    svg.setAttribute('width', '13');
+    svg.setAttribute('height', '13');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('aria-hidden', 'true');
+    const c = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+    c.setAttribute('cx', '8');
+    c.setAttribute('cy', '8');
+    c.setAttribute('r', '2.3');
+    c.setAttribute('stroke', 'currentColor');
+    c.setAttribute('stroke-width', '1.35');
+    const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    p.setAttribute('d', 'M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1');
+    p.setAttribute('stroke', 'currentColor');
+    p.setAttribute('stroke-width', '1.35');
+    p.setAttribute('stroke-linecap', 'round');
+    svg.append(c, p);
+    return svg;
   }
 
   function setControlsDisabled(disabled) {
@@ -213,6 +316,176 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     }
   }
 
+  function renderMcpSnippet() {
+    if (!mcpSnippetPre || !mcpTunnelPre || !activeMcpData) return;
+    const rawTok = activeMcpData.token || '<TOKEN>';
+    const displayTok = mcpRevealToken
+      ? rawTok
+      : (rawTok.length > 10 ? `${rawTok.slice(0, 6)}...${rawTok.slice(-4)}` : '********');
+    const serverName = activeMcpData.kind === 'hub'
+      ? 'sentinel-fleet'
+      : `sentinel-${activeMcpData.host}`;
+    const snippetObj = {
+      mcpServers: {
+        [serverName]: {
+          httpUrl: activeMcpData.mcp_url,
+          headers: {
+            Authorization: `Bearer ${displayTok}`,
+          },
+        },
+      },
+    };
+    mcpSnippetPre.textContent = JSON.stringify(snippetObj, null, 2);
+    mcpTunnelPre.textContent = activeMcpData.tunnel_cmd || '';
+    if (mcpRevealBtn) {
+      mcpRevealBtn.textContent = mcpRevealToken ? 'Hide token' : 'Reveal token';
+    }
+  }
+
+  function switchSettingsTab(tab) {
+    const isConfig = tab === 'config';
+    if (settingsTabConfig) settingsTabConfig.setAttribute('aria-selected', String(isConfig));
+    if (settingsTabMcp) settingsTabMcp.setAttribute('aria-selected', String(!isConfig));
+    if (settingsPaneConfig) settingsPaneConfig.hidden = !isConfig;
+    if (settingsPaneMcp) settingsPaneMcp.hidden = isConfig;
+  }
+
+  async function loadHostSettings(host, kind) {
+    if (!controlMeta || !settingsDialog) return;
+    activeSettingsTarget = { host, kind };
+    mcpRevealToken = false;
+    switchSettingsTab('config');
+
+    if (settingsTitle) {
+      settingsTitle.textContent = kind === 'hub' ? `Hub Settings (${host})` : `Server Settings (${host})`;
+    }
+    if (settingsSub) {
+      settingsSub.textContent = kind === 'hub'
+        ? '~/.config/sentinel-monitor/hub.toml + Fleet MCP config'
+        : '~/.config/sentinel-monitor/config.toml + Agent MCP config';
+    }
+    if (settingsEditor) {
+      settingsEditor.value = 'Loading configuration over SSH...';
+      settingsEditor.disabled = true;
+    }
+    if (settingsSaveBtn) settingsSaveBtn.disabled = true;
+    if (settingsStatus) settingsStatus.textContent = 'Fetching config...';
+
+    if (typeof settingsDialog.showModal === 'function') {
+      if (!settingsDialog.open) settingsDialog.showModal();
+    } else {
+      settingsDialog.hidden = false;
+    }
+
+    try {
+      const qs = `host=${encodeURIComponent(host)}&kind=${encodeURIComponent(kind)}`;
+      const resp = await fetch(`/local/config?${qs}`, {
+        cache: 'no-store',
+        headers: { 'X-Fleet-Control-Token': controlMeta.csrf_token || '' },
+      });
+      const data = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
+      if (!resp.ok || !data.ok) {
+        throw new Error(data.error || `HTTP ${resp.status}`);
+      }
+      if (settingsEditor) {
+        settingsEditor.value = data.content || '';
+        settingsEditor.disabled = false;
+      }
+      if (settingsSaveBtn) settingsSaveBtn.disabled = false;
+      if (settingsStatus) settingsStatus.textContent = `Loaded ${data.path || 'config.toml'}`;
+      activeMcpData = data.mcp || null;
+      renderMcpSnippet();
+    } catch (err) {
+      if (settingsEditor) settingsEditor.value = '';
+      if (settingsStatus) settingsStatus.textContent = `Failed to load config: ${err.message || err}`;
+    }
+  }
+
+  async function saveHostSettings() {
+    if (!controlMeta || !settingsEditor || !settingsSaveBtn) return;
+    settingsSaveBtn.disabled = true;
+    if (settingsStatus) settingsStatus.textContent = 'Validating with check-config and saving...';
+    try {
+      const resp = await fetch('/local/config', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Fleet-Control-Token': controlMeta.csrf_token || '',
+        },
+        body: JSON.stringify({
+          host: activeSettingsTarget.host,
+          kind: activeSettingsTarget.kind,
+          content: settingsEditor.value,
+          restart: Boolean(settingsRestartChk && settingsRestartChk.checked),
+        }),
+      });
+      const data = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
+      if (!resp.ok || !data.ok) {
+        throw new Error(data.error || `HTTP ${resp.status}`);
+      }
+      if (settingsStatus) settingsStatus.textContent = data.message || 'Saved and validated.';
+      activeMcpData = data.mcp || activeMcpData;
+      renderMcpSnippet();
+      window.setTimeout(() => { void refreshNodes(false); }, 1500);
+    } catch (err) {
+      if (settingsStatus) settingsStatus.textContent = `Save failed: ${err.message || err}`;
+    } finally {
+      settingsSaveBtn.disabled = false;
+    }
+  }
+
+  if (settingsTabConfig) settingsTabConfig.addEventListener('click', () => switchSettingsTab('config'));
+  if (settingsTabMcp) settingsTabMcp.addEventListener('click', () => switchSettingsTab('mcp'));
+  if (settingsSaveBtn) settingsSaveBtn.addEventListener('click', () => { void saveHostSettings(); });
+  if (settingsReloadBtn) {
+    settingsReloadBtn.addEventListener('click', () => {
+      void loadHostSettings(activeSettingsTarget.host, activeSettingsTarget.kind);
+    });
+  }
+  if (settingsCloseBtn && settingsDialog) {
+    settingsCloseBtn.addEventListener('click', () => {
+      if (typeof settingsDialog.close === 'function') settingsDialog.close();
+      else settingsDialog.hidden = true;
+    });
+  }
+  if (mcpRevealBtn) {
+    mcpRevealBtn.addEventListener('click', () => {
+      mcpRevealToken = !mcpRevealToken;
+      renderMcpSnippet();
+    });
+  }
+  if (mcpCopyBtn) {
+    mcpCopyBtn.addEventListener('click', async () => {
+      if (!activeMcpData) return;
+      const serverName = activeMcpData.kind === 'hub'
+        ? 'sentinel-fleet'
+        : `sentinel-${activeMcpData.host}`;
+      const fullJson = JSON.stringify({
+        mcpServers: {
+          [serverName]: {
+            httpUrl: activeMcpData.mcp_url,
+            headers: { Authorization: `Bearer ${activeMcpData.token || ''}` },
+          },
+        },
+      }, null, 2);
+      try {
+        await navigator.clipboard.writeText(fullJson);
+        mcpCopyBtn.textContent = 'Copied!';
+        window.setTimeout(() => { mcpCopyBtn.textContent = 'Copy JSON'; }, 1600);
+      } catch (_e) {
+        mcpRevealToken = true;
+        renderMcpSnippet();
+      }
+    });
+  }
+  if (hubSettingsBtn) {
+    hubSettingsBtn.addEventListener('click', () => {
+      if (controlMeta && controlMeta.hub_ssh) {
+        void loadHostSettings(controlMeta.hub_ssh, 'hub');
+      }
+    });
+  }
+
   function populateHostSelect() {
     if (!ctrlHostSelect || !controlMeta || !Array.isArray(controlMeta.hosts)) return;
     const prev = ctrlHostSelect.value;
@@ -253,11 +526,31 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       btn.addEventListener('click', () => { void runFleetAction(act, alias); });
       grp.appendChild(btn);
     }
+    const gearBtn = document.createElement('button');
+    gearBtn.type = 'button';
+    gearBtn.className = 'row-ctrl-btn row-ctrl-gear';
+    gearBtn.title = `Edit config & MCP settings for ${alias}`;
+    gearBtn.setAttribute('aria-label', `Settings for ${alias}`);
+    gearBtn.appendChild(makeGearIcon());
+    gearBtn.addEventListener('click', () => { void loadHostSettings(alias, 'agent'); });
+    grp.appendChild(gearBtn);
+
+    if (isHubHost(hostname)) {
+      const hubGear = document.createElement('button');
+      hubGear.type = 'button';
+      hubGear.className = 'row-ctrl-btn row-ctrl-gear';
+      hubGear.title = `Edit Hub config (hub.toml) & Fleet MCP on ${alias}`;
+      hubGear.setAttribute('aria-label', `Hub settings for ${alias}`);
+      hubGear.textContent = 'Hub ⚙';
+      hubGear.addEventListener('click', () => { void loadHostSettings(alias, 'hub'); });
+      grp.appendChild(hubGear);
+    }
+
     td.appendChild(grp);
     return td;
   }
 
-  function hydrateExistingRowControls() {
+  function hydrateExistingRows() {
     if (!controlMeta) return;
     if (ctrlColHeader) ctrlColHeader.hidden = false;
     if (emptyRow && emptyRow.firstElementChild) {
@@ -265,6 +558,10 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     }
     for (const tr of dataRows()) {
       const host = tr.dataset.hostname || '';
+      const hostCell = tr.querySelector('td.host-cell');
+      if (hostCell && isHubHost(host) && !hostCell.querySelector('.hub-pill')) {
+        hostCell.appendChild(makeHubBadge());
+      }
       const existing = tr.querySelector('td.ctrl-col');
       const replacement = buildRowActionCell(host);
       if (existing) {
@@ -284,7 +581,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       controlMeta = meta;
       populateHostSelect();
       if (ctrlPanel) ctrlPanel.hidden = false;
-      hydrateExistingRowControls();
+      hydrateExistingRows();
     } catch (_e) {}
   }
 
@@ -318,22 +615,31 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     tr.dataset.hostname = host;
 
     const tdStatus = document.createElement('td');
-    tdStatus.appendChild(makeBadge(isOnline ? 'st-ok' : 'st-fail', isOnline ? 'ONLINE' : 'STALE'));
+    const statusWrap = document.createElement('span');
+    statusWrap.className = isOnline ? 'status-dot-wrap status-online' : 'status-dot-wrap status-stale';
+    const dot = document.createElement('span');
+    dot.className = 'status-dot';
+    dot.setAttribute('aria-hidden', 'true');
+    statusWrap.append(dot, document.createTextNode(isOnline ? 'Online' : 'Stale'));
+    tdStatus.appendChild(statusWrap);
     tr.appendChild(tdStatus);
 
     const tdHost = document.createElement('td');
+    tdHost.className = 'host-cell';
     const link = document.createElement('a');
     link.className = 'host-link';
     link.href = `/report/node/${encodeURIComponent(host)}`;
-    const strong = document.createElement('strong');
     const codeHost = document.createElement('code');
     codeHost.textContent = host;
-    strong.appendChild(codeHost);
-    link.appendChild(strong);
+    link.appendChild(codeHost);
     tdHost.appendChild(link);
+    if (isHubHost(host)) {
+      tdHost.appendChild(makeHubBadge());
+    }
     tr.appendChild(tdHost);
 
     const tdTags = document.createElement('td');
+    tdTags.className = 'muted-cell';
     tdTags.textContent = Array.isArray(n.tags) && n.tags.length > 0 ? n.tags.join(', ') : '-';
     tr.appendChild(tdTags);
 
@@ -341,10 +647,11 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     const cpu = Number(n.cpu_usage_percent || 0).toFixed(1);
     const ram = n.ram_pair || `${Number(n.ram_usage_percent || 0).toFixed(1)}%`;
     const disk = Number(n.disk_max_used_percent || 0).toFixed(1);
-    tdMetrics.textContent = `${cpu}% / ${ram} / ${disk}%`;
+    tdMetrics.textContent = `${cpu}% · ${ram} · ${disk}%`;
     tr.appendChild(tdMetrics);
 
     const tdUptime = document.createElement('td');
+    tdUptime.className = 'muted-cell';
     tdUptime.textContent = n.uptime || '-';
     tr.appendChild(tdUptime);
 
@@ -356,13 +663,13 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     const kev = Number(n.kev_cves || 0);
     grid.appendChild(
       crit > 0
-        ? makeSlot(makeBadge('st-fail', `C:${crit}`))
+        ? makeSlot(makeChip('chip-crit', `C:${crit}`))
         : makeSlot('C:0', 'cve-zero')
     );
     grid.appendChild(makeSlot(`H:${high}`, high === 0 ? 'cve-zero' : ''));
     grid.appendChild(
       kev > 0
-        ? makeSlot(makeBadge('st-kev', `KEV ${kev}`))
+        ? makeSlot(makeChip('chip-kev', `KEV ${kev}`))
         : makeSlot('', 'cve-zero')
     );
     tdCves.appendChild(grid);
@@ -371,17 +678,26 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     const tdEol = document.createElement('td');
     const eol = Number(n.eol_issues || 0);
     if (eol > 0) {
-      tdEol.appendChild(makeBadge('st-warn', String(eol)));
+      tdEol.appendChild(makeChip('chip-warn', String(eol)));
     } else {
+      tdEol.className = 'muted-cell';
       tdEol.textContent = '0';
     }
     tr.appendChild(tdEol);
 
     const tdChecks = document.createElement('td');
-    tdChecks.textContent = `${Number(n.databases_unhealthy || 0)} / ${Number(n.endpoints_unhealthy || 0)}`;
+    const dbf = Number(n.databases_unhealthy || 0);
+    const epf = Number(n.endpoints_unhealthy || 0);
+    if (dbf > 0 || epf > 0) {
+      tdChecks.appendChild(makeChip('chip-crit', `${dbf}/${epf}`));
+    } else {
+      tdChecks.className = 'muted-cell';
+      tdChecks.textContent = '0/0';
+    }
     tr.appendChild(tdChecks);
 
     const tdVer = document.createElement('td');
+    tdVer.className = 'muted-cell';
     const codeVer = document.createElement('code');
     codeVer.textContent = n.sentinel_version || '-';
     tdVer.appendChild(codeVer);
@@ -425,12 +741,11 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     }
   }
 
-  function sevBadgeClass(sev, cat) {
-    if (cat === 'kev') return 'st-kev';
-    if (sev === 'critical') return 'st-fail';
-    if (sev === 'high') return 'st-high';
-    if (sev === 'warning') return 'st-warn';
-    return 'st-ok';
+  function sevChipClass(sev, cat) {
+    if (cat === 'kev') return 'chip-kev';
+    if (sev === 'critical') return 'chip-crit';
+    if (sev === 'high' || sev === 'warning') return 'chip-warn';
+    return 'chip-ok';
   }
 
   function showToast(ev) {
@@ -441,7 +756,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
 
     const head = document.createElement('div');
     head.className = 'toast-head';
-    head.appendChild(makeBadge(sevBadgeClass(ev.severity, ev.category), (ev.category || ev.severity || 'ALERT').toUpperCase()));
+    head.appendChild(makeChip(sevChipClass(ev.severity, ev.category), (ev.category || ev.severity || 'ALERT').toUpperCase()));
     const titleEl = document.createElement('strong');
     titleEl.textContent = ev.title || 'New Fleet Alert';
     head.appendChild(titleEl);
@@ -504,7 +819,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
 
     const top = document.createElement('div');
     top.className = 'alert-item-top';
-    top.appendChild(makeBadge(sevBadgeClass(item.severity, item.category), (item.category || item.severity || 'alert').toUpperCase()));
+    top.appendChild(makeChip(sevChipClass(item.severity, item.category), (item.category || item.severity || 'alert').toUpperCase()));
     const link = document.createElement('a');
     link.className = 'host-link';
     link.href = `/report/node/${encodeURIComponent(item.hostname || '')}`;
@@ -640,18 +955,31 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     pollTimer = setTimeout(() => { void refreshNodes(false); }, REFRESH_MS);
   }
 
-  async function refreshNodes(manual) {
+  async function refreshNodes(_manual) {
     if (inFlight) return;
     inFlight = true;
-    if (refreshBtn && manual) refreshBtn.disabled = true;
+    setLoading(true);
     try {
+      const fetchOpts = { cache: 'no-store' };
+      if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+        fetchOpts.signal = AbortSignal.timeout(10000);
+      }
       const [resp] = await Promise.all([
-        fetch('/api/v1/nodes', { cache: 'no-store' }),
+        fetch('/api/v1/nodes', fetchOpts),
         fetchAlerts(),
       ]);
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      if (!resp.ok) {
+        let detail = `HTTP ${resp.status}`;
+        try {
+          const errBody = await resp.json();
+          if (errBody && errBody.error) detail = errBody.error;
+        } catch (_e) {}
+        throw new Error(detail);
+      }
       const data = await resp.json();
       const nodes = Array.isArray(data.nodes) ? data.nodes : [];
+
+      clearError();
 
       const online = nodes.filter((n) => n.status === 'online').length;
       const totalCrit = nodes.reduce((acc, n) => acc + Number(n.critical_cves || 0), 0);
@@ -659,9 +987,9 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       const totalEol = nodes.reduce((acc, n) => acc + Number(n.eol_issues || 0), 0);
 
       const genEl = document.getElementById('fleet-generated-at');
-      if (genEl && data.generated_at) genEl.textContent = data.generated_at;
+      if (genEl && data.generated_at) genEl.textContent = data.generated_at.slice(11, 19) + 'Z';
       const hdrOnline = document.getElementById('header-online');
-      if (hdrOnline) hdrOnline.textContent = `${online}/${nodes.length} nodes online`;
+      if (hdrOnline) hdrOnline.textContent = `${online}/${nodes.length} online`;
       const kpiNodes = document.getElementById('kpi-nodes');
       if (kpiNodes) kpiNodes.textContent = `${online} / ${nodes.length}`;
       const kpiCrit = document.getElementById('kpi-critical');
@@ -678,11 +1006,15 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       if (emptyRow) frag.appendChild(emptyRow);
       tbody.replaceChildren(frag);
       applyFilter(true);
-    } catch (_err) {
-      // Keep the last rendered table intact on transient network hiccups.
+    } catch (err) {
+      const ts = new Date().toLocaleTimeString();
+      const reason = err && err.name === 'TimeoutError'
+        ? 'Request timed out (10s)'
+        : (err && err.message ? err.message : 'Network error (tunnel or Hub unreachable)');
+      showError(`Refresh failed at ${ts}: ${reason}.`);
     } finally {
       inFlight = false;
-      if (refreshBtn && manual) refreshBtn.disabled = false;
+      setLoading(false);
       scheduleNext();
     }
   }
@@ -690,12 +1022,15 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
   if (refreshBtn) {
     refreshBtn.addEventListener('click', () => { void refreshNodes(true); });
   }
+  if (errorRetryBtn) {
+    errorRetryBtn.addEventListener('click', () => { void refreshNodes(true); });
+  }
 
   if (toggleBtn) {
     toggleBtn.addEventListener('click', () => {
       autoEnabled = !autoEnabled;
       toggleBtn.setAttribute('aria-pressed', String(autoEnabled));
-      toggleBtn.textContent = autoEnabled ? 'Auto-refresh: ON (30s)' : 'Auto-refresh: PAUSED';
+      toggleBtn.textContent = autoEnabled ? 'Auto 30s' : 'Paused';
       if (autoEnabled) {
         scheduleNext();
       } else if (pollTimer) {
@@ -824,7 +1159,7 @@ pub(super) const NODE_REPORT_SCRIPT: &str = r#"
 })();
 "#;
 
-/// Render a self-contained WCAG 2.2 AA HTML Fleet Overview dashboard for all reporting nodes.
+/// Render a self-contained, minimalist, compact WCAG 2.2 AA HTML Fleet Overview dashboard.
 pub fn render_fleet_html(nodes: &[FleetNodeReport], stale_after_secs: i64) -> String {
     let now = Utc::now().timestamp();
     let online_count = nodes
@@ -834,8 +1169,9 @@ pub fn render_fleet_html(nodes: &[FleetNodeReport], stale_after_secs: i64) -> St
     let total_critical: usize = nodes.iter().map(|n| n.critical_cves).sum();
     let total_kev: usize = nodes.iter().map(|n| n.kev_cves).sum();
     let total_eol: usize = nodes.iter().map(|n| n.eol_issues).sum();
+    let updated_time = Utc::now().format("%H:%M:%SZ").to_string();
 
-    let mut html = String::with_capacity(28 * 1024);
+    let mut html = String::with_capacity(32 * 1024);
     let _ = write!(
         html,
         r##"<!DOCTYPE html>
@@ -844,116 +1180,156 @@ pub fn render_fleet_html(nodes: &[FleetNodeReport], stale_after_secs: i64) -> St
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
+<link rel="icon" type="image/svg+xml" href="{favicon}">
 <script>{theme_init}</script>
-<title>Sentinel-Monitor Fleet Dashboard</title>
+<title>Sentinel-Monitor Fleet</title>
 <style>
 :root {{
   color-scheme: light dark;
-  --bg: light-dark(#f4f7fb, #0b0f17);
-  --surface: light-dark(#ffffff, #131a26);
-  --surface-alt: light-dark(#eef2f7, #1a2333);
-  --border: light-dark(#d8e0ea, #263244);
-  --control-border: light-dark(#6b7785, #7f8ea3);
+  --bg: light-dark(#f8fafc, #090c12);
+  --surface: light-dark(#ffffff, #11161f);
+  --surface-alt: light-dark(#f1f5f9, #171e2b);
+  --border: light-dark(#e2e8f0, #222b3a);
+  --control-border: light-dark(#94a3b8, #475569);
   --text: light-dark(#0f172a, #e6edf3);
-  --muted: light-dark(#526072, #8fa0b5);
-  --accent: light-dark(#0969da, #58a6ff);
-  --accent-solid-bg: light-dark(#0969da, #1f6feb);
-  --accent-solid-fg: #ffffff;
-  --shadow: light-dark(0 1px 3px rgba(15, 23, 42, 0.06), 0 4px 16px rgba(0, 0, 0, 0.35));
+  --muted: light-dark(#475569, #8b98ab);
+  --accent: light-dark(#0369a1, #38bdf8);
+  --accent-solid-bg: light-dark(#0f172a, #e2e8f0);
+  --accent-solid-fg: light-dark(#ffffff, #090c12);
+  --crit-bg: light-dark(#fef2f2, rgba(239, 68, 68, 0.16));
+  --crit-fg: light-dark(#b91c1c, #fca5a5);
+  --crit-bd: light-dark(#fecaca, rgba(239, 68, 68, 0.35));
+  --kev-bg: light-dark(#f5f3ff, rgba(139, 92, 246, 0.18));
+  --kev-fg: light-dark(#6d28d9, #c4b5fd);
+  --kev-bd: light-dark(#ddd6fe, rgba(139, 92, 246, 0.38));
+  --warn-bg: light-dark(#fffbeb, rgba(245, 158, 11, 0.16));
+  --warn-fg: light-dark(#92400e, #fcd34d);
+  --warn-bd: light-dark(#fde68a, rgba(245, 158, 11, 0.34));
+  --ok-bg: light-dark(#f0fdf4, rgba(34, 197, 94, 0.15));
+  --ok-fg: light-dark(#15803d, #86efac);
+  --ok-bd: light-dark(#bbf7d0, rgba(34, 197, 94, 0.32));
   font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
 }}
 :root:has(> head > meta[name="color-scheme"][content="dark"]) {{ color-scheme: dark; }}
 :root:has(> head > meta[name="color-scheme"][content="light"]) {{ color-scheme: light; }}
 * {{ box-sizing: border-box; }}
-body {{ margin: 0; background: var(--bg); color: var(--text); line-height: 1.5; }}
-.container {{ max-inline-size: 1380px; margin-inline: auto; padding: 1.35rem 1.25rem 3rem; }}
-header {{ border-bottom: 1px solid var(--border); padding-bottom: 1rem; margin-bottom: 1.35rem; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 1rem; }}
-.brand-row {{ display: flex; align-items: center; gap: 0.7rem; }}
-.brand-mark {{ inline-size: 2.1rem; block-size: 2.1rem; border-radius: 10px; background: var(--accent-solid-bg); color: #ffffff; display: inline-flex; align-items: center; justify-content: center; font-weight: 800; font-size: 1rem; letter-spacing: -0.02em; box-shadow: var(--shadow); }}
-h1 {{ margin: 0; font-size: 1.45rem; letter-spacing: -0.015em; }}
-.meta {{ color: var(--muted); font-size: 0.86rem; }}
-.kpi-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 0.9rem; margin-bottom: 1.25rem; }}
-.card {{ background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 1rem 1.15rem; box-shadow: var(--shadow); }}
-.card-crit {{ border-top: 3px solid #cf222e; }}
-.card-kev {{ border-top: 3px solid #8250df; }}
-.card-eol {{ border-top: 3px solid #8a6800; }}
-.card-ok {{ border-top: 3px solid #1a7f37; }}
-.kpi-label {{ font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.05em; font-weight: 700; color: var(--muted); }}
-.kpi-value {{ font-size: 1.65rem; font-weight: 800; margin-top: 0.25rem; font-variant-numeric: tabular-nums; }}
-.badge {{ display: inline-flex; align-items: center; gap: 0.3rem; padding: 0.14rem 0.58rem; border: 1px solid transparent; border-radius: 999px; font-size: 0.74rem; font-weight: 700; white-space: nowrap; }}
-.st-ok {{ background: #1a7f37; color: #ffffff; }}
-.st-fail {{ background: #cf222e; color: #ffffff; }}
-.st-high {{ background: #b84a00; color: #ffffff; }}
-.st-warn {{ background: #8a6800; color: #ffffff; }}
-.st-kev {{ background: #8250df; color: #ffffff; }}
-.header-right {{ display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; position: relative; }}
-.theme-switch {{ display: inline-flex; border: 1px solid var(--control-border); border-radius: 8px; overflow: hidden; background: var(--surface); }}
-.theme-btn {{ border: none; border-inline-end: 1px solid var(--border); background: transparent; color: var(--text); padding: 0.38rem 0.68rem; font-size: 0.8rem; font-weight: 600; cursor: pointer; }}
+body {{ margin: 0; background: var(--bg); color: var(--text); line-height: 1.4; }}
+.container {{ max-inline-size: 1420px; margin-inline: auto; padding: 0.7rem 1.15rem 1.25rem; }}
+header {{ border-bottom: 1px solid var(--border); padding-bottom: 0.6rem; margin-bottom: 0.7rem; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.65rem; }}
+.brand-row {{ display: flex; align-items: center; gap: 0.6rem; }}
+.brand-shield {{ flex-shrink: 0; display: block; }}
+h1 {{ margin: 0; font-size: 1.12rem; font-weight: 700; letter-spacing: -0.015em; line-height: 1.2; }}
+.meta {{ color: var(--muted); font-size: 0.78rem; }}
+.header-meta {{ display: flex; align-items: center; gap: 0.45rem; flex-wrap: wrap; }}
+.loading-pill {{ display: inline-flex; align-items: center; gap: 0.35rem; font-size: 0.75rem; color: var(--muted); }}
+.loading-pill[hidden] {{ display: none; }}
+.spinner {{ inline-size: 0.8rem; block-size: 0.8rem; border: 2px solid var(--border); border-top-color: var(--accent); border-radius: 50%; animation: sm-spin 0.65s linear infinite; }}
+@keyframes sm-spin {{ to {{ transform: rotate(360deg); }} }}
+.kpi-grid {{ display: grid; grid-template-columns: repeat(4, minmax(140px, 1fr)); gap: 0.6rem; margin-bottom: 0.65rem; }}
+@media (max-width: 720px) {{ .kpi-grid {{ grid-template-columns: repeat(2, 1fr); }} }}
+.card {{ background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 0.52rem 0.85rem; display: flex; justify-content: space-between; align-items: baseline; gap: 0.5rem; }}
+.kpi-label {{ font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em; font-weight: 600; color: var(--muted); }}
+.kpi-value {{ font-size: 1.22rem; font-weight: 700; font-variant-numeric: tabular-nums; }}
+.kpi-crit {{ color: var(--crit-fg); }}
+.kpi-kev {{ color: var(--kev-fg); }}
+.kpi-warn {{ color: var(--warn-fg); }}
+.header-right {{ display: flex; flex-wrap: wrap; align-items: center; gap: 0.55rem; position: relative; }}
+.theme-switch {{ display: inline-flex; border: 1px solid var(--border); border-radius: 7px; overflow: hidden; background: var(--surface); }}
+.theme-btn {{ border: none; border-inline-end: 1px solid var(--border); background: transparent; color: var(--muted); padding: 0.28rem 0.58rem; font-size: 0.76rem; font-weight: 600; cursor: pointer; }}
 .theme-btn:last-child {{ border-inline-end: none; }}
 .theme-btn[aria-pressed="true"] {{ background: var(--accent-solid-bg); color: var(--accent-solid-fg); }}
-.alerts-btn {{ position: relative; display: inline-flex; align-items: center; gap: 0.4rem; padding: 0.42rem 0.85rem; border: 1px solid var(--control-border); border-radius: 8px; background: var(--surface); color: var(--text); font-size: 0.84rem; font-weight: 600; cursor: pointer; }}
-.alerts-btn:hover {{ border-color: var(--accent); }}
-.alerts-badge {{ position: absolute; inset-block-start: -0.45rem; inset-inline-end: -0.45rem; min-inline-size: 1.35rem; block-size: 1.35rem; padding: 0 0.32rem; border-radius: 999px; background: #cf222e; color: #ffffff; font-size: 0.72rem; font-weight: 800; display: inline-flex; align-items: center; justify-content: center; border: 2px solid var(--bg); line-height: 1; }}
+.alerts-btn {{ position: relative; display: inline-flex; align-items: center; gap: 0.35rem; padding: 0.3rem 0.7rem; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); color: var(--text); font-size: 0.78rem; font-weight: 600; cursor: pointer; }}
+.alerts-btn:hover {{ background: var(--surface-alt); }}
+.alerts-badge {{ position: absolute; inset-block-start: -0.4rem; inset-inline-end: -0.4rem; min-inline-size: 1.22rem; block-size: 1.22rem; padding: 0 0.28rem; border-radius: 999px; background: #dc2626; color: #ffffff; font-size: 0.69rem; font-weight: 800; display: inline-flex; align-items: center; justify-content: center; border: 2px solid var(--bg); line-height: 1; }}
 .alerts-badge[hidden] {{ display: none; }}
-.alerts-panel {{ position: absolute; inset-block-start: calc(100% + 0.5rem); inset-inline-end: 0; inline-size: min(440px, 92vw); max-block-size: 72vh; overflow: auto; z-index: 60; background: var(--surface); border: 1px solid var(--control-border); border-radius: 12px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28); padding: 0.9rem 1rem; }}
-.alerts-panel-head {{ display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; padding-bottom: 0.55rem; border-bottom: 1px solid var(--border); margin-bottom: 0.6rem; }}
-.alerts-panel-section {{ font-size: 0.74rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); margin: 0.75rem 0 0.4rem; font-weight: 700; }}
-.alerts-list {{ list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.45rem; }}
-.alert-item {{ padding: 0.55rem 0.65rem; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); }}
-.alert-unread {{ border-inline-start: 4px solid #cf222e; }}
-.alert-item-top {{ display: flex; align-items: center; gap: 0.45rem; flex-wrap: wrap; font-size: 0.85rem; }}
-.alert-item-sum {{ font-size: 0.81rem; color: var(--text); margin-top: 0.25rem; white-space: normal; word-break: break-word; }}
-.alert-item-ts {{ font-size: 0.74rem; color: var(--muted); margin-top: 0.2rem; }}
-.alert-empty {{ font-size: 0.82rem; color: var(--muted); font-style: italic; padding: 0.35rem 0; }}
-.controls-panel {{ background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 0.95rem 1.1rem; margin-bottom: 1.2rem; box-shadow: var(--shadow); }}
-.controls-grid {{ display: flex; flex-wrap: wrap; align-items: flex-end; gap: 0.85rem 1.25rem; }}
-.ctrl-group {{ display: flex; flex-direction: column; gap: 0.35rem; }}
-.ctrl-label {{ font-size: 0.74rem; text-transform: uppercase; letter-spacing: 0.04em; font-weight: 700; color: var(--muted); }}
-.ctrl-row {{ display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem; }}
-.ctrl-select, .ctrl-input {{ padding: 0.44rem 0.7rem; border: 1px solid var(--control-border); border-radius: 8px; background: var(--bg); color: var(--text); font-size: 0.85rem; }}
-.ctrl-btn {{ padding: 0.44rem 0.82rem; border: 1px solid var(--control-border); border-radius: 8px; background: var(--surface); color: var(--text); font-size: 0.83rem; font-weight: 600; cursor: pointer; }}
-.ctrl-btn:hover:not(:disabled) {{ border-color: var(--accent); }}
+.alerts-panel {{ position: absolute; inset-block-start: calc(100% + 0.45rem); inset-inline-end: 0; inline-size: min(420px, 92vw); max-block-size: 70vh; overflow: auto; z-index: 60; background: var(--surface); border: 1px solid var(--control-border); border-radius: 10px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28); padding: 0.8rem 0.9rem; }}
+.alerts-panel-head {{ display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; padding-bottom: 0.5rem; border-bottom: 1px solid var(--border); margin-bottom: 0.55rem; font-size: 0.88rem; }}
+.alerts-panel-section {{ font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); margin: 0.65rem 0 0.35rem; font-weight: 700; }}
+.alerts-list {{ list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.4rem; }}
+.alert-item {{ padding: 0.5rem 0.6rem; border: 1px solid var(--border); border-radius: 7px; background: var(--bg); }}
+.alert-unread {{ border-inline-start: 3px solid #dc2626; }}
+.alert-item-top {{ display: flex; align-items: center; gap: 0.4rem; flex-wrap: wrap; font-size: 0.82rem; }}
+.alert-item-sum {{ font-size: 0.78rem; color: var(--text); margin-top: 0.2rem; white-space: normal; word-break: break-word; }}
+.alert-item-ts {{ font-size: 0.71rem; color: var(--muted); margin-top: 0.15rem; }}
+.alert-empty {{ font-size: 0.79rem; color: var(--muted); font-style: italic; padding: 0.3rem 0; }}
+.controls-panel {{ background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 0.42rem 0.7rem; margin-bottom: 0.6rem; }}
+.controls-bar {{ display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem; }}
+.ctrl-sep {{ inline-size: 1px; block-size: 1.3rem; background: var(--border); margin: 0 0.2rem; }}
+.ctrl-select, .ctrl-input {{ padding: 0.28rem 0.55rem; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--text); font-size: 0.78rem; }}
+.ctrl-input {{ inline-size: 145px; }}
+.ctrl-btn {{ padding: 0.28rem 0.62rem; border: 1px solid var(--border); border-radius: 6px; background: transparent; color: var(--text); font-size: 0.78rem; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 0.3rem; }}
+.ctrl-btn:hover:not(:disabled) {{ background: var(--surface-alt); border-color: var(--control-border); }}
 .ctrl-btn[aria-pressed="true"] {{ background: var(--accent-solid-bg); color: var(--accent-solid-fg); border-color: var(--accent-solid-bg); }}
-.ctrl-btn-primary {{ background: var(--accent-solid-bg); color: var(--accent-solid-fg); border-color: var(--accent-solid-bg); }}
-.ctrl-btn-danger {{ border-color: #cf222e; color: light-dark(#b01722, #ff7b72); }}
-.ctrl-btn:disabled {{ opacity: 0.55; cursor: wait; }}
-.ctrl-output-wrap {{ margin-top: 0.85rem; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); padding: 0.65rem 0.8rem; }}
-.ctrl-output-head {{ display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; margin-bottom: 0.4rem; font-size: 0.82rem; }}
-.ctrl-output-pre {{ margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.78rem; white-space: pre-wrap; max-block-size: 180px; overflow: auto; color: var(--text); }}
-.row-ctrl-group {{ display: inline-flex; gap: 0.3rem; }}
-.row-ctrl-btn {{ padding: 0.22rem 0.5rem; border: 1px solid var(--control-border); border-radius: 6px; background: var(--surface); color: var(--text); font-size: 0.75rem; font-weight: 600; cursor: pointer; }}
-.row-ctrl-btn:hover:not(:disabled) {{ border-color: var(--accent); }}
-.row-ctrl-danger {{ border-color: #cf222e; color: light-dark(#b01722, #ff7b72); }}
-.row-ctrl-btn:disabled {{ opacity: 0.5; cursor: wait; }}
-.table-wrapper {{ overflow: auto; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); box-shadow: var(--shadow); content-visibility: auto; contain-intrinsic-size: auto 320px; }}
-table {{ width: 100%; border-collapse: separate; border-spacing: 0; font-size: 0.87rem; font-variant-numeric: tabular-nums; }}
-th, td {{ text-align: left; padding: 0.62rem 0.85rem; border-bottom: 1px solid var(--border); white-space: nowrap; }}
-th {{ background: var(--surface-alt); font-weight: 700; font-size: 0.79rem; text-transform: uppercase; letter-spacing: 0.03em; color: var(--muted); position: sticky; top: 0; z-index: 2; }}
+.ctrl-btn-danger:hover:not(:disabled) {{ color: var(--crit-fg); border-color: var(--crit-bd); background: var(--crit-bg); }}
+.ctrl-btn:disabled {{ opacity: 0.5; cursor: wait; }}
+.ctrl-output-wrap {{ margin-top: 0.5rem; border: 1px solid var(--border); border-radius: 7px; background: var(--bg); padding: 0.5rem 0.65rem; }}
+.ctrl-output-head {{ display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; margin-bottom: 0.3rem; font-size: 0.76rem; }}
+.ctrl-output-pre {{ margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.74rem; white-space: pre-wrap; max-block-size: 150px; overflow: auto; color: var(--text); }}
+.error-banner {{ display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.48rem 0.75rem; margin-bottom: 0.6rem; border-radius: 8px; border: 1px solid var(--crit-bd); background: var(--crit-bg); color: var(--crit-fg); font-size: 0.8rem; font-weight: 600; }}
+.error-banner[hidden] {{ display: none; }}
+.toolbar {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.6rem; margin-bottom: 0.45rem; }}
+.search-wrap {{ display: flex; align-items: center; gap: 0.6rem; flex: 1 1 260px; }}
+.search-wrap input {{ inline-size: min(320px, 100%); padding: 0.34rem 0.65rem; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); color: var(--text); font-size: 0.81rem; }}
+.refresh-controls {{ display: flex; align-items: center; gap: 0.4rem; }}
+.filter-status {{ margin: 0; font-size: 0.78rem; color: var(--muted); white-space: nowrap; }}
+.table-wrapper {{ overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); content-visibility: auto; contain-intrinsic-size: auto 380px; }}
+table {{ width: 100%; border-collapse: separate; border-spacing: 0; font-size: 0.81rem; font-variant-numeric: tabular-nums; }}
+th, td {{ text-align: left; padding: 0.34rem 0.62rem; border-bottom: 1px solid var(--border); white-space: nowrap; }}
+th {{ background: var(--surface-alt); font-weight: 600; font-size: 0.71rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }}
 tbody tr:last-child td {{ border-bottom: none; }}
 tbody tr:hover {{ background: var(--surface-alt); }}
-.host-link {{ color: var(--text); text-decoration: none; }}
-.host-link:hover {{ color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }}
-.cve-grid {{ display: inline-grid; grid-template-columns: 3.7rem 4.1rem 4.6rem; align-items: center; gap: 0.35rem; font-variant-numeric: tabular-nums; }}
+.muted-cell {{ color: var(--muted); }}
+.status-dot-wrap {{ display: inline-flex; align-items: center; gap: 0.38rem; font-size: 0.78rem; font-weight: 600; }}
+.status-dot {{ inline-size: 7px; block-size: 7px; border-radius: 50%; flex-shrink: 0; }}
+.status-online {{ color: var(--ok-fg); }}
+.status-online .status-dot {{ background: #22c55e; }}
+.status-stale {{ color: var(--crit-fg); }}
+.status-stale .status-dot {{ background: #ef4444; }}
+.host-cell {{ display: flex; align-items: center; gap: 0.4rem; }}
+.host-link {{ color: var(--text); text-decoration: none; font-weight: 600; }}
+.host-link:hover {{ color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }}
+.hub-pill {{ display: inline-flex; align-items: center; gap: 0.2rem; padding: 0.05rem 0.38rem; border-radius: 5px; font-size: 0.66rem; font-weight: 700; letter-spacing: 0.04em; color: var(--accent); background: light-dark(rgba(3, 105, 161, 0.09), rgba(56, 189, 248, 0.14)); border: 1px solid light-dark(rgba(3, 105, 161, 0.25), rgba(56, 189, 248, 0.32)); }}
+.chip {{ display: inline-flex; align-items: center; padding: 0.06rem 0.42rem; border-radius: 5px; font-size: 0.72rem; font-weight: 700; line-height: 1.3; border: 1px solid transparent; white-space: nowrap; }}
+.chip-crit {{ background: var(--crit-bg); color: var(--crit-fg); border-color: var(--crit-bd); }}
+.chip-kev {{ background: var(--kev-bg); color: var(--kev-fg); border-color: var(--kev-bd); }}
+.chip-warn {{ background: var(--warn-bg); color: var(--warn-fg); border-color: var(--warn-bd); }}
+.chip-ok {{ background: var(--ok-bg); color: var(--ok-fg); border-color: var(--ok-bd); }}
+.cve-grid {{ display: inline-grid; grid-template-columns: 3.3rem 3.7rem 4.1rem; align-items: center; gap: 0.28rem; font-variant-numeric: tabular-nums; }}
 .cve-slot {{ display: inline-flex; align-items: center; }}
 .cve-zero {{ color: var(--muted); }}
-.toolbar {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 0.9rem; margin-bottom: 0.5rem; }}
-.search-bar {{ display: flex; flex-direction: column; gap: 0.25rem; flex: 1 1 280px; max-inline-size: 420px; }}
-.search-bar input {{ padding: 0.5rem 0.8rem; border: 1px solid var(--control-border); border-radius: 8px; background: var(--surface); color: var(--text); font-size: 0.9rem; }}
-.refresh-controls {{ display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }}
-.filter-status {{ margin: 0 0 0.65rem; font-size: 0.84rem; color: var(--muted); }}
-.empty-cell {{ text-align: center; color: var(--muted); font-style: italic; padding: 1rem; }}
-.toast-stack {{ position: fixed; inset-block-end: 1rem; inset-inline-end: 1rem; z-index: 80; display: flex; flex-direction: column; gap: 0.6rem; max-inline-size: min(380px, 92vw); pointer-events: none; }}
-.toast-card {{ position: relative; inset: auto; margin: 0; pointer-events: auto; background: var(--surface); color: var(--text); border: 1px solid #cf222e; border-inline-start: 5px solid #cf222e; border-radius: 10px; padding: 0.75rem 0.9rem; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.32); display: flex; flex-direction: column; gap: 0.35rem; }}
-.toast-head {{ display: flex; align-items: center; gap: 0.45rem; font-size: 0.86rem; }}
-.toast-close {{ margin-inline-start: auto; background: transparent; border: 1px solid var(--control-border); color: var(--text); border-radius: 6px; inline-size: 1.65rem; block-size: 1.65rem; cursor: pointer; font-weight: 700; line-height: 1; }}
-.toast-body {{ font-size: 0.82rem; color: var(--muted); word-break: break-word; }}
-.toast-link {{ font-size: 0.82rem; font-weight: 600; color: var(--accent); text-decoration: none; }}
+.row-ctrl-group {{ display: inline-flex; align-items: center; gap: 0.22rem; }}
+.row-ctrl-btn {{ padding: 0.16rem 0.42rem; border: 1px solid var(--border); border-radius: 5px; background: transparent; color: var(--muted); font-size: 0.71rem; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 0.2rem; }}
+tbody tr:hover .row-ctrl-btn {{ color: var(--text); border-color: var(--control-border); }}
+.row-ctrl-btn:hover:not(:disabled) {{ background: var(--bg); color: var(--text); }}
+.row-ctrl-danger:hover:not(:disabled) {{ color: var(--crit-fg); border-color: var(--crit-bd); background: var(--crit-bg); }}
+.row-ctrl-gear {{ padding: 0.16rem 0.36rem; }}
+.row-ctrl-btn:disabled {{ opacity: 0.45; cursor: wait; }}
+.empty-cell {{ text-align: center; color: var(--muted); font-style: italic; padding: 0.9rem; }}
+dialog.settings-modal {{ inline-size: min(760px, 94vw); max-block-size: 88vh; border: 1px solid var(--control-border); border-radius: 12px; background: var(--surface); color: var(--text); padding: 0; box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45); }}
+dialog.settings-modal::backdrop {{ background: rgba(0, 0, 0, 0.55); }}
+.modal-head {{ display: flex; justify-content: space-between; align-items: flex-start; gap: 0.75rem; padding: 0.85rem 1rem; border-bottom: 1px solid var(--border); }}
+.modal-head h2 {{ margin: 0; font-size: 1rem; }}
+.modal-tabs {{ display: flex; gap: 0.35rem; padding: 0.55rem 1rem 0; border-bottom: 1px solid var(--border); }}
+.modal-tab {{ padding: 0.4rem 0.75rem; border: none; border-bottom: 2px solid transparent; background: transparent; color: var(--muted); font-size: 0.81rem; font-weight: 600; cursor: pointer; }}
+.modal-tab[aria-selected="true"] {{ color: var(--text); border-bottom-color: var(--accent); }}
+.modal-body {{ padding: 0.85rem 1rem 1rem; display: flex; flex-direction: column; gap: 0.65rem; }}
+.settings-textarea {{ inline-size: 100%; min-block-size: 320px; max-block-size: 52vh; padding: 0.65rem; border: 1px solid var(--control-border); border-radius: 8px; background: var(--bg); color: var(--text); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.78rem; line-height: 1.45; resize: vertical; }}
+.modal-footer {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.6rem; }}
+.modal-actions {{ display: flex; align-items: center; gap: 0.45rem; }}
+.modal-status {{ font-size: 0.78rem; color: var(--muted); }}
+.mcp-pre {{ margin: 0; padding: 0.65rem 0.75rem; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.77rem; overflow: auto; white-space: pre-wrap; }}
+.toast-stack {{ position: fixed; inset-block-end: 0.9rem; inset-inline-end: 0.9rem; z-index: 80; display: flex; flex-direction: column; gap: 0.5rem; max-inline-size: min(360px, 92vw); pointer-events: none; }}
+.toast-card {{ position: relative; inset: auto; margin: 0; pointer-events: auto; background: var(--surface); color: var(--text); border: 1px solid var(--crit-bd); border-inline-start: 4px solid #dc2626; border-radius: 9px; padding: 0.65rem 0.8rem; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.32); display: flex; flex-direction: column; gap: 0.3rem; }}
+.toast-head {{ display: flex; align-items: center; gap: 0.4rem; font-size: 0.82rem; }}
+.toast-close {{ margin-inline-start: auto; background: transparent; border: 1px solid var(--border); color: var(--text); border-radius: 5px; inline-size: 1.5rem; block-size: 1.5rem; cursor: pointer; font-weight: 700; line-height: 1; }}
+.toast-body {{ font-size: 0.78rem; color: var(--muted); word-break: break-word; }}
+.toast-link {{ font-size: 0.78rem; font-weight: 600; color: var(--accent); text-decoration: none; }}
 .toast-link:hover {{ text-decoration: underline; }}
 .sr-only {{ position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }}
-.skip-link {{ position: absolute; inset-block-start: -100px; inset-inline-start: 1rem; z-index: 100; padding: 0.55rem 0.9rem; border-radius: 8px; background: #0969da; color: #ffffff; font-weight: 700; text-decoration: none; }}
-.skip-link:focus-visible {{ inset-block-start: 0.75rem; }}
-a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible, .table-wrapper:focus-visible, #main-content:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; box-shadow: 0 0 0 4px var(--surface); }}
-@media (prefers-reduced-motion: reduce) {{ * {{ transition: none !important; animation: none !important; }} }}
+.skip-link {{ position: absolute; inset-block-start: -100px; inset-inline-start: 1rem; z-index: 100; padding: 0.45rem 0.8rem; border-radius: 7px; background: #0f172a; color: #ffffff; font-weight: 700; text-decoration: none; }}
+.skip-link:focus-visible {{ inset-block-start: 0.6rem; }}
+a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, .table-wrapper:focus-visible, #main-content:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
+@media (prefers-reduced-motion: reduce) {{ .spinner {{ animation: none; }} * {{ transition: none !important; }} }}
 </style>
 </head>
 <body>
@@ -961,14 +1337,20 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 <div class="container">
 <header>
   <div class="brand-row">
-    <span class="brand-mark" aria-hidden="true">SM</span>
+    {shield_svg}
     <div>
-      <h1>Sentinel-Monitor Fleet Dashboard</h1>
-      <div class="meta">Updated <span id="fleet-generated-at">{generated_at}</span> | Hub v{version}</div>
+      <h1>Sentinel-Monitor Fleet</h1>
+      <div class="header-meta">
+        <span id="header-online" class="meta">{online}/{total} online</span>
+        <span class="meta">·</span>
+        <span class="meta">Updated <span id="fleet-generated-at">{updated_time}</span></span>
+        <span class="meta">·</span>
+        <span class="meta">Hub v{version}</span>
+        <span id="fleet-loading" class="loading-pill" hidden><span class="spinner" aria-hidden="true"></span><span>Refreshing...</span></span>
+      </div>
     </div>
   </div>
   <div class="header-right">
-    <div id="header-online" class="meta">{online}/{total} nodes online</div>
     <div class="theme-switch" role="group" aria-label="Color theme">
       <button type="button" class="theme-btn" data-theme="system" aria-pressed="true">System</button>
       <button type="button" class="theme-btn" data-theme="light" aria-pressed="false">Light</button>
@@ -992,38 +1374,32 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 </header>
 <main id="main-content" tabindex="-1">
 <div class="kpi-grid">
-  <div class="card card-ok"><div class="kpi-label">Fleet Nodes</div><div id="kpi-nodes" class="kpi-value">{online} / {total}</div></div>
-  <div class="card card-crit"><div class="kpi-label">Total Critical CVEs</div><div id="kpi-critical" class="kpi-value">{total_critical}</div></div>
-  <div class="card card-kev"><div class="kpi-label">Total CISA KEV</div><div id="kpi-kev" class="kpi-value">{total_kev}</div></div>
-  <div class="card card-eol"><div class="kpi-label">Total EOL / Outdated</div><div id="kpi-eol" class="kpi-value">{total_eol}</div></div>
+  <div class="card"><span class="kpi-label">Nodes</span><span id="kpi-nodes" class="kpi-value">{online} / {total}</span></div>
+  <div class="card"><span class="kpi-label">Critical CVEs</span><span id="kpi-critical" class="kpi-value kpi-crit">{total_critical}</span></div>
+  <div class="card"><span class="kpi-label">CISA KEV</span><span id="kpi-kev" class="kpi-value kpi-kev">{total_kev}</span></div>
+  <div class="card"><span class="kpi-label">EOL / Outdated</span><span id="kpi-eol" class="kpi-value kpi-warn">{total_eol}</span></div>
+</div>
+<div id="fleet-error-banner" class="error-banner" role="alert" hidden>
+  <span id="fleet-error-text"></span>
+  <button id="fleet-error-retry" type="button" class="ctrl-btn">Retry now</button>
 </div>
 <section id="fleet-controls-panel" class="controls-panel" aria-label="Local Fleet Controls" hidden>
-  <div class="controls-grid">
-    <div class="ctrl-group">
-      <span class="ctrl-label">Fleet &amp; Hub Control</span>
-      <div class="ctrl-row">
-        <button type="button" class="ctrl-btn" data-ctrl-action="hub-status" data-ctrl-scope="global">Hub Status</button>
-        <button type="button" class="ctrl-btn ctrl-btn-primary" data-ctrl-action="all-start" data-ctrl-scope="global">Start All</button>
-        <button type="button" class="ctrl-btn" data-ctrl-action="restart" data-ctrl-scope="global">Restart All</button>
-        <button type="button" class="ctrl-btn ctrl-btn-danger" data-ctrl-action="all-stop" data-ctrl-scope="global">Stop All</button>
-      </div>
-    </div>
-    <div class="ctrl-group">
-      <label class="ctrl-label" for="ctrl-host-select">Single Server</label>
-      <div class="ctrl-row">
-        <select id="ctrl-host-select" class="ctrl-select"></select>
-        <button type="button" class="ctrl-btn" data-ctrl-action="start" data-ctrl-scope="selected">Start</button>
-        <button type="button" class="ctrl-btn" data-ctrl-action="restart" data-ctrl-scope="selected">Restart</button>
-        <button type="button" class="ctrl-btn ctrl-btn-danger" data-ctrl-action="stop" data-ctrl-scope="selected">Stop</button>
-      </div>
-    </div>
-    <div class="ctrl-group">
-      <label class="ctrl-label" for="ctrl-onboard-host">Add Server to Fleet</label>
-      <div class="ctrl-row">
-        <input id="ctrl-onboard-host" class="ctrl-input" type="text" placeholder="SSH host alias (e.g. web03)">
-        <button type="button" class="ctrl-btn ctrl-btn-primary" data-ctrl-action="onboard" data-ctrl-scope="onboard">Onboard</button>
-      </div>
-    </div>
+  <div class="controls-bar">
+    <button type="button" class="ctrl-btn" data-ctrl-action="hub-status" data-ctrl-scope="global">Hub Status</button>
+    <button id="ctrl-hub-settings" type="button" class="ctrl-btn" title="Edit Hub config (hub.toml) &amp; Fleet MCP">Hub Config &amp; MCP</button>
+    <button type="button" class="ctrl-btn" data-ctrl-action="all-start" data-ctrl-scope="global">Start All</button>
+    <button type="button" class="ctrl-btn" data-ctrl-action="restart" data-ctrl-scope="global">Restart All</button>
+    <button type="button" class="ctrl-btn ctrl-btn-danger" data-ctrl-action="all-stop" data-ctrl-scope="global">Stop All</button>
+    <span class="ctrl-sep" aria-hidden="true"></span>
+    <label class="sr-only" for="ctrl-host-select">Select server</label>
+    <select id="ctrl-host-select" class="ctrl-select"></select>
+    <button type="button" class="ctrl-btn" data-ctrl-action="start" data-ctrl-scope="selected">Start</button>
+    <button type="button" class="ctrl-btn" data-ctrl-action="restart" data-ctrl-scope="selected">Restart</button>
+    <button type="button" class="ctrl-btn ctrl-btn-danger" data-ctrl-action="stop" data-ctrl-scope="selected">Stop</button>
+    <span class="ctrl-sep" aria-hidden="true"></span>
+    <label class="sr-only" for="ctrl-onboard-host">New server SSH alias</label>
+    <input id="ctrl-onboard-host" class="ctrl-input" type="text" placeholder="+ SSH host alias">
+    <button type="button" class="ctrl-btn" data-ctrl-action="onboard" data-ctrl-scope="onboard">Onboard</button>
   </div>
   <div id="ctrl-output-wrap" class="ctrl-output-wrap" hidden>
     <div class="ctrl-output-head">
@@ -1034,23 +1410,25 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
   </div>
 </section>
 <div class="toolbar">
-  <div class="search-bar">
-    <label for="fleet-search"><strong>Filter servers</strong></label>
-    <input id="fleet-search" type="search" placeholder="Filter by hostname, tag, or status...">
+  <div class="search-wrap">
+    <label class="sr-only" for="fleet-search">Filter servers</label>
+    <input id="fleet-search" type="search" placeholder="Filter servers by hostname, tag, or status...">
+    <p id="fleet-filter-status" class="filter-status" role="status" aria-live="polite" aria-atomic="true">{total}/{total} servers</p>
   </div>
   <div id="fleet-live-controls" class="refresh-controls" hidden>
-    <button id="fleet-refresh-now" class="ctrl-btn" type="button">Refresh now</button>
-    <button id="fleet-autorefresh-toggle" class="ctrl-btn" type="button" aria-pressed="true">Auto-refresh: ON (30s)</button>
+    <button id="fleet-refresh-now" class="ctrl-btn" type="button">Refresh</button>
+    <button id="fleet-autorefresh-toggle" class="ctrl-btn" type="button" aria-pressed="true">Auto 30s</button>
   </div>
 </div>
-<p id="fleet-filter-status" class="filter-status" role="status" aria-live="polite" aria-atomic="true">Showing {total} of {total} servers. Click any hostname for its full report.</p>
 <div id="fleet-table-region" tabindex="0" role="region" aria-label="Fleet servers table" class="table-wrapper">
 <table id="fleet-table">
-<thead><tr><th scope="col">Status</th><th scope="col">Hostname</th><th scope="col">Tags</th><th scope="col">CPU / RAM / Disk</th><th scope="col">Uptime</th><th scope="col">CRIT / HIGH / KEV</th><th scope="col">EOL Issues</th><th scope="col">DB / EP Failed</th><th scope="col">Version</th><th id="ctrl-col-header" scope="col" class="ctrl-col" hidden>Actions</th></tr></thead>
+<thead><tr><th scope="col">Status</th><th scope="col">Hostname</th><th scope="col">Tags</th><th scope="col">CPU · RAM · Disk</th><th scope="col">Uptime</th><th scope="col">CRIT / HIGH / KEV</th><th scope="col">EOL</th><th scope="col">DB/EP</th><th scope="col">Ver</th><th id="ctrl-col-header" scope="col" class="ctrl-col" hidden>Actions</th></tr></thead>
 <tbody>
 "##,
+        favicon = SHIELD_FAVICON_DATA_URI,
         theme_init = THEME_INIT_SCRIPT,
-        generated_at = escape_html(&Utc::now().to_rfc3339()),
+        shield_svg = SHIELD_LOGO_SVG,
+        updated_time = escape_html(&updated_time),
         version = escape_html(env!("CARGO_PKG_VERSION")),
         online = online_count,
         total = nodes.len(),
@@ -1062,9 +1440,9 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
     for n in nodes {
         let stale = now.saturating_sub(n.reported_at) > stale_after_secs;
         let (st_cls, st_lbl) = if stale {
-            ("st-fail", "STALE")
+            ("status-stale", "Stale")
         } else {
-            ("st-ok", "ONLINE")
+            ("status-online", "Online")
         };
         let tags = if n.tags.is_empty() {
             "-".to_string()
@@ -1073,7 +1451,7 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
         };
         let crit_slot = if n.critical_cves > 0 {
             format!(
-                "<span class=\"cve-slot\"><span class=\"badge st-fail\">C:{}</span></span>",
+                "<span class=\"cve-slot\"><span class=\"chip chip-crit\">C:{}</span></span>",
                 n.critical_cves
             )
         } else {
@@ -1086,21 +1464,32 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
         };
         let kev_slot = if n.kev_cves > 0 {
             format!(
-                "<span class=\"cve-slot\"><span class=\"badge st-kev\">KEV {}</span></span>",
+                "<span class=\"cve-slot\"><span class=\"chip chip-kev\">KEV {}</span></span>",
                 n.kev_cves
             )
         } else {
             "<span class=\"cve-slot cve-zero\"></span>".to_string()
         };
-        let eol_badge = if n.eol_issues > 0 {
-            format!("<span class=\"badge st-warn\">{}</span>", n.eol_issues)
+        let eol_cell = if n.eol_issues > 0 {
+            format!(
+                "<td><span class=\"chip chip-warn\">{}</span></td>",
+                n.eol_issues
+            )
         } else {
-            "0".to_string()
+            "<td class=\"muted-cell\">0</td>".to_string()
+        };
+        let checks_cell = if n.databases_unhealthy > 0 || n.endpoints_unhealthy > 0 {
+            format!(
+                "<td><span class=\"chip chip-crit\">{}/{}</span></td>",
+                n.databases_unhealthy, n.endpoints_unhealthy
+            )
+        } else {
+            "<td class=\"muted-cell\">0/0</td>".to_string()
         };
         let escaped_host = escape_html(&n.hostname);
         let _ = writeln!(
             html,
-            "<tr data-hostname=\"{host_attr}\"><td><span class=\"badge {st_cls}\">{st_lbl}</span></td><td><a class=\"host-link\" href=\"/report/node/{host_href}\"><strong><code>{host}</code></strong></a></td><td>{tags}</td><td>{cpu:.1}% / {ram} / {disk:.1}%</td><td>{uptime}</td><td><span class=\"cve-grid\">{crit_slot}{high_slot}{kev_slot}</span></td><td>{eol_badge}</td><td>{dbf} / {epf}</td><td><code>{ver}</code></td><td class=\"ctrl-col\" hidden></td></tr>",
+            "<tr data-hostname=\"{host_attr}\"><td><span class=\"status-dot-wrap {st_cls}\"><span class=\"status-dot\" aria-hidden=\"true\"></span>{st_lbl}</span></td><td class=\"host-cell\"><a class=\"host-link\" href=\"/report/node/{host_href}\"><code>{host}</code></a></td><td class=\"muted-cell\">{tags}</td><td>{cpu:.1}% &middot; {ram} &middot; {disk:.1}%</td><td class=\"muted-cell\">{uptime}</td><td><span class=\"cve-grid\">{crit_slot}{high_slot}{kev_slot}</span></td>{eol_cell}{checks_cell}<td class=\"muted-cell\"><code>{ver}</code></td><td class=\"ctrl-col\" hidden></td></tr>",
             host_attr = escaped_host,
             st_cls = st_cls,
             st_lbl = st_lbl,
@@ -1114,18 +1503,56 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
             crit_slot = crit_slot,
             high_slot = high_slot,
             kev_slot = kev_slot,
-            eol_badge = eol_badge,
-            dbf = n.databases_unhealthy,
-            epf = n.endpoints_unhealthy,
+            eol_cell = eol_cell,
+            checks_cell = checks_cell,
             ver = escape_html(&n.sentinel_version),
         );
     }
 
     html.push_str(
-        "<tr id=\"fleet-empty-row\" hidden><td colspan=\"9\" class=\"empty-cell\">No servers match the active filter.</td></tr>\n\
-         </tbody></table></div></main></div>\n\
-         <div id=\"fleet-toast-region\" role=\"region\" aria-label=\"Notifications\" class=\"toast-stack\"></div>\n\
-         <div id=\"fleet-alert-live\" class=\"sr-only\" aria-live=\"polite\" aria-atomic=\"true\"></div>\n<script>",
+        r##"<tr id="fleet-empty-row" hidden><td colspan="9" class="empty-cell">No servers match the active filter.</td></tr>
+</tbody></table></div></main></div>
+<dialog id="settings-dialog" class="settings-modal" aria-labelledby="settings-title">
+  <div class="modal-head">
+    <div>
+      <h2 id="settings-title">Server Settings</h2>
+      <div id="settings-sub" class="meta"></div>
+    </div>
+    <button id="settings-close" type="button" class="ctrl-btn" aria-label="Close settings">Close</button>
+  </div>
+  <div class="modal-tabs" role="tablist">
+    <button id="settings-tab-config" type="button" class="modal-tab" role="tab" aria-selected="true">TOML Config</button>
+    <button id="settings-tab-mcp" type="button" class="modal-tab" role="tab" aria-selected="false">MCP Client Setup</button>
+  </div>
+  <div id="settings-pane-config" class="modal-body" role="tabpanel">
+    <label class="sr-only" for="settings-editor">TOML configuration</label>
+    <textarea id="settings-editor" class="settings-textarea" spellcheck="false"></textarea>
+    <div class="modal-footer">
+      <span id="settings-status" class="modal-status" role="status" aria-live="polite"></span>
+      <div class="modal-actions">
+        <label class="meta"><input id="settings-restart-chk" type="checkbox" checked> Restart after save</label>
+        <button id="settings-reload" type="button" class="ctrl-btn">Reload</button>
+        <button id="settings-save" type="button" class="ctrl-btn">Validate &amp; Save</button>
+      </div>
+    </div>
+  </div>
+  <div id="settings-pane-mcp" class="modal-body" role="tabpanel" hidden>
+    <div class="meta">1. Open local SSH tunnel (from your Mac/workstation):</div>
+    <pre id="mcp-tunnel-pre" class="mcp-pre"></pre>
+    <div class="meta">2. Add this Streamable HTTP MCP server to Gemini / Antigravity / Cursor / Claude:</div>
+    <pre id="mcp-snippet-pre" class="mcp-pre"></pre>
+    <div class="modal-footer">
+      <span class="meta">Read-only MCP endpoint protected by Bearer token.</span>
+      <div class="modal-actions">
+        <button id="mcp-reveal-btn" type="button" class="ctrl-btn">Reveal token</button>
+        <button id="mcp-copy-btn" type="button" class="ctrl-btn">Copy JSON</button>
+      </div>
+    </div>
+  </div>
+</dialog>
+<div id="fleet-toast-region" role="region" aria-label="Notifications" class="toast-stack"></div>
+<div id="fleet-alert-live" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+<script>"##,
     );
     html.push_str(FLEET_OVERVIEW_SCRIPT);
     html.push_str("</script>\n</body></html>");
@@ -1139,9 +1566,9 @@ pub fn render_fleet_node_html(node: &FleetNodeReport, stale_after_secs: i64) -> 
     let now = Utc::now().timestamp();
     let stale = now.saturating_sub(node.reported_at) > stale_after_secs;
     let (st_cls, st_lbl) = if stale {
-        ("st-fail", "STALE")
+        ("status-stale", "Stale")
     } else {
-        ("st-ok", "ONLINE")
+        ("status-online", "Online")
     };
     let reported_iso = chrono::DateTime::from_timestamp(node.reported_at, 0)
         .map(|dt| dt.to_rfc3339())
@@ -1161,93 +1588,120 @@ pub fn render_fleet_node_html(node: &FleetNodeReport, stale_after_secs: i64) -> 
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
+<link rel="icon" type="image/svg+xml" href="{favicon}">
 <script>{theme_init}</script>
-<title>{host} | Sentinel-Monitor Fleet Report</title>
+<title>{host} | Sentinel-Monitor Fleet</title>
 <style>
 :root {{
   color-scheme: light dark;
-  --bg: light-dark(#f4f7fb, #0b0f17);
-  --surface: light-dark(#ffffff, #131a26);
-  --surface-alt: light-dark(#eef2f7, #1a2333);
-  --border: light-dark(#d8e0ea, #263244);
-  --control-border: light-dark(#6b7785, #7f8ea3);
+  --bg: light-dark(#f8fafc, #090c12);
+  --surface: light-dark(#ffffff, #11161f);
+  --surface-alt: light-dark(#f1f5f9, #171e2b);
+  --border: light-dark(#e2e8f0, #222b3a);
+  --control-border: light-dark(#94a3b8, #475569);
   --text: light-dark(#0f172a, #e6edf3);
-  --muted: light-dark(#526072, #8fa0b5);
-  --accent: light-dark(#0969da, #58a6ff);
-  --accent-solid-bg: light-dark(#0969da, #1d64c8);
-  --accent-solid-fg: #ffffff;
-  --shadow: light-dark(0 1px 3px rgba(15, 23, 42, 0.06), 0 4px 16px rgba(0, 0, 0, 0.35));
+  --muted: light-dark(#475569, #8b98ab);
+  --accent: light-dark(#0369a1, #38bdf8);
+  --accent-solid-bg: light-dark(#0f172a, #e2e8f0);
+  --accent-solid-fg: light-dark(#ffffff, #090c12);
+  --crit-bg: light-dark(#fef2f2, rgba(239, 68, 68, 0.16));
+  --crit-fg: light-dark(#b91c1c, #fca5a5);
+  --crit-bd: light-dark(#fecaca, rgba(239, 68, 68, 0.35));
+  --high-bg: light-dark(#fff7ed, rgba(249, 115, 22, 0.16));
+  --high-fg: light-dark(#9a3412, #fdba74);
+  --high-bd: light-dark(#fed7aa, rgba(249, 115, 22, 0.35));
+  --warn-bg: light-dark(#fffbeb, rgba(245, 158, 11, 0.16));
+  --warn-fg: light-dark(#92400e, #fcd34d);
+  --warn-bd: light-dark(#fde68a, rgba(245, 158, 11, 0.34));
+  --kev-bg: light-dark(#f5f3ff, rgba(139, 92, 246, 0.18));
+  --kev-fg: light-dark(#6d28d9, #c4b5fd);
+  --kev-bd: light-dark(#ddd6fe, rgba(139, 92, 246, 0.38));
+  --ok-bg: light-dark(#f0fdf4, rgba(34, 197, 94, 0.15));
+  --ok-fg: light-dark(#15803d, #86efac);
+  --ok-bd: light-dark(#bbf7d0, rgba(34, 197, 94, 0.32));
   font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
 }}
 :root:has(> head > meta[name="color-scheme"][content="dark"]) {{ color-scheme: dark; }}
 :root:has(> head > meta[name="color-scheme"][content="light"]) {{ color-scheme: light; }}
 * {{ box-sizing: border-box; }}
-body {{ margin: 0; background: var(--bg); color: var(--text); line-height: 1.5; }}
-.container {{ max-inline-size: 1380px; margin-inline: auto; padding: 1.35rem 1.25rem 3rem; }}
-header {{ border-bottom: 1px solid var(--border); padding-bottom: 1rem; margin-bottom: 1.25rem; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 1rem; }}
-h1 {{ margin: 0.35rem 0 0; font-size: 1.5rem; display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; letter-spacing: -0.015em; }}
-h2 {{ margin: 1.6rem 0 0.75rem; font-size: 1.15rem; }}
-.meta {{ color: var(--muted); font-size: 0.86rem; margin-top: 0.2rem; }}
-.back-link {{ display: inline-block; padding: 0.4rem 0.8rem; border: 1px solid var(--control-border); border-radius: 8px; background: var(--surface); color: var(--text); text-decoration: none; font-size: 0.85rem; font-weight: 600; }}
-.back-link:hover {{ border-color: var(--accent); color: var(--accent); }}
-.theme-switch {{ display: inline-flex; border: 1px solid var(--control-border); border-radius: 8px; overflow: hidden; background: var(--surface); }}
-.theme-btn {{ border: none; border-inline-end: 1px solid var(--border); background: transparent; color: var(--text); padding: 0.38rem 0.68rem; font-size: 0.8rem; font-weight: 600; cursor: pointer; }}
+body {{ margin: 0; background: var(--bg); color: var(--text); line-height: 1.45; }}
+.container {{ max-inline-size: 1420px; margin-inline: auto; padding: 0.75rem 1.15rem 2rem; }}
+header {{ border-bottom: 1px solid var(--border); padding-bottom: 0.65rem; margin-bottom: 0.85rem; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.75rem; }}
+.brand-row {{ display: flex; align-items: center; gap: 0.65rem; }}
+h1 {{ margin: 0; font-size: 1.2rem; display: flex; flex-wrap: wrap; align-items: center; gap: 0.55rem; }}
+h2 {{ margin: 1.2rem 0 0.55rem; font-size: 1.02rem; }}
+.meta {{ color: var(--muted); font-size: 0.79rem; margin-top: 0.12rem; }}
+.back-link {{ display: inline-block; padding: 0.28rem 0.65rem; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); color: var(--text); text-decoration: none; font-size: 0.79rem; font-weight: 600; }}
+.back-link:hover {{ background: var(--surface-alt); border-color: var(--control-border); }}
+.theme-switch {{ display: inline-flex; border: 1px solid var(--border); border-radius: 7px; overflow: hidden; background: var(--surface); }}
+.theme-btn {{ border: none; border-inline-end: 1px solid var(--border); background: transparent; color: var(--muted); padding: 0.28rem 0.58rem; font-size: 0.76rem; font-weight: 600; cursor: pointer; }}
 .theme-btn:last-child {{ border-inline-end: none; }}
 .theme-btn[aria-pressed="true"] {{ background: var(--accent-solid-bg); color: var(--accent-solid-fg); }}
-.jump-nav {{ display: flex; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 1.1rem; }}
-.jump-nav a {{ padding: 0.3rem 0.7rem; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--text); font-size: 0.8rem; font-weight: 600; text-decoration: none; }}
-.jump-nav a:hover {{ border-color: var(--accent); color: var(--accent); }}
-.kpi-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 0.85rem; margin-bottom: 1.25rem; }}
-.card {{ background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 0.9rem 1.05rem; box-shadow: var(--shadow); }}
-.card-crit {{ border-top: 3px solid #cf222e; }}
-.card-kev {{ border-top: 3px solid #8250df; }}
-.kpi-label {{ font-size: 0.74rem; text-transform: uppercase; letter-spacing: 0.05em; font-weight: 700; color: var(--muted); }}
-.kpi-value {{ font-size: 1.38rem; font-weight: 800; margin-top: 0.2rem; font-variant-numeric: tabular-nums; }}
-.kpi-sub {{ font-size: 0.81rem; color: var(--muted); margin-top: 0.15rem; }}
-.badge {{ display: inline-block; padding: 0.14rem 0.55rem; border: 1px solid transparent; border-radius: 999px; font-size: 0.74rem; font-weight: 700; white-space: nowrap; }}
-.st-ok, .st-current {{ background: #1a7f37; color: #ffffff; }}
-.st-fail, .sev-critical, .st-eol {{ background: #cf222e; color: #ffffff; }}
-.sev-high, .st-eol_soon {{ background: #b84a00; color: #ffffff; }}
-.sev-medium, .st-outdated, .st-warn {{ background: #8a6800; color: #ffffff; }}
-.sev-low {{ background: #1d64c8; color: #ffffff; }}
-.st-kev {{ background: #8250df; color: #ffffff; }}
-.st-ai {{ background: #0969da; color: #ffffff; }}
-.st-unknown {{ background: #59636e; color: #ffffff; }}
-.table-wrapper {{ overflow: auto; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); box-shadow: var(--shadow); }}
-table {{ width: 100%; border-collapse: separate; border-spacing: 0; font-size: 0.86rem; }}
-th, td {{ text-align: left; padding: 0.58rem 0.82rem; border-bottom: 1px solid var(--border); vertical-align: top; }}
-th {{ background: var(--surface-alt); font-weight: 700; font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.03em; color: var(--muted); white-space: nowrap; }}
+.jump-nav {{ display: flex; flex-wrap: wrap; gap: 0.4rem; margin-bottom: 0.75rem; }}
+.jump-nav a {{ padding: 0.22rem 0.6rem; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--muted); font-size: 0.76rem; font-weight: 600; text-decoration: none; }}
+.jump-nav a:hover {{ color: var(--text); border-color: var(--control-border); }}
+.kpi-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 0.6rem; margin-bottom: 0.9rem; }}
+.card {{ background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 0.6rem 0.85rem; }}
+.kpi-label {{ font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.04em; font-weight: 600; color: var(--muted); }}
+.kpi-value {{ font-size: 1.18rem; font-weight: 700; margin-top: 0.12rem; font-variant-numeric: tabular-nums; }}
+.kpi-sub {{ font-size: 0.75rem; color: var(--muted); margin-top: 0.1rem; }}
+.status-dot-wrap {{ display: inline-flex; align-items: center; gap: 0.35rem; font-size: 0.78rem; font-weight: 600; }}
+.status-dot {{ inline-size: 7px; block-size: 7px; border-radius: 50%; }}
+.status-online {{ color: var(--ok-fg); }}
+.status-online .status-dot {{ background: #22c55e; }}
+.status-stale {{ color: var(--crit-fg); }}
+.status-stale .status-dot {{ background: #ef4444; }}
+.badge {{ display: inline-block; padding: 0.08rem 0.45rem; border: 1px solid transparent; border-radius: 5px; font-size: 0.71rem; font-weight: 700; white-space: nowrap; }}
+.st-ok, .st-current {{ background: var(--ok-bg); color: var(--ok-fg); border-color: var(--ok-bd); }}
+.st-fail, .sev-critical, .st-eol {{ background: var(--crit-bg); color: var(--crit-fg); border-color: var(--crit-bd); }}
+.sev-high, .st-eol_soon {{ background: var(--high-bg); color: var(--high-fg); border-color: var(--high-bd); }}
+.sev-medium, .st-outdated, .st-warn {{ background: var(--warn-bg); color: var(--warn-fg); border-color: var(--warn-bd); }}
+.sev-low {{ background: var(--surface-alt); color: var(--text); border-color: var(--border); }}
+.st-kev {{ background: var(--kev-bg); color: var(--kev-fg); border-color: var(--kev-bd); }}
+.st-ai {{ background: var(--surface-alt); color: var(--accent); border-color: var(--border); }}
+.st-unknown {{ background: var(--surface-alt); color: var(--muted); border-color: var(--border); }}
+.table-wrapper {{ overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }}
+table {{ width: 100%; border-collapse: separate; border-spacing: 0; font-size: 0.82rem; }}
+th, td {{ text-align: left; padding: 0.42rem 0.7rem; border-bottom: 1px solid var(--border); vertical-align: top; }}
+th {{ background: var(--surface-alt); font-weight: 600; font-size: 0.71rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); white-space: nowrap; }}
 tbody tr:last-child td {{ border-bottom: none; }}
 tbody tr:hover {{ background: var(--surface-alt); }}
 .nowrap {{ white-space: nowrap; }}
 .adv-link {{ color: var(--accent); text-decoration: none; font-weight: 600; }}
 .adv-link:hover {{ text-decoration: underline; }}
-.toolbar {{ display: flex; flex-wrap: wrap; gap: 0.65rem; align-items: flex-end; margin-bottom: 0.55rem; }}
-.search-group {{ display: flex; flex-direction: column; gap: 0.25rem; flex: 1 1 260px; max-inline-size: 420px; }}
-.search-group input {{ padding: 0.48rem 0.78rem; border: 1px solid var(--control-border); border-radius: 8px; background: var(--surface); color: var(--text); font-size: 0.9rem; }}
-.filter-group {{ display: flex; flex-wrap: wrap; gap: 0.4rem; }}
-.filter-btn {{ padding: 0.42rem 0.75rem; border: 1px solid var(--control-border); border-radius: 8px; background: var(--surface); color: var(--text); font-size: 0.82rem; font-weight: 600; cursor: pointer; }}
+.toolbar {{ display: flex; flex-wrap: wrap; gap: 0.55rem; align-items: center; margin-bottom: 0.45rem; }}
+.search-group {{ flex: 1 1 240px; max-inline-size: 380px; }}
+.search-group input {{ inline-size: 100%; padding: 0.36rem 0.68rem; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); color: var(--text); font-size: 0.82rem; }}
+.filter-group {{ display: flex; flex-wrap: wrap; gap: 0.32rem; }}
+.filter-btn {{ padding: 0.3rem 0.62rem; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--muted); font-size: 0.77rem; font-weight: 600; cursor: pointer; }}
+.filter-btn:hover {{ color: var(--text); border-color: var(--control-border); }}
 .filter-btn[aria-pressed="true"] {{ background: var(--accent-solid-bg); color: var(--accent-solid-fg); border-color: var(--accent-solid-bg); }}
-.filter-status {{ margin: 0 0 0.6rem; font-size: 0.84rem; color: var(--muted); }}
-.empty-cell {{ text-align: center; color: var(--muted); font-style: italic; padding: 1rem; }}
-.skip-link {{ position: absolute; inset-block-start: -100px; inset-inline-start: 1rem; z-index: 100; padding: 0.55rem 0.9rem; border-radius: 8px; background: #0969da; color: #ffffff; font-weight: 700; text-decoration: none; }}
-.skip-link:focus-visible {{ inset-block-start: 0.75rem; }}
-a:focus-visible, button:focus-visible, input:focus-visible, .table-wrapper:focus-visible, #main-content:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; box-shadow: 0 0 0 4px var(--surface); }}
+.filter-status {{ margin: 0 0 0.45rem; font-size: 0.78rem; color: var(--muted); }}
+.empty-cell {{ text-align: center; color: var(--muted); font-style: italic; padding: 0.9rem; }}
+.sr-only {{ position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }}
+.skip-link {{ position: absolute; inset-block-start: -100px; inset-inline-start: 1rem; z-index: 100; padding: 0.45rem 0.8rem; border-radius: 7px; background: #0f172a; color: #ffffff; font-weight: 700; text-decoration: none; }}
+.skip-link:focus-visible {{ inset-block-start: 0.6rem; }}
+a:focus-visible, button:focus-visible, input:focus-visible, .table-wrapper:focus-visible, #main-content:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
 </style>
 </head>
 <body>
 <a class="skip-link" href="#main-content">Skip to main content</a>
 <div class="container">
 <header>
-  <div>
-    <a class="back-link" href="/report">&larr; Back to Fleet Dashboard</a>
-    <h1><code>{host}</code> <span class="badge {st_cls}">{st_lbl}</span></h1>
-    <div class="meta">Last reported {reported_iso} | Tags: {tags} | Sentinel-Monitor v{ver}</div>
+  <div class="brand-row">
+    {shield_svg}
+    <div>
+      <h1><code>{host}</code> <span class="status-dot-wrap {st_cls}"><span class="status-dot" aria-hidden="true"></span>{st_lbl}</span></h1>
+      <div class="meta">Reported {reported_iso} · Tags: {tags} · v{ver}</div>
+    </div>
   </div>
-  <div class="theme-switch" role="group" aria-label="Color theme">
-    <button type="button" class="theme-btn" data-theme="system" aria-pressed="true">System</button>
-    <button type="button" class="theme-btn" data-theme="light" aria-pressed="false">Light</button>
-    <button type="button" class="theme-btn" data-theme="dark" aria-pressed="false">Dark</button>
+  <div style="display:flex;align-items:center;gap:0.55rem;flex-wrap:wrap;">
+    <a class="back-link" href="/report">&larr; Fleet</a>
+    <div class="theme-switch" role="group" aria-label="Color theme">
+      <button type="button" class="theme-btn" data-theme="system" aria-pressed="true">System</button>
+      <button type="button" class="theme-btn" data-theme="light" aria-pressed="false">Light</button>
+      <button type="button" class="theme-btn" data-theme="dark" aria-pressed="false">Dark</button>
+    </div>
   </div>
 </header>
 <nav class="jump-nav" aria-label="Report sections">
@@ -1258,18 +1712,18 @@ a:focus-visible, button:focus-visible, input:focus-visible, .table-wrapper:focus
 </nav>
 <main id="main-content" tabindex="-1">
 <div class="kpi-grid">
-  <div class="card card-crit"><div class="kpi-label">Critical / High CVEs</div><div class="kpi-value">{crit} / {high}</div><div class="kpi-sub">Medium: {med} | Low: {low}</div></div>
-  <div class="card card-kev"><div class="kpi-label">CISA KEV / EOL Issues</div><div class="kpi-value">{kev} / {eol}</div><div class="kpi-sub">Tracked findings: {total_cves}</div></div>
+  <div class="card"><div class="kpi-label">Critical / High CVEs</div><div class="kpi-value">{crit} / {high}</div><div class="kpi-sub">Medium: {med} · Low: {low}</div></div>
+  <div class="card"><div class="kpi-label">CISA KEV / EOL Issues</div><div class="kpi-value">{kev} / {eol}</div><div class="kpi-sub">Tracked findings: {total_cves}</div></div>
   <div class="card"><div class="kpi-label">CPU Usage</div><div class="kpi-value">{cpu:.1}%</div><div class="kpi-sub">Load avg 1m: {load:.2}</div></div>
   <div class="card"><div class="kpi-label">Memory</div><div class="kpi-value">{ram_pct:.1}%</div><div class="kpi-sub">{ram_pair}</div></div>
-  <div class="card"><div class="kpi-label">Max Disk Usage</div><div class="kpi-value">{disk:.1}%</div><div class="kpi-sub">Listening ports: {ports}</div></div>
-  <div class="card"><div class="kpi-label">Uptime</div><div class="kpi-value">{uptime}</div><div class="kpi-sub">Endpoints: {ep_ok}/{ep_tot} | DBs: {db_ok}/{db_tot}</div></div>
+  <div class="card"><div class="kpi-label">Max Disk</div><div class="kpi-value">{disk:.1}%</div><div class="kpi-sub">Ports: {ports}</div></div>
+  <div class="card"><div class="kpi-label">Uptime</div><div class="kpi-value">{uptime}</div><div class="kpi-sub">EP: {ep_ok}/{ep_tot} · DB: {db_ok}/{db_tot}</div></div>
 </div>
 <section aria-labelledby="cve-heading">
 <h2 id="cve-heading">Security Findings &amp; CVEs (<span id="cve-visible-count">{total_cves}</span> shown)</h2>
 <div class="toolbar">
   <div class="search-group">
-    <label for="cve-search"><strong>Filter security findings</strong></label>
+    <label class="sr-only" for="cve-search">Filter security findings</label>
     <input id="cve-search" type="search" placeholder="Search CVE ID, package, ecosystem, or summary...">
   </div>
   <div class="filter-group" role="group" aria-label="Filter by severity">
@@ -1287,7 +1741,9 @@ a:focus-visible, button:focus-visible, input:focus-visible, .table-wrapper:focus
 <thead><tr><th scope="col">Severity</th><th scope="col">Advisory / CVE</th><th scope="col">Package</th><th scope="col">Version</th><th scope="col">Ecosystem</th><th scope="col">Summary</th></tr></thead>
 <tbody>
 "##,
+        favicon = SHIELD_FAVICON_DATA_URI,
         theme_init = THEME_INIT_SCRIPT,
+        shield_svg = SHIELD_LOGO_SVG,
         host = escape_html(&node.hostname),
         st_cls = st_cls,
         st_lbl = st_lbl,

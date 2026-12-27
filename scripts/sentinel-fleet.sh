@@ -35,6 +35,7 @@ LOCAL_PORT="${LOCAL_PORT:-8790}"
 WEB_PORT="${WEB_PORT:-8791}"
 FLEET_HOSTS="${FLEET_HOSTS:-}"
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=8 -o LogLevel=ERROR)
+TUNNEL_SUPERVISOR_PID=""
 
 die() {
     echo "Error: $*" >&2
@@ -133,36 +134,58 @@ cmd_open() {
     open_browser "$out_file"
 }
 
+cleanup_web() {
+    if [ -n "${TUNNEL_SUPERVISOR_PID:-}" ]; then
+        pkill -P "$TUNNEL_SUPERVISOR_PID" 2>/dev/null || true
+        kill "$TUNNEL_SUPERVISOR_PID" 2>/dev/null || true
+        TUNNEL_SUPERVISOR_PID=""
+    fi
+}
+
 cmd_web() {
-    require_hub
     command -v python3 >/dev/null 2>&1 || die "python3 is required for the local loopback dashboard proxy."
 
-    local token
-    token="$(read_hub_token hub_bearer_token)"
-    [ -n "$token" ] || die "Could not read hub_bearer_token from $HUB_SSH"
+    local token upstream_url
+    if [ -n "${SENTINEL_LOCAL_UPSTREAM:-}" ]; then
+        upstream_url="$SENTINEL_LOCAL_UPSTREAM"
+        token="${SENTINEL_LOCAL_TOKEN:-preview-token}"
+    else
+        require_hub
+        token="$(read_hub_token hub_bearer_token)"
+        [ -n "$token" ] || die "Could not read hub_bearer_token from $HUB_SSH"
+        upstream_url="http://127.0.0.1:${LOCAL_PORT}"
 
-    ssh "${SSH_OPTS[@]}" -o ExitOnForwardFailure=yes -N -L "127.0.0.1:${LOCAL_PORT}:${HUB_BIND}" "$HUB_SSH" &
-    local tunnel_pid=$!
+        (
+            while true; do
+                ssh "${SSH_OPTS[@]}" \
+                    -o ExitOnForwardFailure=yes \
+                    -o ServerAliveInterval=15 \
+                    -o ServerAliveCountMax=3 \
+                    -o TCPKeepAlive=yes \
+                    -N -L "127.0.0.1:${LOCAL_PORT}:${HUB_BIND}" "$HUB_SSH" || true
+                echo "[tunnel] SSH tunnel to ${HUB_SSH} disconnected; reconnecting in 3s..." >&2
+                sleep 3
+            done
+        ) &
+        TUNNEL_SUPERVISOR_PID=$!
+        trap cleanup_web EXIT INT TERM
 
-    cleanup_web() {
-        kill "$tunnel_pid" 2>/dev/null || true
-    }
-    trap cleanup_web EXIT INT TERM
-
-    local i
-    for i in 1 2 3 4 5 6 7 8 9 10; do
-        if curl -fsS --max-time 1 "http://127.0.0.1:${LOCAL_PORT}/healthz" >/dev/null 2>&1; then
-            break
-        fi
-        if ! kill -0 "$tunnel_pid" 2>/dev/null; then
-            die "SSH tunnel to ${HUB_SSH} (${HUB_BIND}) failed to start."
-        fi
-        sleep 0.5
-    done
+        local i
+        for i in 1 2 3 4 5 6 7 8 9 10; do
+            if curl -fsS --max-time 1 "${upstream_url}/healthz" >/dev/null 2>&1; then
+                break
+            fi
+            sleep 0.5
+        done
+    fi
 
     local url="http://127.0.0.1:${WEB_PORT}/report"
     echo "Live Fleet Dashboard: ${url} (auto-refreshes every 30s while tab is visible)"
-    echo "Local loopback only (127.0.0.1:${WEB_PORT} -> SSH tunnel -> ${HUB_SSH} ${HUB_BIND})."
+    if [ -n "${SENTINEL_LOCAL_UPSTREAM:-}" ]; then
+        echo "Local preview mode (127.0.0.1:${WEB_PORT} -> ${upstream_url})."
+    else
+        echo "Local loopback only (127.0.0.1:${WEB_PORT} -> auto-reconnecting SSH tunnel -> ${HUB_SSH} ${HUB_BIND})."
+    fi
     echo "Press Ctrl+C to stop."
 
     (
@@ -174,9 +197,11 @@ cmd_web() {
     self_path="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 
     SENTINEL_HUB_TOKEN="$token" \
-    SENTINEL_UPSTREAM="http://127.0.0.1:${LOCAL_PORT}" \
+    SENTINEL_UPSTREAM="$upstream_url" \
     SENTINEL_WEB_PORT="$WEB_PORT" \
     SENTINEL_HUB_SSH="$HUB_SSH" \
+    SENTINEL_HUB_BIND="$HUB_BIND" \
+    SENTINEL_LOCAL_PORT="$LOCAL_PORT" \
     SENTINEL_FLEET_HOSTS="$FLEET_HOSTS" \
     SENTINEL_FLEET_SCRIPT="$self_path" \
     python3 - <<'PY'
@@ -189,15 +214,19 @@ import secrets
 import socketserver
 import subprocess
 import urllib.error
+import urllib.parse
 import urllib.request
 
 TOKEN = os.environ["SENTINEL_HUB_TOKEN"]
 UPSTREAM = os.environ["SENTINEL_UPSTREAM"]
 PORT = int(os.environ["SENTINEL_WEB_PORT"])
 HUB_SSH = os.environ.get("SENTINEL_HUB_SSH", "")
+HUB_BIND = os.environ.get("SENTINEL_HUB_BIND", "127.0.0.1:8790")
+LOCAL_PORT = os.environ.get("SENTINEL_LOCAL_PORT", "8790")
 FLEET_HOSTS = [h for h in os.environ.get("SENTINEL_FLEET_HOSTS", "").split() if h]
 SCRIPT_PATH = os.environ["SENTINEL_FLEET_SCRIPT"]
 CSRF_TOKEN = secrets.token_hex(32)
+SSH_BASE = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "LogLevel=ERROR"]
 
 ALLOWED_EXACT = {"/", "/report", "/api/v1/nodes", "/api/v1/alerts", "/healthz"}
 ALLOWED_PREFIXES = ("/report/node/", "/api/v1/nodes/")
@@ -222,6 +251,33 @@ def is_allowed_path(path: str) -> bool:
             tail = path[len(prefix):]
             return bool(tail) and "/" not in tail
     return False
+
+
+def extract_toml_str(content: str, key: str) -> str:
+    m = re.search(rf'^\s*{re.escape(key)}\s*=\s*"([^"]*)"', content, re.MULTILINE)
+    return m.group(1) if m else ""
+
+
+def build_mcp_info(host: str, kind: str, content: str) -> dict:
+    if kind == "hub":
+        tok = extract_toml_str(content, "hub_bearer_token") or extract_toml_str(content, "bearer_token")
+        return {
+            "host": host,
+            "kind": "hub",
+            "mcp_url": f"http://127.0.0.1:{LOCAL_PORT}/mcp",
+            "token": tok,
+            "tunnel_cmd": f"my-fleet tunnel   # or: ssh -N -L 127.0.0.1:{LOCAL_PORT}:{HUB_BIND} {host}",
+        }
+    tok = extract_toml_str(content, "bearer_token")
+    bind = extract_toml_str(content, "bind_address") or "127.0.0.1:8787"
+    port = bind.rsplit(":", 1)[-1] if ":" in bind else "8787"
+    return {
+        "host": host,
+        "kind": "agent",
+        "mcp_url": f"http://127.0.0.1:{port}/mcp",
+        "token": tok,
+        "tunnel_cmd": f"ssh -N -L 127.0.0.1:{port}:{bind} {host}",
+    }
 
 
 FALLBACK_AUTOREFRESH = """
@@ -286,8 +342,122 @@ class LoopbackProxy(http.server.BaseHTTPRequestHandler):
             return False
         return True
 
+    def _check_csrf(self) -> bool:
+        provided = self.headers.get("X-Fleet-Control-Token", "")
+        return hmac.compare_digest(provided, CSRF_TOKEN)
+
+    def _handle_get_config(self, query: str):
+        if not self._check_loopback_origin() or not self._check_csrf():
+            self._send_json(403, {"ok": False, "error": "Forbidden"})
+            return
+        params = urllib.parse.parse_qs(query)
+        host = (params.get("host", [""])[0] or "").strip()
+        kind = (params.get("kind", ["agent"])[0] or "agent").strip()
+        if kind not in {"agent", "hub"}:
+            self._send_json(400, {"ok": False, "error": "Invalid config kind"})
+            return
+        allowed_hosts = set(FLEET_HOSTS) | ({HUB_SSH} if HUB_SSH else set())
+        if host not in allowed_hosts:
+            self._send_json(400, {"ok": False, "error": f"Unknown host '{host}'"})
+            return
+        rel_path = "~/.config/sentinel-monitor/hub.toml" if kind == "hub" else "~/.config/sentinel-monitor/config.toml"
+        remote_cmd = (
+            'cat "$HOME/.config/sentinel-monitor/hub.toml"'
+            if kind == "hub"
+            else 'cat "$HOME/.config/sentinel-monitor/config.toml"'
+        )
+        try:
+            proc = subprocess.run(
+                SSH_BASE + [host, remote_cmd],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            if proc.returncode != 0:
+                err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+                self._send_json(502, {"ok": False, "error": f"SSH read failed: {err}"})
+                return
+            content = proc.stdout
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "host": host,
+                    "kind": kind,
+                    "path": rel_path,
+                    "content": content,
+                    "mcp": build_mcp_info(host, kind, content),
+                },
+            )
+        except Exception as err:
+            self._send_json(502, {"ok": False, "error": str(err)})
+
+    def _handle_save_config(self, req_data: dict):
+        host = str(req_data.get("host", "")).strip()
+        kind = str(req_data.get("kind", "agent")).strip()
+        content = req_data.get("content", "")
+        restart = bool(req_data.get("restart", True))
+        if kind not in {"agent", "hub"} or not isinstance(content, str) or not content.strip():
+            self._send_json(400, {"ok": False, "error": "Invalid config payload"})
+            return
+        allowed_hosts = set(FLEET_HOSTS) | ({HUB_SSH} if HUB_SSH else set())
+        if host not in allowed_hosts:
+            self._send_json(400, {"ok": False, "error": f"Unknown host '{host}'"})
+            return
+
+        fname = "hub.toml" if kind == "hub" else "config.toml"
+        remote_script = (
+            f'set -eu; '
+            f'CFG_DIR="$HOME/.config/sentinel-monitor"; '
+            f'mkdir -p "$CFG_DIR"; chmod 700 "$CFG_DIR"; '
+            f'TMP=$(umask 077 && mktemp "$CFG_DIR/.{fname}.tmp.XXXXXX"); '
+            f'trap \'rm -f "$TMP"\' EXIT; '
+            f'cat > "$TMP"; chmod 600 "$TMP"; '
+            f'"$HOME/.local/bin/sentinel-monitor" --config "$TMP" check-config; '
+            f'mv -f "$TMP" "$CFG_DIR/{fname}"; chmod 600 "$CFG_DIR/{fname}"'
+        )
+        try:
+            proc = subprocess.run(
+                SSH_BASE + [host, remote_script],
+                input=content,
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            if proc.returncode != 0:
+                err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+                self._send_json(400, {"ok": False, "error": f"Validation failed (unchanged): {err}"})
+                return
+
+            msg = f"Validated and saved {fname} on {host}."
+            if restart:
+                restart_cmd = [SCRIPT_PATH, "hub-restart"] if kind == "hub" else [SCRIPT_PATH, "restart", host]
+                rproc = subprocess.run(
+                    restart_cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+                rtxt = (rproc.stdout or rproc.stderr or "").strip()
+                msg += f" Restart: {rtxt or ('ok' if rproc.returncode == 0 else 'failed')}"
+
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "message": msg,
+                    "mcp": build_mcp_info(host, kind, content),
+                },
+            )
+        except Exception as err:
+            self._send_json(500, {"ok": False, "error": str(err)})
+
     def do_GET(self):
-        path = self.path.split("?", 1)[0]
+        parsed = urllib.parse.urlsplit(self.path)
+        path = parsed.path
         if path == "/local/control/meta":
             if not self._check_loopback_origin():
                 self.send_error(403, "Forbidden")
@@ -301,6 +471,9 @@ class LoopbackProxy(http.server.BaseHTTPRequestHandler):
                     "csrf_token": CSRF_TOKEN,
                 },
             )
+            return
+        if path == "/local/config":
+            self._handle_get_config(parsed.query)
             return
 
         if not is_allowed_path(path):
@@ -333,35 +506,45 @@ class LoopbackProxy(http.server.BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(body)
         except urllib.error.HTTPError as err:
-            self.send_error(err.code, str(err.reason))
+            if path.startswith("/api/"):
+                self._send_json(err.code, {"error": f"Hub returned HTTP {err.code}: {err.reason}"})
+            else:
+                self.send_error(err.code, str(err.reason))
         except Exception:
-            self.send_error(502, "Bad Gateway")
+            if path.startswith("/api/"):
+                self._send_json(502, {"error": "Hub tunnel unreachable (reconnecting automatically...)"})
+            else:
+                self.send_error(502, "Hub tunnel unreachable - reconnecting automatically")
 
     def do_POST(self):
         path = self.path.split("?", 1)[0]
-        if path != "/local/control/action":
+        if path not in {"/local/control/action", "/local/config"}:
             self.send_error(404, "Not Found")
             return
         if not self._check_loopback_origin():
-            self._send_json(403, {"ok": False, "output": "Forbidden origin"})
+            self._send_json(403, {"ok": False, "error": "Forbidden origin", "output": "Forbidden origin"})
             return
-        provided_csrf = self.headers.get("X-Fleet-Control-Token", "")
-        if not hmac.compare_digest(provided_csrf, CSRF_TOKEN):
-            self._send_json(403, {"ok": False, "output": "Invalid control CSRF token"})
+        if not self._check_csrf():
+            self._send_json(403, {"ok": False, "error": "Invalid CSRF token", "output": "Invalid control CSRF token"})
             return
 
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             length = 0
-        if length <= 0 or length > 8192:
-            self._send_json(400, {"ok": False, "output": "Invalid request body size"})
+        max_len = 262144 if path == "/local/config" else 8192
+        if length <= 0 or length > max_len:
+            self._send_json(400, {"ok": False, "error": "Invalid request body size", "output": "Invalid request body size"})
             return
 
         try:
             req_data = json.loads(self.rfile.read(length).decode("utf-8"))
         except Exception:
-            self._send_json(400, {"ok": False, "output": "Invalid JSON body"})
+            self._send_json(400, {"ok": False, "error": "Invalid JSON body", "output": "Invalid JSON body"})
+            return
+
+        if path == "/local/config":
+            self._handle_save_config(req_data)
             return
 
         action = str(req_data.get("action", "")).strip()

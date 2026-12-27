@@ -1134,11 +1134,12 @@ mod tests {
         assert!(!node_csp.contains("script-src 'unsafe-inline'"));
 
         let node_html = node_html_resp.text().await.unwrap();
-        assert!(node_html.contains("Back to Fleet Dashboard"));
+        assert!(node_html.contains("href=\"/report\""));
         assert!(node_html.contains("CVE-2024-38474"));
         assert!(node_html.contains("php 8.1 is EOL"));
         assert!(node_html.contains("id=\"cve-search\""));
         assert!(node_html.contains("data-theme=\"dark\""));
+        assert!(node_html.contains("class=\"brand-shield\""));
         // Verify Security Findings & CVEs appear BEFORE OS & Runtime EOL on the node detail page
         let cve_pos = node_html.find("id=\"cve-heading\"").unwrap();
         let eol_pos = node_html.find("id=\"eol-heading\"").unwrap();
