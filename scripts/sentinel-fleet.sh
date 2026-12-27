@@ -228,7 +228,7 @@ SCRIPT_PATH = os.environ["SENTINEL_FLEET_SCRIPT"]
 CSRF_TOKEN = secrets.token_hex(32)
 SSH_BASE = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "LogLevel=ERROR"]
 
-ALLOWED_EXACT = {"/", "/report", "/api/v1/nodes", "/api/v1/alerts", "/healthz"}
+ALLOWED_EXACT = {"/", "/report", "/api/v1/nodes", "/api/v1/alerts", "/api/v1/history", "/healthz"}
 ALLOWED_PREFIXES = ("/report/node/", "/api/v1/nodes/")
 ALLOWED_ACTIONS = {"all-start", "all-stop", "restart", "start", "stop", "hub-status", "onboard"}
 HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -485,8 +485,9 @@ class LoopbackProxy(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             return
 
+        upstream_target = f"{UPSTREAM}{path}?{parsed.query}" if parsed.query else f"{UPSTREAM}{path}"
         req = urllib.request.Request(
-            f"{UPSTREAM}{path}",
+            upstream_target,
             headers={"Authorization": f"Bearer {TOKEN}"},
         )
         try:
