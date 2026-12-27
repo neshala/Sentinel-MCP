@@ -849,17 +849,21 @@ remote_agent_action() {
             has_sd=1
         fi
         stop_bg() {
-            pids=\$(ps -u \"\$USER\" -o pid=,args= | awk '(/sentinel-monitor/ || /sentinel-monito/) && / run(\$| )/ && !/awk/ {print \$1}')
+            find_agent_pids() {
+                ps -u \"\$USER\" -o pid=,comm=,args= | awk '(\$2 == \"sentinel-monito\" || \$0 ~ /sentinel-monitor/) && \$0 ~ / run(\$| )/ && \$0 !~ / hub(\$| )/ && !/awk/ {print \$1}'
+            }
+            pids=\$(find_agent_pids)
             if [ -n \"\$pids\" ]; then
                 kill \$pids >/dev/null 2>&1 || true
                 for _i in 1 2 3 4 5; do
-                    alive=\$(ps -u \"\$USER\" -o pid=,args= | awk '(/sentinel-monitor/ || /sentinel-monito/) && / run(\$| )/ && !/awk/ {print \$1}')
+                    alive=\$(find_agent_pids)
                     [ -z \"\$alive\" ] && break
                     sleep 0.5
                 done
-                alive=\$(ps -u \"\$USER\" -o pid=,args= | awk '(/sentinel-monitor/ || /sentinel-monito/) && / run(\$| )/ && !/awk/ {print \$1}')
+                alive=\$(find_agent_pids)
                 if [ -n \"\$alive\" ]; then
                     kill -9 \$alive >/dev/null 2>&1 || true
+                    sleep 0.5
                 fi
             fi
         }

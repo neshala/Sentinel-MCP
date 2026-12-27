@@ -65,7 +65,7 @@ fn render_header(frame: &mut Frame, area: Rect, app: &TuiApp) {
         )
     };
 
-    let header_line = Line::from(vec![
+    let mut header_spans = vec![
         Span::styled(
             " Sentinel-Monitor ",
             Style::default()
@@ -73,6 +73,18 @@ fn render_header(frame: &mut Frame, area: Rect, app: &TuiApp) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(format!("v{} | ", env!("CARGO_PKG_VERSION"))),
+    ];
+    if let Some(ref latest) = app.available_update {
+        header_spans.push(Span::styled(
+            format!(" [Update: {latest}] "),
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+        header_spans.push(Span::raw(" | "));
+    }
+    header_spans.extend([
         Span::styled(
             &snap.hostname,
             Style::default()
@@ -89,6 +101,7 @@ fn render_header(frame: &mut Frame, area: Rect, app: &TuiApp) {
         )),
         scan_tag,
     ]);
+    let header_line = Line::from(header_spans);
 
     let block = Block::default()
         .borders(Borders::ALL)

@@ -121,6 +121,34 @@ fn build_updater_client() -> Result<Client, reqwest::Error> {
         .build()
 }
 
+/// Lightweight non-blocking check against GitHub Releases API returning `Some("vX.Y.Z")`
+/// only when a strictly newer release is available than `CARGO_PKG_VERSION`.
+/// Silently returns `None` on offline hosts, rate limits, or timeouts.
+pub async fn check_latest_version(timeout: Duration) -> Option<String> {
+    let client = Client::builder()
+        .user_agent(concat!("sentinel-monitor/", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .build()
+        .ok()?;
+    let resp = client
+        .get(LATEST_RELEASE_API)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let rel: GithubRelease = resp.json().await.ok()?;
+    let tag = rel.tag_name.trim();
+    if is_newer_version(env!("CARGO_PKG_VERSION"), tag) {
+        Some(tag.to_string())
+    } else {
+        None
+    }
+}
+
 /// Spawn a background non-root self-updater task for `run` and `hub` daemons.
 ///
 /// Checks GitHub Releases every `interval_hours` (with an initial delay of 120s so startup

@@ -99,6 +99,7 @@ enum BgMessage {
         databases: Vec<DatabaseCheckResult>,
     },
     ScanDone(Result<(usize, usize, usize), String>),
+    LatestVersion(Option<String>),
 }
 
 /// Interactive terminal dashboard state.
@@ -123,6 +124,7 @@ pub struct TuiApp {
     pub refresh_in_progress: bool,
     pub scan_in_progress: bool,
     pub security_scan_completed: bool,
+    pub available_update: Option<String>,
     pub should_quit: bool,
 }
 
@@ -158,6 +160,7 @@ impl TuiApp {
             refresh_in_progress: false,
             scan_in_progress: false,
             security_scan_completed: false,
+            available_update: None,
             should_quit: false,
         };
         app.reload_from_storage(storage);
@@ -431,6 +434,15 @@ pub async fn run_tui(config: Config, storage: Storage, refresh_secs: u64) -> Res
     let refresh_interval = Duration::from_secs(refresh_secs.max(2));
     let mut last_refresh = Instant::now();
 
+    // Non-blocking background release check (silent when offline).
+    {
+        let tx_upd = tx.clone();
+        tokio::spawn(async move {
+            let latest = crate::updater::check_latest_version(Duration::from_secs(3)).await;
+            let _ = tx_upd.send(BgMessage::LatestVersion(latest));
+        });
+    }
+
     // Auto-trigger an initial non-root security & EOL scan when SQLite cache is empty
     // so fresh installations populate Security and EOL tabs immediately with zero config.
     if app.cve_findings.is_empty() && app.eol_findings.is_empty() {
@@ -482,6 +494,9 @@ pub async fn run_tui(config: Config, storage: Storage, refresh_secs: u64) -> Res
                 BgMessage::ScanDone(Err(err)) => {
                     app.scan_in_progress = false;
                     app.status_message = format!("Security scan error: {err}");
+                }
+                BgMessage::LatestVersion(latest) => {
+                    app.available_update = latest;
                 }
             }
         }

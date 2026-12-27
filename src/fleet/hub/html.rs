@@ -2274,7 +2274,15 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     const cpu = cpuNum.toFixed(1);
     const ram = n.ram_pair || `${Number(n.ram_usage_percent || 0).toFixed(1)}%`;
     const disk = Number(n.disk_max_used_percent || 0).toFixed(1);
-    tdMetrics.textContent = `${cpu}% · ${ram} · ${disk}%`;
+    const mGrid = document.createElement('span');
+    mGrid.className = 'metrics-grid';
+    const sCpu = document.createElement('span'); sCpu.className = 'm-cpu'; sCpu.textContent = `${cpu}%`;
+    const sep1 = document.createElement('span'); sep1.className = 'm-sep'; sep1.textContent = '·'; sep1.setAttribute('aria-hidden', 'true');
+    const sRam = document.createElement('span'); sRam.className = 'm-ram'; sRam.textContent = ram;
+    const sep2 = document.createElement('span'); sep2.className = 'm-sep'; sep2.textContent = '·'; sep2.setAttribute('aria-hidden', 'true');
+    const sDisk = document.createElement('span'); sDisk.className = 'm-disk'; sDisk.textContent = `${disk}%`;
+    mGrid.append(sCpu, sep1, sRam, sep2, sDisk);
+    tdMetrics.appendChild(mGrid);
     tr.appendChild(tdMetrics);
 
     const tdUptime = document.createElement('td');
@@ -3253,6 +3261,9 @@ input[type="checkbox"]::after {{ content: ""; inline-size: 4px; block-size: 8px;
 input[type="checkbox"]:hover {{ border-color: var(--text); }}
 input[type="checkbox"]:checked {{ background: var(--accent); border-color: var(--accent); }}
 input[type="checkbox"]:checked::after {{ transform: rotate(45deg) scale(1); }}
+.metrics-grid {{ display: inline-grid; grid-template-columns: 4.8ch 0.7ch 14.5ch 0.7ch 4.8ch; align-items: baseline; font-variant-numeric: tabular-nums; white-space: nowrap; }}
+.metrics-grid .m-cpu, .metrics-grid .m-ram, .metrics-grid .m-disk {{ text-align: right; }}
+.metrics-grid .m-sep {{ text-align: center; color: var(--muted); opacity: 0.65; }}
 .ver-wrap {{ display: inline-flex; align-items: center; gap: 0.28rem; }}
 .ver-upgrade-btn {{ inline-size: 20px; block-size: 20px; padding: 0; border: 1px solid var(--ok-bd); border-radius: 5px; background: var(--ok-bg); color: var(--ok-fg); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }}
 .ver-upgrade-btn:hover:not(:disabled) {{ filter: brightness(1.08); }}
@@ -3528,7 +3539,7 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
         let status_num = if stale { 0 } else { 1 };
         let _ = writeln!(
             html,
-            "<tr data-status=\"{status_num}\" data-hostname=\"{host_attr}\" data-tags=\"{tags_attr}\" data-cpu=\"{cpu:.2}\" data-uptime=\"{uptime_secs}\" data-cve=\"{cve_score}\" data-eol=\"{eol}\" data-checks=\"{checks_score}\" data-version=\"{ver_attr}\"><td class=\"status-col\"><span class=\"status-dot-only {st_cls}\" title=\"{st_lbl}\" aria-label=\"{st_lbl}\" role=\"img\"></span></td><td class=\"host-cell\"><div class=\"host-cell-inner\"><a class=\"host-link\" href=\"/report/node/{host_href}\"><code>{host}</code></a></div></td><td class=\"muted-cell\">{tags}</td><td>{cpu:.1}% &middot; {ram} &middot; {disk:.1}%</td><td class=\"muted-cell\">{uptime}</td>{cve_cell}{eol_cell}{checks_cell}<td class=\"muted-cell ver-cell\"><code>{ver}</code></td><td class=\"ctrl-col\" hidden></td></tr>",
+            "<tr data-status=\"{status_num}\" data-hostname=\"{host_attr}\" data-tags=\"{tags_attr}\" data-cpu=\"{cpu:.2}\" data-uptime=\"{uptime_secs}\" data-cve=\"{cve_score}\" data-eol=\"{eol}\" data-checks=\"{checks_score}\" data-version=\"{ver_attr}\"><td class=\"status-col\"><span class=\"status-dot-only {st_cls}\" title=\"{st_lbl}\" aria-label=\"{st_lbl}\" role=\"img\"></span></td><td class=\"host-cell\"><div class=\"host-cell-inner\"><a class=\"host-link\" href=\"/report/node/{host_href}\"><code>{host}</code></a></div></td><td class=\"muted-cell\">{tags}</td><td><span class=\"metrics-grid\"><span class=\"m-cpu\">{cpu:.1}%</span><span class=\"m-sep\" aria-hidden=\"true\">&middot;</span><span class=\"m-ram\">{ram}</span><span class=\"m-sep\" aria-hidden=\"true\">&middot;</span><span class=\"m-disk\">{disk:.1}%</span></span></td><td class=\"muted-cell\">{uptime}</td>{cve_cell}{eol_cell}{checks_cell}<td class=\"muted-cell ver-cell\"><code>{ver}</code></td><td class=\"ctrl-col\" hidden></td></tr>",
             status_num = status_num,
             host_attr = escaped_host,
             tags_attr = escape_html(&tags),

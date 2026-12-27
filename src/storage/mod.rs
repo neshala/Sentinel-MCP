@@ -337,6 +337,10 @@ impl Storage {
             params![cutoff_unix_secs],
         )?;
         tx.commit()?;
+        if snapshots_deleted > 0 || endpoints_deleted > 0 {
+            let _ = conn
+                .execute_batch("PRAGMA incremental_vacuum(200); PRAGMA wal_checkpoint(TRUNCATE);");
+        }
         Ok(PruneSummary {
             snapshots_deleted,
             endpoints_deleted,

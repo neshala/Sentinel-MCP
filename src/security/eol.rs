@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
@@ -122,7 +123,7 @@ pub fn map_runtime_to_eol_product(runtime_name: &str) -> Option<&'static str> {
         "openssl" => Some("openssl"),
         "docker" | "dockerd" => Some("docker-engine"),
         "redis" | "redis-server" | "redis-cli" => Some("redis"),
-        "httpd" | "apache2" => Some("apache"),
+        "httpd" | "apache2" => Some("apache-http-server"),
         "haproxy" => Some("haproxy"),
         "caddy" => Some("caddy"),
         "varnish" | "varnishd" => Some("varnish"),
@@ -254,9 +255,20 @@ pub fn evaluate_cycles(
     today: NaiveDate,
     checked_at: i64,
 ) -> EolCheckResult {
-    let latest_overall = cycles
-        .first()
-        .and_then(|c| c.latest.clone().or_else(|| Some(c.cycle.clone())));
+    let mut latest_overall: Option<String> = None;
+    for c in cycles {
+        let candidate = c.latest.as_deref().unwrap_or(c.cycle.as_str()).trim();
+        if candidate.is_empty() {
+            continue;
+        }
+        let is_better = match latest_overall.as_deref() {
+            None => true,
+            Some(cur) => compare_versions(candidate, cur) == Ordering::Greater,
+        };
+        if is_better {
+            latest_overall = Some(candidate.to_string());
+        }
+    }
 
     let matched = find_matching_cycle(installed_version, cycles);
 
@@ -274,6 +286,16 @@ pub fn evaluate_cycles(
             checked_at,
         };
     };
+
+    // Guarantee latest_overall is never lower than latest_in_cycle.
+    if let Some(ref in_cycle) = cycle.latest {
+        if latest_overall
+            .as_deref()
+            .is_none_or(|ov| compare_versions(in_cycle, ov) == Ordering::Greater)
+        {
+            latest_overall = Some(in_cycle.clone());
+        }
+    }
 
     let (is_eol, eol_date_str, days_until_eol) = match &cycle.eol {
         Some(EolValue::Bool(true)) => (true, Some("EOL".to_string()), Some(-1)),

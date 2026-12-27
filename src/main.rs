@@ -142,6 +142,15 @@ async fn cmd_status(path: &Path, json: bool) -> Result<()> {
     }
 
     print_human_status(&snapshot, &endpoints, &databases);
+    if let Some(latest) =
+        sentinel_monitor::updater::check_latest_version(Duration::from_millis(1500)).await
+    {
+        println!(
+            "\nUpdate available: {latest} (current: v{}) - run 'my-fleet upgrade' or re-run scripts/install.sh",
+            env!("CARGO_PKG_VERSION")
+        );
+    }
+
     Ok(())
 }
 
@@ -746,18 +755,26 @@ async fn cmd_run(path: &Path) -> Result<()> {
                 let bind = cfg.mcp.bind_address.clone();
                 let http_ct = ct.clone();
 
-                let http_task = tokio::spawn(async move {
-                    if let Err(err) =
-                        mcp::http::serve_http(mcp_server, &bind, bearer, http_ct).await
-                    {
-                        error!(error = %err, "MCP HTTP server failed");
+                tokio::select! {
+                    _ = shutdown_signal() => {
+                        info!("received shutdown signal, stopping services cleanly");
                     }
-                });
-
-                shutdown_signal().await;
-                info!("received shutdown signal, stopping services cleanly");
-                ct.cancel();
-                let _ = tokio::time::timeout(Duration::from_secs(3), http_task).await;
+                    res = mcp::http::serve_http(mcp_server, &bind, bearer, http_ct) => {
+                        if let Err(err) = res {
+                            error!(error = %err, "MCP HTTP server failed; stopping daemon to prevent duplicate/broken instance");
+                            ct.cancel();
+                            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                                let _ = collector_task.await;
+                                let _ = scanner_task.await;
+                                if let Some(t) = fleet_push_task {
+                                    let _ = t.await;
+                                }
+                            })
+                            .await;
+                            return Err(err);
+                        }
+                    }
+                }
             }
         }
     } else {

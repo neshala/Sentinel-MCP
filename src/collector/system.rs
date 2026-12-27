@@ -32,6 +32,9 @@ pub struct SystemCollector {
 
 impl SystemCollector {
     pub fn new(hostname_override: Option<String>, top_processes_count: usize) -> Self {
+        // Do not keep `/proc/<pid>/stat` file descriptors open between polls (prevents
+        // holding 1,000+ FDs open on large multi-core servers).
+        sysinfo::set_open_files_limit(0);
         let proc_refresh = ProcessRefreshKind::nothing().with_cpu().with_memory();
         let refresh_kind = RefreshKind::nothing()
             .with_cpu(CpuRefreshKind::nothing().with_cpu_usage())
