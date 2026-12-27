@@ -26,15 +26,20 @@ pub const REPORT_INLINE_SCRIPT: &str = r#"
   }
   function applyTheme(mode, persist) {
     const normalized = mode === 'light' || mode === 'dark' ? mode : 'system';
-    if (metaScheme) metaScheme.content = normalized === 'system' ? 'light dark' : normalized;
+    if (metaScheme && (persist || normalized !== 'system')) {
+      metaScheme.content = normalized === 'system' ? 'light dark' : normalized;
+    }
     if (persist) {
       try {
         if (normalized === 'system') window.localStorage.removeItem(THEME_KEY);
         else window.localStorage.setItem(THEME_KEY, normalized);
       } catch (_e) {}
     }
+    const effective = (metaScheme && (metaScheme.content === 'light' || metaScheme.content === 'dark'))
+      ? metaScheme.content
+      : normalized;
     for (const btn of themeButtons) {
-      btn.setAttribute('aria-pressed', String(btn.dataset.theme === normalized));
+      btn.setAttribute('aria-pressed', String(btn.dataset.theme === effective));
     }
   }
   applyTheme(getStoredTheme(), false);
@@ -231,9 +236,9 @@ pub fn render_html(data: &ReportData) -> String {
   --muted-dark: #8b98ab;
   --accent-light: #0369a1;
   --accent-dark: #38bdf8;
-  --accent-solid-bg-light: #0f172a;
-  --accent-solid-bg-dark: #e2e8f0;
-  --accent-solid-fg: light-dark(#ffffff, #090c12);
+  --accent-solid-bg-light: #e2e8f0;
+  --accent-solid-bg-dark: #334155;
+  --accent-solid-fg: light-dark(#0f172a, #f8fafc);
 
   --bg: var(--bg-light);
   --surface: var(--surface-light);

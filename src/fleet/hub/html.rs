@@ -144,6 +144,9 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
   let lastScopeHostsKey = '';
   let lastControlTrigger = null;
   let settingsOpenerEl = null;
+  let loadedConfigSnapshot = '';
+  let settingsLoading = false;
+  const settingsLoadingEl = document.getElementById('settings-loading');
 
   function setLoading(active) {
     if (loadingEl) loadingEl.hidden = !active;
@@ -871,7 +874,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     btn.addEventListener('click', (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
-      void loadHostSettings(alias, 'hub');
+      void loadHostSettings(alias, 'hub', btn);
     });
     return btn;
   }
@@ -1507,12 +1510,36 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     if (settingsFooter) settingsFooter.hidden = !isCfg;
   }
 
-  async function loadHostSettings(host, kind) {
+  function hasUnsavedSettingsChanges() {
+    if (settingsLoading || !settingsEditor || settingsEditor.disabled) return false;
+    if (activeSettingsTab === 'config' && configEditorMode === 'gui') {
+      applyGuiFormToToml();
+    }
+    return settingsEditor.value !== loadedConfigSnapshot;
+  }
+
+  function requestCloseSettings() {
+    if (!settingsDialog) return;
+    if (hasUnsavedSettingsChanges()) {
+      if (!window.confirm('You have unsaved configuration changes. Discard changes and close?')) {
+        return;
+      }
+    }
+    if (typeof settingsDialog.close === 'function') settingsDialog.close();
+    else settingsDialog.hidden = true;
+  }
+
+  async function loadHostSettings(host, kind, openerEl) {
     if (!controlMeta || !settingsDialog) return;
-    settingsOpenerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const candidate = openerEl instanceof HTMLElement
+      ? openerEl
+      : (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+    settingsOpenerEl = (candidate && candidate !== tableRegion && candidate !== document.body) ? candidate : null;
     activeSettingsTarget = { host, kind };
     activeSettingsTab = 'config';
     configEditorMode = 'raw';
+    loadedConfigSnapshot = '';
+    settingsLoading = true;
     mcpRevealToken = false;
     setConfigEditorMode('raw');
     switchSettingsTab('config');
@@ -1525,7 +1552,14 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
         ? '~/.config/sentinel-monitor/hub.toml + Fleet MCP setup'
         : '~/.config/sentinel-monitor/config.toml + Agent MCP setup';
     }
-    if (settingsGuiForm) settingsGuiForm.textContent = 'Loading configuration over SSH...';
+    if (settingsLoadingEl) {
+      settingsLoadingEl.hidden = false;
+      const lbl = settingsLoadingEl.querySelector('span:last-child');
+      if (lbl) lbl.textContent = `Loading configuration from ${host} over SSH...`;
+    }
+    if (settingsPaneRaw) settingsPaneRaw.hidden = true;
+    if (settingsPaneGui) settingsPaneGui.hidden = true;
+    if (settingsGuiForm) settingsGuiForm.textContent = '';
     if (settingsEditor) {
       settingsEditor.value = '';
       settingsEditor.disabled = true;
@@ -1549,11 +1583,12 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       if (!resp.ok || !data.ok) {
         throw new Error(data.error || `HTTP ${resp.status}`);
       }
+      loadedConfigSnapshot = data.content || '';
       if (settingsEditor) {
-        settingsEditor.value = data.content || '';
+        settingsEditor.value = loadedConfigSnapshot;
         settingsEditor.disabled = false;
       }
-      buildGuiFormFromToml(data.content || '', kind);
+      buildGuiFormFromToml(loadedConfigSnapshot, kind);
       if (settingsSaveBtn) settingsSaveBtn.disabled = false;
       if (settingsStatus) settingsStatus.textContent = `Loaded ${data.path || 'config.toml'}`;
       activeMcpData = data.mcp || null;
@@ -1562,6 +1597,10 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       if (settingsGuiForm) settingsGuiForm.textContent = '';
       if (settingsEditor) settingsEditor.value = '';
       if (settingsStatus) settingsStatus.textContent = `Failed to load config: ${err.message || err}`;
+    } finally {
+      settingsLoading = false;
+      if (settingsLoadingEl) settingsLoadingEl.hidden = true;
+      setConfigEditorMode(configEditorMode);
     }
   }
 
@@ -1591,6 +1630,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
         throw new Error(data.error || `HTTP ${resp.status}`);
       }
       if (settingsStatus) settingsStatus.textContent = data.message || 'Saved and validated.';
+      loadedConfigSnapshot = settingsEditor.value;
       activeMcpData = data.mcp || activeMcpData;
       renderMcpSnippet();
       window.setTimeout(() => { void refreshNodes(false); }, 1500);
@@ -1630,15 +1670,21 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     });
   }
   if (settingsCloseBtn && settingsDialog) {
-    settingsCloseBtn.addEventListener('click', () => {
-      if (typeof settingsDialog.close === 'function') settingsDialog.close();
-      else settingsDialog.hidden = true;
+    settingsCloseBtn.addEventListener('click', () => requestCloseSettings());
+    settingsDialog.addEventListener('cancel', (ev) => {
+      if (hasUnsavedSettingsChanges()) {
+        if (!window.confirm('You have unsaved configuration changes. Discard changes and close?')) {
+          ev.preventDefault();
+        }
+      }
     });
     settingsDialog.addEventListener('close', () => {
-      // Restore focus cleanly to the exact opener button (preventing browser fallback
-      // from focusing the scrollable .table-wrapper container on Escape).
-      window.requestAnimationFrame(() => {
-        if (settingsOpenerEl && document.contains(settingsOpenerEl)) {
+      // Restore focus cleanly to the exact opener button (never focus .table-wrapper).
+      const restore = () => {
+        if (document.activeElement === tableRegion && tableRegion) {
+          tableRegion.blur();
+        }
+        if (settingsOpenerEl && settingsOpenerEl !== tableRegion && document.contains(settingsOpenerEl)) {
           settingsOpenerEl.focus({ preventScroll: true });
           return;
         }
@@ -1656,7 +1702,9 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
         if (document.activeElement === tableRegion && tableRegion) {
           tableRegion.blur();
         }
-      });
+      };
+      restore();
+      window.requestAnimationFrame(restore);
     });
   }
   if (mcpRevealBtn) {
@@ -1692,7 +1740,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
   if (hubSettingsBtn) {
     hubSettingsBtn.addEventListener('click', () => {
       if (controlMeta && controlMeta.hub_ssh) {
-        void loadHostSettings(controlMeta.hub_ssh, 'hub');
+        void loadHostSettings(controlMeta.hub_ssh, 'hub', hubSettingsBtn);
       }
     });
   }
@@ -1797,7 +1845,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     gearBtn.title = `Settings & MCP config for ${alias}`;
     gearBtn.setAttribute('aria-label', `Settings for ${alias}`);
     gearBtn.appendChild(makeGearIcon(13));
-    gearBtn.addEventListener('click', () => { void loadHostSettings(alias, 'agent'); });
+    gearBtn.addEventListener('click', () => { void loadHostSettings(alias, 'agent', gearBtn); });
     grp.appendChild(gearBtn);
 
     td.appendChild(grp);
@@ -2565,8 +2613,8 @@ pub fn render_fleet_html(nodes: &[FleetNodeReport], stale_after_secs: i64) -> St
   --text: light-dark(#0f172a, #e6edf3);
   --muted: light-dark(#475569, #8b98ab);
   --accent: light-dark(#0369a1, #38bdf8);
-  --accent-solid-bg: light-dark(#0f172a, #e2e8f0);
-  --accent-solid-fg: light-dark(#ffffff, #090c12);
+  --accent-solid-bg: light-dark(#e2e8f0, #334155);
+  --accent-solid-fg: light-dark(#0f172a, #f8fafc);
   --crit-bg: light-dark(#fef2f2, rgba(239, 68, 68, 0.16));
   --crit-fg: light-dark(#b91c1c, #fca5a5);
   --crit-bd: light-dark(#fecaca, rgba(239, 68, 68, 0.35));
@@ -2715,6 +2763,7 @@ dialog.settings-modal::backdrop {{ background: rgba(0, 0, 0, 0.55); }}
 .modal-tab[aria-selected="true"] {{ color: var(--text); border-bottom-color: var(--accent); }}
 .modal-mode-btn {{ margin-bottom: 0.35rem; padding: 0.24rem 0.62rem; font-size: 0.76rem; }}
 .modal-body {{ padding: 0.9rem 1.05rem; display: flex; flex-direction: column; gap: 0.7rem; max-block-size: 58vh; overflow-y: auto; }}
+.modal-loading {{ display: flex; align-items: center; justify-content: center; gap: 0.6rem; min-block-size: 220px; color: var(--muted); font-size: 0.86rem; font-weight: 500; }}
 .gui-group {{ border: 1px solid var(--border); border-radius: 9px; padding: 0.65rem 0.85rem 0.75rem; margin: 0; background: var(--bg); }}
 .gui-group legend {{ font-size: 0.74rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); padding: 0 0.35rem; }}
 .gui-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 0.6rem 0.85rem; }}
@@ -2994,6 +3043,10 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
     <button id="settings-mode-toggle" type="button" class="ctrl-btn modal-mode-btn" aria-pressed="false" title="Switch to GUI form editor">GUI</button>
   </div>
   <div id="settings-pane-config" class="modal-body" role="tabpanel" aria-labelledby="settings-tab-config">
+    <div id="settings-loading" class="modal-loading" role="status" aria-live="polite" hidden>
+      <span class="spinner" aria-hidden="true"></span>
+      <span>Loading configuration over SSH...</span>
+    </div>
     <div id="settings-pane-raw">
       <label class="sr-only" for="settings-editor">TOML configuration</label>
       <textarea id="settings-editor" class="settings-textarea" spellcheck="false"></textarea>
@@ -3074,8 +3127,8 @@ pub fn render_fleet_node_html(node: &FleetNodeReport, stale_after_secs: i64) -> 
   --text: light-dark(#0f172a, #e6edf3);
   --muted: light-dark(#475569, #8b98ab);
   --accent: light-dark(#0369a1, #38bdf8);
-  --accent-solid-bg: light-dark(#0f172a, #e2e8f0);
-  --accent-solid-fg: light-dark(#ffffff, #090c12);
+  --accent-solid-bg: light-dark(#e2e8f0, #334155);
+  --accent-solid-fg: light-dark(#0f172a, #f8fafc);
   --crit-bg: light-dark(#fef2f2, rgba(239, 68, 68, 0.16));
   --crit-fg: light-dark(#b91c1c, #fca5a5);
   --crit-bd: light-dark(#fecaca, rgba(239, 68, 68, 0.35));
