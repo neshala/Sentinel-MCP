@@ -757,18 +757,18 @@ impl Storage {
             let mut update_stmt = tx.prepare_cached(
                 r#"
                 UPDATE cve_cache
-                SET severity = ?1, in_kev = ?2, ai_watchlist_match = ?3,
-                    summary = ?4, last_seen_at = ?5, raw_json = ?6
-                WHERE cve_id = ?7 AND package_name = ?8 AND package_version = ?9 AND ecosystem = ?10
+                SET severity = ?1, severity_rank = ?2, in_kev = ?3, ai_watchlist_match = ?4,
+                    summary = ?5, last_seen_at = ?6, raw_json = ?7
+                WHERE cve_id = ?8 AND package_name = ?9 AND package_version = ?10 AND ecosystem = ?11
                 "#,
             )?;
             let mut insert_stmt = tx.prepare_cached(
                 r#"
                 INSERT INTO cve_cache (
                     cve_id, package_name, package_version, ecosystem,
-                    severity, in_kev, ai_watchlist_match, summary,
+                    severity, severity_rank, in_kev, ai_watchlist_match, summary,
                     first_seen_at, last_seen_at, raw_json
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                 "#,
             )?;
 
@@ -786,9 +786,11 @@ impl Storage {
                     .optional()?;
 
                 let normalized_sev = item.severity.trim().to_ascii_uppercase();
+                let sev_rank = severity_rank_value(&normalized_sev);
                 if exists.is_some() {
                     update_stmt.execute(params![
                         normalized_sev,
+                        sev_rank,
                         i32::from(item.in_kev),
                         i32::from(item.ai_watchlist_match),
                         item.summary,
@@ -806,6 +808,7 @@ impl Storage {
                         item.package_version,
                         item.ecosystem,
                         normalized_sev,
+                        sev_rank,
                         i32::from(item.in_kev),
                         i32::from(item.ai_watchlist_match),
                         item.summary,
@@ -822,8 +825,9 @@ impl Storage {
         Ok(newly_discovered)
     }
 
-    /// Query cached CVEs with SQL `WHERE` pushdown for severity and KEV filtering,
-    /// reading the dedicated `ai_watchlist_match` column without parsing `raw_json`.
+    /// Query cached CVEs using distinct, index-backed SQL statements (zero `OR` optional
+    /// predicates and zero `CASE` temp sorts) so SQLite satisfies both filtering and ordering
+    /// directly via `idx_cve_cache_kev_rank` / `idx_cve_cache_sev_kev_rank`.
     pub fn query_cve_findings(
         &self,
         severity_filter: Option<&str>,
@@ -833,46 +837,83 @@ impl Storage {
             .map(|s| s.trim().to_ascii_uppercase())
             .filter(|s| !s.is_empty());
 
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<CveFinding> {
+            Ok(CveFinding {
+                cve_id: r.get(0)?,
+                package_name: r.get(1)?,
+                package_version: r.get(2)?,
+                ecosystem: r.get(3)?,
+                severity: r.get(4)?,
+                in_kev: r.get::<_, i32>(5)? != 0,
+                ai_watchlist_match: r.get::<_, i32>(6)? != 0,
+                summary: r.get(7)?,
+                first_seen_at: r.get(8)?,
+                last_seen_at: r.get(9)?,
+            })
+        };
+
         self.with_reader(|conn| {
-            let mut stmt = conn.prepare_cached(
-                r#"
-                SELECT
-                    cve_id, package_name, package_version, ecosystem,
-                    severity, in_kev, ai_watchlist_match, summary,
-                    first_seen_at, last_seen_at
-                FROM cve_cache
-                WHERE (?1 = 0 OR in_kev = 1)
-                  AND (?2 IS NULL OR severity = ?2)
-                ORDER BY in_kev DESC,
-                    CASE severity
-                        WHEN 'CRITICAL' THEN 1
-                        WHEN 'HIGH' THEN 2
-                        WHEN 'MEDIUM' THEN 3
-                        WHEN 'LOW' THEN 4
-                        ELSE 5
-                    END ASC,
-                    last_seen_at DESC
-                "#,
-            )?;
-
-            let rows = stmt.query_map(params![i32::from(kev_only), sev_param.as_deref()], |r| {
-                Ok(CveFinding {
-                    cve_id: r.get(0)?,
-                    package_name: r.get(1)?,
-                    package_version: r.get(2)?,
-                    ecosystem: r.get(3)?,
-                    severity: r.get(4)?,
-                    in_kev: r.get::<_, i32>(5)? != 0,
-                    ai_watchlist_match: r.get::<_, i32>(6)? != 0,
-                    summary: r.get(7)?,
-                    first_seen_at: r.get(8)?,
-                    last_seen_at: r.get(9)?,
-                })
-            })?;
-
             let mut results = Vec::new();
-            for row in rows {
-                results.push(row?);
+            match (kev_only, sev_param.as_deref()) {
+                (false, None) => {
+                    let mut stmt = conn.prepare_cached(
+                        r#"
+                        SELECT cve_id, package_name, package_version, ecosystem,
+                               severity, in_kev, ai_watchlist_match, summary,
+                               first_seen_at, last_seen_at
+                        FROM cve_cache
+                        ORDER BY in_kev DESC, severity_rank ASC, last_seen_at DESC
+                        "#,
+                    )?;
+                    for row in stmt.query_map([], map_row)? {
+                        results.push(row?);
+                    }
+                }
+                (true, None) => {
+                    let mut stmt = conn.prepare_cached(
+                        r#"
+                        SELECT cve_id, package_name, package_version, ecosystem,
+                               severity, in_kev, ai_watchlist_match, summary,
+                               first_seen_at, last_seen_at
+                        FROM cve_cache
+                        WHERE in_kev = 1
+                        ORDER BY severity_rank ASC, last_seen_at DESC
+                        "#,
+                    )?;
+                    for row in stmt.query_map([], map_row)? {
+                        results.push(row?);
+                    }
+                }
+                (false, Some(sev)) => {
+                    let mut stmt = conn.prepare_cached(
+                        r#"
+                        SELECT cve_id, package_name, package_version, ecosystem,
+                               severity, in_kev, ai_watchlist_match, summary,
+                               first_seen_at, last_seen_at
+                        FROM cve_cache
+                        WHERE severity = ?1
+                        ORDER BY in_kev DESC, last_seen_at DESC
+                        "#,
+                    )?;
+                    for row in stmt.query_map(params![sev], map_row)? {
+                        results.push(row?);
+                    }
+                }
+                (true, Some(sev)) => {
+                    let mut stmt = conn.prepare_cached(
+                        r#"
+                        SELECT cve_id, package_name, package_version, ecosystem,
+                               severity, in_kev, ai_watchlist_match, summary,
+                               first_seen_at, last_seen_at
+                        FROM cve_cache
+                        WHERE severity = ?1 AND in_kev = 1
+                        ORDER BY last_seen_at DESC
+                        "#,
+                    )?;
+                    for row in stmt.query_map(params![sev], map_row)? {
+                        results.push(row?);
+                    }
+                }
             }
             Ok(results)
         })
@@ -1170,6 +1211,95 @@ impl Storage {
             }
             Ok(out)
         })
+    }
+
+    /// Extract only `(hostname, tags, top_cves)` for nodes that have cached CVE findings,
+    /// avoiding deserialization of EOL/endpoint/database payloads during MCP CVE search.
+    pub fn list_fleet_node_cves(&self) -> Result<Vec<FleetNodeCveRow>, StorageError> {
+        let raw_rows: Vec<(String, String, Option<String>)> = self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(
+                r#"
+                SELECT
+                    hostname,
+                    tags_json,
+                    json_extract(payload_json, '$.top_cves')
+                FROM fleet_nodes
+                WHERE COALESCE(CAST(json_extract(payload_json, '$.critical_cves') AS INTEGER), 0)
+                    + COALESCE(CAST(json_extract(payload_json, '$.high_cves') AS INTEGER), 0)
+                    + COALESCE(CAST(json_extract(payload_json, '$.medium_cves') AS INTEGER), 0)
+                    + COALESCE(CAST(json_extract(payload_json, '$.low_cves') AS INTEGER), 0) > 0
+                   OR COALESCE(CAST(json_extract(payload_json, '$.kev_cves') AS INTEGER), 0) > 0
+                ORDER BY hostname ASC
+                "#,
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })?;
+
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for (hostname, tags_raw, cves_raw) in raw_rows {
+            let tags: Vec<String> = serde_json::from_str(&tags_raw).unwrap_or_default();
+            let cves: Vec<CveFinding> = cves_raw
+                .as_deref()
+                .and_then(|raw| serde_json::from_str(raw).ok())
+                .unwrap_or_default();
+            if !cves.is_empty() {
+                out.push((hostname, tags, cves));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Extract only `(hostname, tags, eol_findings)` for nodes with EOL/runtime lifecycle records,
+    /// avoiding deserialization of CVE/endpoint/database payloads during MCP EOL queries.
+    pub fn list_fleet_node_eols(&self) -> Result<Vec<FleetNodeEolRow>, StorageError> {
+        let raw_rows: Vec<(String, String, Option<String>)> = self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(
+                r#"
+                SELECT
+                    hostname,
+                    tags_json,
+                    json_extract(payload_json, '$.eol_findings')
+                FROM fleet_nodes
+                ORDER BY hostname ASC
+                "#,
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })?;
+
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for (hostname, tags_raw, eols_raw) in raw_rows {
+            let tags: Vec<String> = serde_json::from_str(&tags_raw).unwrap_or_default();
+            let eols: Vec<EolCheckResult> = eols_raw
+                .as_deref()
+                .and_then(|raw| serde_json::from_str(raw).ok())
+                .unwrap_or_default();
+            if !eols.is_empty() {
+                out.push((hostname, tags, eols));
+            }
+        }
+        Ok(out)
     }
 
     /// List all fleet nodes known to this Hub ordered by hostname.
@@ -1514,6 +1644,12 @@ impl Storage {
     }
 }
 
+/// Lightweight `(hostname, tags, top_cves)` row returned by `Storage::list_fleet_node_cves`.
+pub type FleetNodeCveRow = (String, Vec<String>, Vec<CveFinding>);
+
+/// Lightweight `(hostname, tags, eol_findings)` row returned by `Storage::list_fleet_node_eols`.
+pub type FleetNodeEolRow = (String, Vec<String>, Vec<EolCheckResult>);
+
 /// One historical fleet-wide telemetry aggregate point stored in SQLite.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct FleetHistoryPoint {
@@ -1792,6 +1928,16 @@ pub fn is_network_filesystem(_path: &Path) -> bool {
     false
 }
 
+fn severity_rank_value(sev_upper: &str) -> i32 {
+    match sev_upper {
+        "CRITICAL" => 1,
+        "HIGH" => 2,
+        "MEDIUM" => 3,
+        "LOW" => 4,
+        _ => 5,
+    }
+}
+
 fn apply_schema_and_migrations(conn: &Connection) -> Result<(), StorageError> {
     conn.execute_batch(schema::SCHEMA_SQL)?;
 
@@ -1809,6 +1955,41 @@ fn apply_schema_and_migrations(conn: &Connection) -> Result<(), StorageError> {
         )?;
         let _ = conn.execute(
             "UPDATE cve_cache SET ai_watchlist_match = COALESCE(CAST(json_extract(raw_json, '$.ai_watchlist_match') AS INTEGER), 0)",
+            [],
+        );
+    }
+
+    // Safe migration for pre-v0.5.8 databases lacking `severity_rank` on `cve_cache`.
+    let has_rank_col: bool = conn
+        .prepare("PRAGMA table_info(cve_cache)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(Result::ok)
+        .any(|col| col == "severity_rank");
+    if !has_rank_col {
+        conn.execute(
+            "ALTER TABLE cve_cache ADD COLUMN severity_rank INTEGER NOT NULL DEFAULT 5",
+            [],
+        )?;
+        let _ = conn.execute(
+            r#"
+            UPDATE cve_cache SET
+                severity = UPPER(TRIM(severity)),
+                severity_rank = CASE UPPER(TRIM(severity))
+                    WHEN 'CRITICAL' THEN 1
+                    WHEN 'HIGH' THEN 2
+                    WHEN 'MEDIUM' THEN 3
+                    WHEN 'LOW' THEN 4
+                    ELSE 5
+                END
+            "#,
+            [],
+        );
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_cve_cache_kev_rank ON cve_cache (in_kev DESC, severity_rank ASC, last_seen_at DESC)",
+            [],
+        );
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_cve_cache_sev_kev_rank ON cve_cache (severity, in_kev DESC, last_seen_at DESC)",
             [],
         );
     }

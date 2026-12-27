@@ -227,7 +227,7 @@ pub async fn query_osv_batch(
         let summary = detail
             .and_then(|d| d.summary.clone().or_else(|| d.details.clone()))
             .unwrap_or_else(|| format!("Vulnerability {cve_id} reported by OSV"));
-        let summary = truncate_summary(&summary, 280);
+        let summary = truncate_summary(&summary, 1200);
 
         let haystack =
             format!("{} {} {} {}", cve_id, pkg.name, pkg.ecosystem, summary).to_ascii_lowercase();

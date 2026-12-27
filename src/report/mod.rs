@@ -9,9 +9,56 @@ use crate::models::{
     EndpointCheckResult, EolCheckResult, EolStatus, SystemSnapshot,
 };
 
-/// Inline client-side script embedded in standalone and per-node HTML reports for CVE filtering.
+const REPORT_SHIELD_SVG: &str = r##"<svg class="brand-shield" viewBox="0 0 64 64" width="32" height="32" fill="none" aria-hidden="true"><defs><linearGradient id="sm-r-grad" x1="10" y1="8" x2="54" y2="56" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#f97316"/><stop offset="52%" stop-color="#94a3b8"/><stop offset="100%" stop-color="#38bdf8"/></linearGradient><clipPath id="sm-r-inner"><path d="M32 12L14 19v13c0 11.4 7.7 20.5 18 23.6 10.3-3.1 18-12.2 18-23.6V19L32 12z"/></clipPath></defs><path d="M32 4L9 13v18c0 14.8 9.9 26.6 23 30.5C45.1 57.6 55 45.8 55 31V13L32 4z" fill="#0d131d" stroke="url(#sm-r-grad)" stroke-width="2.6" stroke-linejoin="round"/><path d="M32 9.5L13.5 16.8v14.2c0 11.8 7.9 21.3 18.5 24.5 10.6-3.2 18.5-12.7 18.5-24.5V16.8L32 9.5z" fill="#0b111b" stroke="url(#sm-r-grad)" stroke-width="1.6" stroke-linejoin="round"/><g clip-path="url(#sm-r-inner)"><path d="M32 33L52 13v39H14l18-19z" fill="#38bdf8" fill-opacity="0.14"/><circle cx="32" cy="33" r="8" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="1.5"/><circle cx="32" cy="33" r="14.5" stroke="#38bdf8" stroke-opacity="0.38" stroke-width="1.4"/><circle cx="32" cy="33" r="21" stroke="#38bdf8" stroke-opacity="0.24" stroke-width="1.3"/><line x1="32" y1="33" x2="47" y2="18" stroke="#f97316" stroke-width="2.4" stroke-linecap="round"/><path d="M18.5 23.5l5.5 4.2-5.5 4.2" stroke="#f97316" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/><line x1="25.5" y1="32.5" x2="31" y2="32.5" stroke="#f97316" stroke-width="2.4" stroke-linecap="round"/></g></svg>"##;
+
+/// Inline client-side script embedded in standalone and per-node HTML reports for theme switching,
+/// CVE filtering, and expandable summaries.
 pub const REPORT_INLINE_SCRIPT: &str = r#"
 (() => {
+  const THEME_KEY = 'color-scheme';
+  const metaScheme = document.querySelector('meta[name="color-scheme"]');
+  const themeButtons = Array.from(document.querySelectorAll('.theme-btn'));
+  function getStoredTheme() {
+    try {
+      const v = window.localStorage.getItem(THEME_KEY);
+      return v === 'light' || v === 'dark' ? v : 'system';
+    } catch (_e) { return 'system'; }
+  }
+  function applyTheme(mode, persist) {
+    const normalized = mode === 'light' || mode === 'dark' ? mode : 'system';
+    if (metaScheme) metaScheme.content = normalized === 'system' ? 'light dark' : normalized;
+    if (persist) {
+      try {
+        if (normalized === 'system') window.localStorage.removeItem(THEME_KEY);
+        else window.localStorage.setItem(THEME_KEY, normalized);
+      } catch (_e) {}
+    }
+    for (const btn of themeButtons) {
+      btn.setAttribute('aria-pressed', String(btn.dataset.theme === normalized));
+    }
+  }
+  applyTheme(getStoredTheme(), false);
+  for (const btn of themeButtons) {
+    btn.addEventListener('click', () => applyTheme(btn.dataset.theme || 'system', true));
+  }
+
+  const cveTable = document.getElementById('cve-table');
+  if (cveTable) {
+    cveTable.addEventListener('click', (ev) => {
+      const btn = ev.target.closest('.summary-toggle');
+      if (!btn) return;
+      const cell = btn.closest('.summary-cell');
+      if (!cell) return;
+      const shortEl = cell.querySelector('.summary-short');
+      const fullEl = cell.querySelector('.summary-full');
+      const expanded = btn.getAttribute('aria-expanded') === 'true';
+      if (shortEl) shortEl.hidden = !expanded;
+      if (fullEl) fullEl.hidden = expanded;
+      btn.setAttribute('aria-expanded', String(!expanded));
+      btn.textContent = expanded ? 'Show all' : 'Show less';
+    });
+  }
+
   const input = document.getElementById('cve-search');
   const buttons = Array.from(document.querySelectorAll('.filter-btn'));
   const rows = Array.from(document.querySelectorAll('#cve-table tbody tr[data-sev]'));
@@ -168,25 +215,25 @@ pub fn render_html(data: &ReportData) -> String {
 <title>Sentinel-Monitor Report: {hostname}</title>
 <style>
 :root {{
-  --bg-light: #f6f8fa;
-  --bg-dark: #0d1117;
+  --bg-light: #f8fafc;
+  --bg-dark: #090c12;
   --surface-light: #ffffff;
-  --surface-dark: #161b22;
-  --surface-alt-light: #f0f3f7;
-  --surface-alt-dark: #1f2630;
-  --border-light: #d0d7de;
-  --border-dark: #30363d;
-  --control-border-light: #767676;
-  --control-border-dark: #8b949e;
-  --text-light: #1f2328;
+  --surface-dark: #11161f;
+  --surface-alt-light: #f1f5f9;
+  --surface-alt-dark: #171e2b;
+  --border-light: #e2e8f0;
+  --border-dark: #222b3a;
+  --control-border-light: #64748b;
+  --control-border-dark: #6b7280;
+  --text-light: #0f172a;
   --text-dark: #e6edf3;
-  --muted-light: #59636e;
-  --muted-dark: #8b949e;
-  --accent-light: #0969da;
-  --accent-dark: #58a6ff;
-  --accent-solid-bg-light: #0969da;
-  --accent-solid-bg-dark: #1d64c8;
-  --accent-solid-fg: #ffffff;
+  --muted-light: #475569;
+  --muted-dark: #8b98ab;
+  --accent-light: #0369a1;
+  --accent-dark: #38bdf8;
+  --accent-solid-bg-light: #0f172a;
+  --accent-solid-bg-dark: #e2e8f0;
+  --accent-solid-fg: light-dark(#ffffff, #090c12);
 
   --bg: var(--bg-light);
   --surface: var(--surface-light);
@@ -229,6 +276,9 @@ pub fn render_html(data: &ReportData) -> String {
     --accent-solid-bg: light-dark(var(--accent-solid-bg-light), var(--accent-solid-bg-dark));
   }}
 }}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) {{ color-scheme: dark; }}
+:root:has(> head > meta[name="color-scheme"][content="light"]) {{ color-scheme: light; }}
+[hidden] {{ display: none !important; }}
 
 * {{ box-sizing: border-box; }}
 body {{
@@ -346,21 +396,31 @@ section h2 {{
 }}
 .badge {{
   display: inline-block;
-  padding: 0.14rem 0.55rem;
+  padding: 0.1rem 0.5rem;
   border: 1px solid transparent;
-  border-radius: 999px;
-  font-size: 0.75rem;
+  border-radius: 6px;
+  font-size: 0.74rem;
   font-weight: 700;
   letter-spacing: 0.03em;
   white-space: nowrap;
 }}
-.sev-critical, .st-eol, .st-fail {{ background: #cf222e; color: #ffffff; }}
-.sev-high, .st-eol_soon {{ background: #b84a00; color: #ffffff; }}
-.sev-medium, .sev-warning, .st-outdated, .st-warning {{ background: #8a6800; color: #ffffff; }}
-.sev-low, .sev-info {{ background: #1d64c8; color: #ffffff; }}
-.st-current, .st-ok {{ background: #1a7f37; color: #ffffff; }}
-.st-unknown, .sev-unknown {{ background: #59636e; color: #ffffff; }}
-.kev-tag {{ background: #8250df; color: #ffffff; margin-left: 0.25rem; }}
+.sev-critical, .st-eol, .st-fail {{ background: light-dark(#fef2f2, rgba(239, 68, 68, 0.16)); color: light-dark(#b91c1c, #fca5a5); border-color: light-dark(#fecaca, rgba(239, 68, 68, 0.35)); }}
+.sev-high, .st-eol_soon {{ background: light-dark(#fff7ed, rgba(249, 115, 22, 0.16)); color: light-dark(#9a3412, #fdba74); border-color: light-dark(#fed7aa, rgba(249, 115, 22, 0.35)); }}
+.sev-medium, .sev-warning, .st-outdated, .st-warning {{ background: light-dark(#fffbeb, rgba(245, 158, 11, 0.16)); color: light-dark(#92400e, #fcd34d); border-color: light-dark(#fde68a, rgba(245, 158, 11, 0.34)); }}
+.sev-low, .sev-info {{ background: var(--surface-alt); color: var(--text); border-color: var(--border); }}
+.st-current, .st-ok {{ background: light-dark(#f0fdf4, rgba(34, 197, 94, 0.15)); color: light-dark(#15803d, #86efac); border-color: light-dark(#bbf7d0, rgba(34, 197, 94, 0.32)); }}
+.st-unknown, .sev-unknown {{ background: var(--surface-alt); color: var(--muted); border-color: var(--border); }}
+.kev-tag {{ background: light-dark(#f5f3ff, rgba(139, 92, 246, 0.18)); color: light-dark(#6d28d9, #c4b5fd); border-color: light-dark(#ddd6fe, rgba(139, 92, 246, 0.38)); margin-left: 0.25rem; }}
+.brand-row {{ display: flex; align-items: center; gap: 0.65rem; }}
+.brand-shield {{ flex-shrink: 0; display: block; }}
+.header-right {{ display: flex; align-items: center; gap: 0.7rem; flex-wrap: wrap; }}
+.theme-switch {{ display: inline-flex; border: 1px solid var(--control-border); border-radius: 7px; background: var(--surface); }}
+.theme-btn {{ border: none; border-inline-end: 1px solid var(--control-border); background: transparent; color: var(--muted); padding: 0.28rem 0.6rem; font-size: 0.77rem; font-weight: 600; cursor: pointer; }}
+.theme-btn:first-child {{ border-start-start-radius: 6px; border-end-start-radius: 6px; }}
+.theme-btn:last-child {{ border-inline-end: none; border-start-end-radius: 6px; border-end-end-radius: 6px; }}
+.theme-btn[aria-pressed="true"] {{ background: var(--accent-solid-bg); color: var(--accent-solid-fg); }}
+.summary-toggle {{ margin-inline-start: 0.35rem; padding: 0; border: none; background: transparent; color: var(--accent); font-size: 0.78rem; font-weight: 500; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }}
+.summary-toggle:hover {{ opacity: 0.8; }}
 
 .toolbar {{
   display: flex;
@@ -514,11 +574,21 @@ code {{
 <a class="skip-link" href="#main-content">Skip to main content</a>
 <div class="container">
 <header class="hero">
-  <div>
-    <h1>Sentinel-Monitor Report: <code>{hostname}</code></h1>
-    <div class="meta">Generated {generated_at} | Sentinel-Monitor v{version} | Non-root read-only report</div>
+  <div class="brand-row">
+    {shield_svg}
+    <div>
+      <h1>Sentinel-Monitor Report: <code>{hostname}</code></h1>
+      <div class="meta">Generated {generated_at} · Sentinel-Monitor v{version} · Non-root read-only report</div>
+    </div>
   </div>
-  <div class="meta">Uptime: {uptime} | Load: {l1:.2} / {l5:.2} / {l15:.2}</div>
+  <div class="header-right">
+    <div class="meta">Uptime: {uptime} · Load: {l1:.2} / {l5:.2} / {l15:.2}</div>
+    <div class="theme-switch" role="group" aria-label="Color theme">
+      <button type="button" class="theme-btn" data-theme="system" aria-pressed="true">System</button>
+      <button type="button" class="theme-btn" data-theme="light" aria-pressed="false">Light</button>
+      <button type="button" class="theme-btn" data-theme="dark" aria-pressed="false">Dark</button>
+    </div>
+  </div>
 </header>
 
 <nav class="section-nav" aria-label="Report sections">
@@ -559,6 +629,7 @@ code {{
   </div>
 </div>
 "##,
+        shield_svg = REPORT_SHIELD_SVG,
         hostname = escape_html(&data.hostname),
         generated_at = escape_html(&data.generated_at),
         version = escape_html(&data.sentinel_version),

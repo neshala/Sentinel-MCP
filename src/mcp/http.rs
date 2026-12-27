@@ -258,7 +258,10 @@ async fn render_live_http_report(server: SentinelMcpServer) -> Html<String> {
         recent_log_errors,
     };
 
-    Html(report::render_html(&data))
+    let html = tokio::task::spawn_blocking(move || report::render_html(&data))
+        .await
+        .unwrap_or_default();
+    Html(html)
 }
 
 fn extract_client_ip(req: &Request) -> IpAddr {

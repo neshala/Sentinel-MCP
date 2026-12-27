@@ -81,6 +81,7 @@ CREATE TABLE IF NOT EXISTS cve_cache (
     package_version TEXT NOT NULL,
     ecosystem TEXT NOT NULL,
     severity TEXT NOT NULL,
+    severity_rank INTEGER NOT NULL DEFAULT 5,
     in_kev INTEGER NOT NULL DEFAULT 0,
     ai_watchlist_match INTEGER NOT NULL DEFAULT 0,
     summary TEXT NOT NULL,
@@ -90,8 +91,11 @@ CREATE TABLE IF NOT EXISTS cve_cache (
     UNIQUE (cve_id, package_name, package_version, ecosystem)
 );
 
-CREATE INDEX IF NOT EXISTS idx_cve_cache_kev_sev
-    ON cve_cache (in_kev DESC, severity, last_seen_at DESC);
+CREATE INDEX IF NOT EXISTS idx_cve_cache_kev_rank
+    ON cve_cache (in_kev DESC, severity_rank ASC, last_seen_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_cve_cache_sev_kev_rank
+    ON cve_cache (severity, in_kev DESC, last_seen_at DESC);
 
 CREATE TABLE IF NOT EXISTS database_checks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

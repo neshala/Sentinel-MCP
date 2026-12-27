@@ -401,7 +401,7 @@ fn parse_nvd_response(
             continue;
         }
 
-        let summary = truncate_summary(raw_desc, 280);
+        let summary = truncate_summary(raw_desc, 1200);
         let haystack = format!(
             "{} {} {} {}",
             cve_id, target.runtime_name, target.product, summary

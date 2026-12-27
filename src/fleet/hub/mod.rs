@@ -310,7 +310,7 @@ impl FleetMcpServer {
         Parameters(params): Parameters<SearchFleetCvesParams>,
     ) -> CallToolResult {
         let storage = self.storage.clone();
-        let nodes = match tokio::task::spawn_blocking(move || storage.list_fleet_node_overviews())
+        let node_cves = match tokio::task::spawn_blocking(move || storage.list_fleet_node_cves())
             .await
         {
             Ok(Ok(list)) => list,
@@ -339,16 +339,13 @@ impl FleetMcpServer {
 
         let mut matches = Vec::new();
         const MAX_SEARCH_RESULTS: usize = 500;
-        'outer: for node in nodes {
-            if node.top_cves.is_empty() {
-                continue;
-            }
+        'outer: for (hostname, tags, top_cves) in node_cves {
             if let Some(t) = tag_filter {
-                if !node.tags.iter().any(|nt| nt.eq_ignore_ascii_case(t)) {
+                if !tags.iter().any(|nt| nt.eq_ignore_ascii_case(t)) {
                     continue;
                 }
             }
-            for cve in node.top_cves {
+            for cve in top_cves {
                 if kev_only && !cve.in_kev {
                     continue;
                 }
@@ -363,8 +360,8 @@ impl FleetMcpServer {
                     }
                 }
                 matches.push(json!({
-                    "hostname": node.hostname,
-                    "tags": node.tags,
+                    "hostname": hostname,
+                    "tags": tags,
                     "cve_id": cve.cve_id,
                     "severity": cve.severity,
                     "in_kev": cve.in_kev,
@@ -393,7 +390,7 @@ impl FleetMcpServer {
         Parameters(params): Parameters<FleetEolParams>,
     ) -> CallToolResult {
         let storage = self.storage.clone();
-        let nodes = match tokio::task::spawn_blocking(move || storage.list_fleet_node_overviews())
+        let node_eols = match tokio::task::spawn_blocking(move || storage.list_fleet_node_eols())
             .await
         {
             Ok(Ok(list)) => list,
@@ -411,22 +408,23 @@ impl FleetMcpServer {
             .filter(|s| !s.is_empty());
 
         let mut items = Vec::new();
-        for node in nodes {
+        for (hostname, tags, eol_findings) in node_eols {
             if let Some(t) = tag_filter {
-                if !node.tags.iter().any(|nt| nt.eq_ignore_ascii_case(t)) {
+                if !tags.iter().any(|nt| nt.eq_ignore_ascii_case(t)) {
                     continue;
                 }
             }
-            for eol in node.eol_findings {
+            for eol in eol_findings {
                 if only_issues && !eol.status.is_issue() {
                     continue;
                 }
                 items.push(json!({
-                    "hostname": node.hostname,
-                    "tags": node.tags,
+                    "hostname": hostname,
+                    "tags": tags,
                     "product": eol.product,
                     "installed_version": eol.installed_version,
                     "latest_in_cycle": eol.latest_in_cycle,
+                    "latest_overall": eol.latest_overall,
                     "eol_date": eol.eol_date,
                     "status": eol.status.as_str(),
                     "summary": eol.summary,
@@ -1372,6 +1370,34 @@ mod tests {
             "get_fleet_eol_summary",
         ] {
             assert!(names.contains(&expected), "missing fleet tool {expected}");
+        }
+
+        // Verify search_fleet_cves and get_fleet_eol_summary actually return ingested findings
+        for (req_id, tool_name, expected_needle) in [
+            (3, "search_fleet_cves", "CVE-2024-38474"),
+            (4, "get_fleet_eol_summary", "8.1.18"),
+        ] {
+            let mut call_req = client
+                .post(format!("http://{addr}/mcp"))
+                .header("Authorization", "Bearer hub-read-token")
+                .header("Accept", "application/json, text/event-stream")
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/call",
+                    "params": {
+                        "name": tool_name,
+                        "arguments": {}
+                    }
+                }));
+            if let Some(ref sid) = session_id {
+                call_req = call_req.header("mcp-session-id", sid);
+            }
+            let call_body = call_req.send().await.unwrap().text().await.unwrap();
+            assert!(
+                call_body.contains(expected_needle),
+                "MCP tool {tool_name} response missing {expected_needle}: {call_body}"
+            );
         }
 
         ct.cancel();

@@ -143,6 +143,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
   let mcpRevealToken = false;
   let lastScopeHostsKey = '';
   let lastControlTrigger = null;
+  let settingsOpenerEl = null;
 
   function setLoading(active) {
     if (loadingEl) loadingEl.hidden = !active;
@@ -676,13 +677,16 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     hoverLine.setAttribute('visibility', 'hidden');
     chartSvg.appendChild(hoverLine);
 
-    chartSvg.onmousemove = (ev) => {
-      const rect = chartSvg.getBoundingClientRect();
-      if (!rect.width) return;
-      const svgX = ((ev.clientX - rect.left) / rect.width) * W;
-      const targetTs = maxTs === minTs ? minTs : minTs + ((svgX - padL) / plotW) * tsSpan;
-      hoverLine.setAttribute('x1', Math.max(padL, Math.min(W - padR, svgX)).toFixed(1));
-      hoverLine.setAttribute('x2', Math.max(padL, Math.min(W - padR, svgX)).toFixed(1));
+    const uniqueTs = Array.from(new Set(renderedSeries.flatMap((s) => s.coords.map((c) => c.ts)))).sort((a, b) => a - b);
+    let multiKbIdx = Math.max(0, uniqueTs.length - 1);
+
+    const inspectAtTs = (targetTs, xOverride) => {
+      const xPos = typeof xOverride === 'number'
+        ? xOverride
+        : (maxTs === minTs ? padL + plotW / 2 : padL + ((targetTs - minTs) / tsSpan) * plotW);
+      const clampedX = Math.max(padL, Math.min(W - padR, xPos));
+      hoverLine.setAttribute('x1', clampedX.toFixed(1));
+      hoverLine.setAttribute('x2', clampedX.toFixed(1));
       hoverLine.setAttribute('visibility', 'visible');
 
       const hits = [];
@@ -700,6 +704,33 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       const topSummary = hits.slice(0, 5).map((h) => `${h.host}: ${formatMetricVal(h.val, meta)}`).join(' · ');
       const suffix = hits.length > 5 ? ` (+${hits.length - 5} more)` : '';
       setChartTooltip(`${tsStr} · ${topSummary}${suffix}`);
+    };
+
+    chartSvg.onmousemove = (ev) => {
+      const rect = chartSvg.getBoundingClientRect();
+      if (!rect.width) return;
+      const svgX = ((ev.clientX - rect.left) / rect.width) * W;
+      const targetTs = maxTs === minTs ? minTs : minTs + ((svgX - padL) / plotW) * tsSpan;
+      inspectAtTs(targetTs, svgX);
+    };
+    chartSvg.onkeydown = (ev) => {
+      if (!uniqueTs.length) return;
+      if (ev.key === 'ArrowLeft') {
+        ev.preventDefault();
+        multiKbIdx = Math.max(0, multiKbIdx - 1);
+        inspectAtTs(uniqueTs[multiKbIdx]);
+      } else if (ev.key === 'ArrowRight') {
+        ev.preventDefault();
+        multiKbIdx = Math.min(uniqueTs.length - 1, multiKbIdx + 1);
+        inspectAtTs(uniqueTs[multiKbIdx]);
+      }
+    };
+    chartSvg.onfocus = () => {
+      if (uniqueTs.length) inspectAtTs(uniqueTs[multiKbIdx]);
+    };
+    chartSvg.onblur = () => {
+      hoverLine.setAttribute('visibility', 'hidden');
+      setChartTooltip('');
     };
     chartSvg.onmouseleave = () => {
       hoverLine.setAttribute('visibility', 'hidden');
@@ -1236,6 +1267,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
 
   async function loadHostSettings(host, kind) {
     if (!controlMeta || !settingsDialog) return;
+    settingsOpenerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     activeSettingsTarget = { host, kind };
     activeSettingsTab = 'config';
     configEditorMode = 'raw';
@@ -1359,6 +1391,30 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     settingsCloseBtn.addEventListener('click', () => {
       if (typeof settingsDialog.close === 'function') settingsDialog.close();
       else settingsDialog.hidden = true;
+    });
+    settingsDialog.addEventListener('close', () => {
+      // Restore focus cleanly to the exact opener button (preventing browser fallback
+      // from focusing the scrollable .table-wrapper container on Escape).
+      window.requestAnimationFrame(() => {
+        if (settingsOpenerEl && document.contains(settingsOpenerEl)) {
+          settingsOpenerEl.focus({ preventScroll: true });
+          return;
+        }
+        const host = activeSettingsTarget.host;
+        if (host) {
+          const selector = activeSettingsTarget.kind === 'hub'
+            ? 'button.hub-pill'
+            : `button[aria-label="Settings for ${CSS.escape(host)}"]`;
+          const btn = document.querySelector(selector);
+          if (btn instanceof HTMLElement) {
+            btn.focus({ preventScroll: true });
+            return;
+          }
+        }
+        if (document.activeElement === tableRegion && tableRegion) {
+          tableRegion.blur();
+        }
+      });
     });
   }
   if (mcpRevealBtn) {
@@ -1737,7 +1793,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     if (!toastRegion) return;
     const toast = document.createElement('div');
     toast.className = 'toast-card';
-    toast.setAttribute('popover', 'manual');
+    toast.setAttribute('role', 'status');
 
     const head = document.createElement('div');
     head.className = 'toast-head';
@@ -1768,34 +1824,12 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     }
 
     toastRegion.appendChild(toast);
-    if (typeof toast.showPopover === 'function') {
-      try { toast.showPopover(); } catch (_e) {}
+    // Keep at most 4 stacked in-flow notifications; dismiss manually via Close button or Escape.
+    while (toastRegion.children.length > 4) {
+      toastRegion.firstElementChild.remove();
     }
-
-    let dismissTimer = null;
-    const removeToast = () => {
-      if (dismissTimer) clearTimeout(dismissTimer);
-      if (typeof toast.hidePopover === 'function') {
-        try { toast.hidePopover(); } catch (_e) {}
-      }
-      toast.remove();
-    };
-    const armTimer = () => {
-      if (dismissTimer) clearTimeout(dismissTimer);
-      dismissTimer = setTimeout(() => {
-        if (!toast.matches(':focus-within') && !toast.matches(':hover')) {
-          removeToast();
-        }
-      }, 12000);
-    };
-
-    closeBtn.addEventListener('click', removeToast);
-    toast.addEventListener('mouseenter', () => { if (dismissTimer) clearTimeout(dismissTimer); });
-    toast.addEventListener('mouseleave', armTimer);
-    toast.addEventListener('focusin', () => { if (dismissTimer) clearTimeout(dismissTimer); });
-    toast.addEventListener('focusout', armTimer);
-    armTimer();
-    announceAlert(`${ev.title}: ${ev.summary}. Actions available.`);
+    closeBtn.addEventListener('click', () => toast.remove());
+    announceAlert(`${ev.title}: ${ev.summary}. Press Escape or use Close to dismiss.`);
   }
 
   function renderAlertRow(item, isUnread) {
@@ -2118,6 +2152,17 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       btn.textContent = expanded ? 'Show all' : 'Show less';
     });
   }
+  for (const btn of document.querySelectorAll('.section-toggle-btn')) {
+    btn.addEventListener('click', () => {
+      const targetId = btn.getAttribute('aria-controls');
+      const body = targetId ? document.getElementById(targetId) : null;
+      if (!body) return;
+      const expanded = btn.getAttribute('aria-expanded') === 'true';
+      body.hidden = expanded;
+      btn.setAttribute('aria-expanded', String(!expanded));
+      btn.textContent = expanded ? 'Expand' : 'Collapse';
+    });
+  }
 })();
 "#;
 
@@ -2226,6 +2271,17 @@ pub(super) const NODE_REPORT_SCRIPT: &str = r#"
       if (fullEl) fullEl.hidden = expanded;
       btn.setAttribute('aria-expanded', String(!expanded));
       btn.textContent = expanded ? 'Show all' : 'Show less';
+    });
+  }
+  for (const btn of document.querySelectorAll('.section-toggle-btn')) {
+    btn.addEventListener('click', () => {
+      const targetId = btn.getAttribute('aria-controls');
+      const body = targetId ? document.getElementById(targetId) : null;
+      if (!body) return;
+      const expanded = btn.getAttribute('aria-expanded') === 'true';
+      body.hidden = expanded;
+      btn.setAttribute('aria-expanded', String(!expanded));
+      btn.textContent = expanded ? 'Expand' : 'Collapse';
     });
   }
 })();
@@ -2400,12 +2456,12 @@ tbody tr:hover {{ background: var(--surface-alt); }}
 .cve-slot {{ display: inline-flex; align-items: center; }}
 .cve-zero {{ color: var(--muted); }}
 .row-ctrl-group {{ display: inline-flex; align-items: center; gap: 0.22rem; }}
-.row-ctrl-btn {{ padding: 0.2rem 0.42rem; border: 1px solid var(--border); border-radius: 6px; background: transparent; color: var(--muted); font-size: 0.74rem; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }}
+.row-ctrl-btn {{ padding: 0.2rem 0.42rem; border: 1px solid light-dark(#cbd5e1, #334155); border-radius: 6px; background: transparent; color: light-dark(#64748b, #8b98ab); font-size: 0.74rem; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }}
 .row-ctrl-icon {{ inline-size: 26px; block-size: 26px; padding: 0; }}
-tbody tr:hover .row-ctrl-btn:not(:disabled) {{ color: var(--text); border-color: var(--control-border); }}
+tbody tr:hover .row-ctrl-btn:not(:disabled) {{ color: light-dark(#334155, #e6edf3); border-color: var(--control-border); }}
 .row-ctrl-btn:hover:not(:disabled) {{ background: var(--bg); color: var(--text); }}
 .row-ctrl-danger:hover:not(:disabled) {{ color: var(--crit-fg); border-color: var(--crit-bd); background: var(--crit-bg); }}
-.row-ctrl-btn:disabled {{ opacity: 0.32; cursor: not-allowed; }}
+.row-ctrl-btn:disabled {{ opacity: 0.28; cursor: not-allowed; }}
 .empty-cell {{ text-align: center; color: var(--muted); font-style: italic; padding: 1rem; }}
 dialog.settings-modal {{ inline-size: min(780px, 94vw); max-block-size: 88vh; border: 1px solid var(--control-border); border-radius: 12px; background: var(--surface); color: var(--text); padding: 0; box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45); }}
 dialog.settings-modal::backdrop {{ background: rgba(0, 0, 0, 0.55); }}
@@ -2843,8 +2899,12 @@ tbody tr:hover {{ background: var(--surface-alt); }}
 .nowrap {{ white-space: nowrap; }}
 .adv-link {{ color: var(--accent); text-decoration: none; font-weight: 600; }}
 .adv-link:hover {{ text-decoration: underline; }}
-.summary-toggle {{ margin-inline-start: 0.4rem; padding: 0.08rem 0.42rem; border: 1px solid var(--control-border); border-radius: 5px; background: var(--surface-alt); color: var(--accent); font-size: 0.73rem; font-weight: 600; cursor: pointer; }}
-.summary-toggle:hover {{ background: var(--bg); }}
+.section-head {{ display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; margin: 1.2rem 0 0.55rem; }}
+.section-head h2 {{ margin: 0; }}
+.section-toggle-btn {{ padding: 0.2rem 0.58rem; border: 1px solid var(--control-border); border-radius: 6px; background: var(--surface); color: var(--muted); font-size: 0.76rem; font-weight: 600; cursor: pointer; }}
+.section-toggle-btn:hover {{ color: var(--text); background: var(--surface-alt); }}
+.summary-toggle {{ margin-inline-start: 0.35rem; padding: 0; border: none; background: transparent; color: var(--accent); font-size: 0.78rem; font-weight: 500; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }}
+.summary-toggle:hover {{ opacity: 0.8; }}
 .toolbar {{ display: flex; flex-wrap: wrap; gap: 0.55rem; align-items: center; margin-bottom: 0.45rem; }}
 .search-group {{ flex: 1 1 240px; max-inline-size: 380px; }}
 .search-group input {{ inline-size: 100%; padding: 0.38rem 0.7rem; border: 1px solid var(--control-border); border-radius: 7px; background: var(--surface); color: var(--text); font-size: 0.84rem; }}
@@ -2898,7 +2958,11 @@ a:focus-visible, button:focus-visible, input:focus-visible, .table-wrapper:focus
   <div class="card"><div class="kpi-label">Uptime</div><div class="kpi-value">{uptime}</div><div class="kpi-sub">EP: {ep_ok}/{ep_tot} · DB: {db_ok}/{db_tot}</div></div>
 </div>
 <section aria-labelledby="cve-heading">
-<h2 id="cve-heading">Security Findings &amp; CVEs (<span id="cve-visible-count">{total_cves}</span> shown)</h2>
+<div class="section-head">
+  <h2 id="cve-heading">Security Findings &amp; CVEs (<span id="cve-visible-count">{total_cves}</span> shown)</h2>
+  <button type="button" class="section-toggle-btn" aria-expanded="true" aria-controls="cve-section-body">Collapse</button>
+</div>
+<div id="cve-section-body">
 <div class="toolbar">
   <div class="search-group">
     <label class="sr-only" for="cve-search">Filter security findings</label>
@@ -3022,16 +3086,23 @@ a:focus-visible, button:focus-visible, input:focus-visible, .table-wrapper:focus
 
     html.push_str(
         "<tr id=\"cve-empty-row\" hidden><td colspan=\"6\" class=\"empty-cell\">No security findings match the active filter.</td></tr>\n\
-         </tbody></table></div></section>",
+         </tbody></table></div></div></section>",
     );
 
-    html.push_str("<section aria-labelledby=\"eol-heading\"><h2 id=\"eol-heading\">OS &amp; Runtime Lifecycle (EOL / Outdated)</h2>");
+    html.push_str(
+        "<section aria-labelledby=\"eol-heading\">\
+         <div class=\"section-head\">\
+           <h2 id=\"eol-heading\">OS &amp; Runtime Lifecycle (EOL / Outdated)</h2>\
+           <button type=\"button\" class=\"section-toggle-btn\" aria-expanded=\"true\" aria-controls=\"eol-section-body\">Collapse</button>\
+         </div>\
+         <div id=\"eol-section-body\">",
+    );
     if node.eol_findings.is_empty() {
         html.push_str("<p class=\"meta\">No EOL or runtime lifecycle records reported.</p>");
     } else {
         html.push_str(
             "<div tabindex=\"0\" aria-label=\"OS and runtime EOL table\" class=\"table-wrapper\">\
-             <table><caption class=\"sr-only\">OS and runtime lifecycle findings</caption><thead><tr><th scope=\"col\">Status</th><th scope=\"col\">Product</th><th scope=\"col\">Installed</th><th scope=\"col\">Latest in Cycle</th><th scope=\"col\">EOL Date</th><th scope=\"col\">Summary</th></tr></thead><tbody>",
+             <table><caption class=\"sr-only\">OS and runtime lifecycle findings</caption><thead><tr><th scope=\"col\">Status</th><th scope=\"col\">Product</th><th scope=\"col\">Installed</th><th scope=\"col\">Latest in Cycle</th><th scope=\"col\">Latest Overall</th><th scope=\"col\">EOL Date</th><th scope=\"col\">Summary</th></tr></thead><tbody>",
         );
         for eol in &node.eol_findings {
             let st_cls = match eol.status {
@@ -3043,18 +3114,19 @@ a:focus-visible, button:focus-visible, input:focus-visible, .table-wrapper:focus
             };
             let _ = writeln!(
                 html,
-                "<tr><td><span class=\"badge {st_cls}\">{st_lbl}</span></td><td><strong>{prod}</strong></td><td><code>{inst}</code></td><td><code>{latest}</code></td><td class=\"nowrap\">{eol_date}</td><td>{summary}</td></tr>",
+                "<tr><td><span class=\"badge {st_cls}\">{st_lbl}</span></td><td><strong>{prod}</strong></td><td><code>{inst}</code></td><td><code>{latest}</code></td><td><code>{overall}</code></td><td class=\"nowrap\">{eol_date}</td><td>{summary}</td></tr>",
                 st_lbl = escape_html(eol.status.as_str()),
                 prod = escape_html(&eol.product),
                 inst = escape_html(&eol.installed_version),
                 latest = escape_html(eol.latest_in_cycle.as_deref().unwrap_or("-")),
+                overall = escape_html(eol.latest_overall.as_deref().unwrap_or("-")),
                 eol_date = escape_html(eol.eol_date.as_deref().unwrap_or("-")),
                 summary = escape_html(&eol.summary),
             );
         }
         html.push_str("</tbody></table></div>");
     }
-    html.push_str("</section>");
+    html.push_str("</div></section>");
 
     if !node.databases.is_empty() {
         html.push_str(
