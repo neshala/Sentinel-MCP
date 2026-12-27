@@ -38,9 +38,13 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::alerts::channels::compute_hmac_signature;
+use crate::alerts::{channels::compute_hmac_signature, rules::PendingAlert, AlertEngine};
+use crate::config::AlertSeverity;
 use crate::mcp::http::security_headers_middleware;
-use crate::models::{format_memory_pair, format_uptime, FleetNodeReport};
+use crate::models::{
+    format_memory_pair, format_uptime, AlertCategory, AlertPayload, FleetAlertEvent,
+    FleetNodeReport,
+};
 use crate::report::csp_sha256_source;
 use crate::storage::Storage;
 
@@ -138,6 +142,7 @@ struct IngestState {
     stale_after_secs: i64,
     last_agg_ts: Arc<std::sync::atomic::AtomicI64>,
     last_node_ts: Arc<Mutex<HashMap<String, i64>>>,
+    alerts: Option<Arc<AlertEngine>>,
 }
 
 #[derive(Clone)]
@@ -471,6 +476,27 @@ pub fn build_hub_router(
     stale_after_secs: i64,
     ct: CancellationToken,
 ) -> Router {
+    build_hub_router_with_alerts(
+        storage,
+        bearer_token,
+        ingest_token,
+        hmac_secret,
+        stale_after_secs,
+        None,
+        ct,
+    )
+}
+
+/// Build the Fleet Hub router with optional Hub-level outbound alerting (`[[alerts.webhooks]]` / `[alerts.telegram]`).
+pub fn build_hub_router_with_alerts(
+    storage: Storage,
+    bearer_token: String,
+    ingest_token: String,
+    hmac_secret: Option<String>,
+    stale_after_secs: i64,
+    alerts: Option<Arc<AlertEngine>>,
+    ct: CancellationToken,
+) -> Router {
     let http_config = StreamableHttpServerConfig::default().with_cancellation_token(ct);
     let mcp_server = FleetMcpServer::new(storage.clone(), stale_after_secs);
     let mcp_service: StreamableHttpService<FleetMcpServer, LocalSessionManager> =
@@ -493,6 +519,7 @@ pub fn build_hub_router(
         stale_after_secs,
         last_agg_ts: Arc::new(std::sync::atomic::AtomicI64::new(0)),
         last_node_ts: Arc::new(Mutex::new(HashMap::new())),
+        alerts,
     };
 
     let ingest_routes = Router::new()
@@ -536,7 +563,9 @@ pub fn build_hub_router(
         ))
 }
 
-/// Start the central Fleet Hub HTTP + MCP server until `ct` is cancelled.
+/// Start the central Fleet Hub HTTP + MCP server (plus optional Hub-level outbound alerting
+/// for all fleet events and stale/offline nodes) until `ct` is cancelled.
+#[allow(clippy::too_many_arguments)]
 pub async fn serve_hub(
     storage: Storage,
     bind_address: &str,
@@ -544,17 +573,75 @@ pub async fn serve_hub(
     ingest_token: String,
     hmac_secret: Option<String>,
     stale_after_secs: i64,
+    alerts: Option<Arc<AlertEngine>>,
     ct: CancellationToken,
 ) -> anyhow::Result<()> {
     let addr: SocketAddr = bind_address.parse()?;
-    let router = build_hub_router(
-        storage,
+    let router = build_hub_router_with_alerts(
+        storage.clone(),
         bearer_token,
         ingest_token,
         hmac_secret,
         stale_after_secs,
+        alerts.clone(),
         ct.clone(),
     );
+
+    // Optional background stale/offline node watcher for Hub-level outbound webhooks & Telegram.
+    let stale_watcher = alerts.map(|engine| {
+        let storage_w = storage.clone();
+        let ct_w = ct.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(60));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = ct_w.cancelled() => break,
+                    _ = ticker.tick() => {
+                        let st = storage_w.clone();
+                        let summaries = tokio::task::spawn_blocking(move || {
+                            st.list_fleet_node_summaries().unwrap_or_default()
+                        })
+                        .await
+                        .unwrap_or_default();
+                        let now = Utc::now().timestamp();
+                        let mut pending = Vec::new();
+                        for n in summaries {
+                            let age = now.saturating_sub(n.reported_at);
+                            if age > stale_after_secs {
+                                pending.push(PendingAlert {
+                                    rule_key: format!("fleet:stale:{}", n.hostname),
+                                    payload: AlertPayload {
+                                        event_id: Uuid::new_v4().to_string(),
+                                        timestamp: Utc::now().to_rfc3339(),
+                                        server: n.hostname.clone(),
+                                        category: AlertCategory::Endpoint,
+                                        severity: AlertSeverity::Critical,
+                                        title: format!("Fleet node offline/stale: {}", n.hostname),
+                                        summary: format!(
+                                            "No telemetry received from {} for {} minutes (threshold {}s)",
+                                            n.hostname,
+                                            age / 60,
+                                            stale_after_secs
+                                        ),
+                                        details: json!({
+                                            "hostname": n.hostname,
+                                            "last_seen_at": n.reported_at,
+                                            "age_secs": age,
+                                            "source": "fleet_hub",
+                                        }),
+                                    },
+                                });
+                            }
+                        }
+                        if !pending.is_empty() {
+                            engine.dispatch_all(pending);
+                        }
+                    }
+                }
+            }
+        })
+    });
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
     info!(
@@ -574,7 +661,44 @@ pub async fn serve_hub(
     })
     .await?;
 
+    if let Some(handle) = stale_watcher {
+        handle.abort();
+    }
+
     Ok(())
+}
+
+fn fleet_event_to_pending_alert(ev: &FleetAlertEvent) -> PendingAlert {
+    let severity = match ev.severity.as_str() {
+        "critical" => AlertSeverity::Critical,
+        "high" => AlertSeverity::High,
+        "warning" => AlertSeverity::Warning,
+        _ => AlertSeverity::Info,
+    };
+    let category = match ev.category.as_str() {
+        "kev" | "cve" | "eol" => AlertCategory::Cve,
+        _ => AlertCategory::Endpoint,
+    };
+    let ts = chrono::DateTime::from_timestamp(ev.created_at, 0)
+        .map(|dt| dt.to_rfc3339())
+        .unwrap_or_else(|| Utc::now().to_rfc3339());
+    PendingAlert {
+        rule_key: format!("fleet:{}:{}:{}", ev.category, ev.hostname, ev.title),
+        payload: AlertPayload {
+            event_id: Uuid::new_v4().to_string(),
+            timestamp: ts,
+            server: ev.hostname.clone(),
+            category,
+            severity,
+            title: ev.title.clone(),
+            summary: ev.summary.clone(),
+            details: json!({
+                "hostname": ev.hostname,
+                "fleet_category": ev.category,
+                "source": "fleet_hub",
+            }),
+        },
+    }
 }
 
 fn is_valid_hostname(name: &str) -> bool {
@@ -606,6 +730,7 @@ async fn handle_ingest(
     let stale_after = state.stale_after_secs;
     let last_agg_ts = state.last_agg_ts.clone();
     let last_node_ts = state.last_node_ts.clone();
+    let alerts_engine = state.alerts.clone();
 
     // Offload HMAC verification, JSON deserialization, and SQLite write to blocking pool
     // so large fleet payloads never stall Tokio async worker threads.
@@ -656,6 +781,11 @@ async fn handle_ingest(
                 let events = detect_fleet_events(prev.as_ref(), &report, now);
                 if !events.is_empty() {
                     let _ = storage.insert_fleet_events(&events);
+                    if let Some(ref engine) = alerts_engine {
+                        let pending: Vec<PendingAlert> =
+                            events.iter().map(fleet_event_to_pending_alert).collect();
+                        engine.dispatch_all(pending);
+                    }
                 }
                 let prev_agg = last_agg_ts.load(std::sync::atomic::Ordering::Relaxed);
                 if now.saturating_sub(prev_agg) >= 60

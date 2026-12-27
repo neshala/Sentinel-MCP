@@ -1031,11 +1031,13 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
 
   const AGENT_GUI_SCHEMA = [
     {
-      group: 'Server & Storage',
+      group: 'Server, Storage & Auto-Update',
       fields: [
         { section: 'server', key: 'tags', label: 'Tags (comma separated)', type: 'tags', def: 'prod' },
         { section: 'server', key: 'poll_interval_secs', label: 'Poll interval (s)', type: 'number', def: '30' },
         { section: 'server', key: 'retention_days', label: 'Retention (days)', type: 'number', def: '7' },
+        { section: 'server', key: 'auto_update', label: 'Enable automatic self-updates', type: 'bool', def: 'true' },
+        { section: 'server', key: 'auto_update_interval_hours', label: 'Update check interval (h)', type: 'number', def: '6' },
       ],
     },
     {
@@ -1073,15 +1075,26 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
         { section: 'fleet', key: 'push_interval_secs', label: 'Push interval (s)', type: 'number', def: '60' },
       ],
     },
+    {
+      group: 'Telegram Alerts',
+      fields: [
+        { section: 'alerts.telegram', key: 'enabled', label: 'Enable Telegram alerts', type: 'bool', def: 'false' },
+        { section: 'alerts.telegram', key: 'bot_token', label: 'Telegram Bot Token', type: 'secret', def: '' },
+        { section: 'alerts.telegram', key: 'chat_id', label: 'Telegram Chat ID', type: 'text', def: '' },
+        { section: 'alerts.telegram', key: 'cooldown_minutes', label: 'Cooldown (min)', type: 'number', def: '15' },
+      ],
+    },
   ];
 
   const HUB_GUI_SCHEMA = [
     {
-      group: 'Fleet Hub Server',
+      group: 'Fleet Hub Server & Auto-Update',
       fields: [
         { section: 'fleet', key: 'hub_bind_address', label: 'Hub bind address (LAN IP:port)', type: 'text', def: '127.0.0.1:8790' },
         { section: 'fleet', key: 'stale_after_secs', label: 'Mark node stale after (s)', type: 'number', def: '300' },
         { section: 'server', key: 'sqlite_path', label: 'Hub SQLite DB path', type: 'text', def: '/tmp/sentinel-monitor-hub/fleet-hub.db' },
+        { section: 'server', key: 'auto_update', label: 'Enable automatic self-updates', type: 'bool', def: 'true' },
+        { section: 'server', key: 'auto_update_interval_hours', label: 'Update check interval (h)', type: 'number', def: '6' },
       ],
     },
     {
@@ -1092,7 +1105,183 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
         { section: 'fleet', key: 'hub_hmac_secret', label: 'HMAC-SHA256 secret', type: 'secret', def: '' },
       ],
     },
+    {
+      group: 'Fleet Telegram Alerts (All Servers)',
+      fields: [
+        { section: 'alerts.telegram', key: 'enabled', label: 'Enable Telegram alerts', type: 'bool', def: 'false' },
+        { section: 'alerts.telegram', key: 'bot_token', label: 'Telegram Bot Token', type: 'secret', def: '' },
+        { section: 'alerts.telegram', key: 'chat_id', label: 'Telegram Chat ID', type: 'text', def: '' },
+        { section: 'alerts.telegram', key: 'cooldown_minutes', label: 'Cooldown (min)', type: 'number', def: '15' },
+      ],
+    },
   ];
+
+  function parseWebhooksFromToml(toml) {
+    const lines = String(toml || '').split(/\r?\n/);
+    const hooks = [];
+    let cur = null;
+    let inHeaders = false;
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (/^\[\[alerts\.webhooks\]\]$/.test(trimmed)) {
+        cur = { name: '', enabled: true, url: '', min_severity: 'warning', timeout_secs: 10, cooldown_minutes: 15, hmac_secret: '', auth_header: '' };
+        hooks.push(cur);
+        inHeaders = false;
+        continue;
+      }
+      if (/^\[alerts\.webhooks\.headers\]$/.test(trimmed)) {
+        inHeaders = Boolean(cur);
+        continue;
+      }
+      if (/^\[/.test(trimmed)) {
+        cur = null;
+        inHeaders = false;
+        continue;
+      }
+      if (!cur || !trimmed || trimmed.startsWith('#')) continue;
+      const m = trimmed.match(/^([A-Za-z0-9_-]+)\s*=\s*(.+)$/);
+      if (!m) continue;
+      const k = m[1];
+      let v = m[2].trim();
+      if (!v.startsWith('"')) v = v.split('#')[0].trim();
+      if (v.startsWith('"') && v.endsWith('"')) v = v.slice(1, -1);
+      if (inHeaders) {
+        if (k.toLowerCase() === 'authorization') cur.auth_header = v;
+      } else if (k === 'enabled') {
+        cur.enabled = v.toLowerCase() === 'true';
+      } else if (k === 'timeout_secs' || k === 'cooldown_minutes') {
+        cur[k] = Number(v) || 10;
+      } else if (k in cur) {
+        cur[k] = v;
+      }
+    }
+    return hooks;
+  }
+
+  function replaceWebhooksInToml(toml, hooks) {
+    const lines = String(toml || '').split(/\r?\n/);
+    const kept = [];
+    let skipping = false;
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (/^\[\[alerts\.webhooks\]\]$/.test(trimmed) || /^\[alerts\.webhooks\.headers\]$/.test(trimmed)) {
+        skipping = true;
+        continue;
+      }
+      if (/^\[/.test(trimmed)) {
+        skipping = false;
+      }
+      if (!skipping) kept.push(line);
+    }
+    while (kept.length > 0 && kept[kept.length - 1].trim() === '') kept.pop();
+    for (const wh of hooks) {
+      if (!wh.name.trim() && !wh.url.trim()) continue;
+      kept.push('');
+      kept.push('[[alerts.webhooks]]');
+      kept.push(`name = ${JSON.stringify(wh.name.trim() || 'webhook')}`);
+      kept.push(`enabled = ${wh.enabled ? 'true' : 'false'}`);
+      kept.push(`url = ${JSON.stringify(wh.url.trim())}`);
+      kept.push(`min_severity = ${JSON.stringify(wh.min_severity || 'warning')}`);
+      kept.push(`timeout_secs = ${Math.max(1, Number(wh.timeout_secs) || 10)}`);
+      kept.push(`cooldown_minutes = ${Math.max(0, Number(wh.cooldown_minutes) || 15)}`);
+      if (wh.hmac_secret && wh.hmac_secret.trim()) {
+        kept.push(`hmac_secret = ${JSON.stringify(wh.hmac_secret.trim())}`);
+      }
+      if (wh.auth_header && wh.auth_header.trim()) {
+        kept.push('[alerts.webhooks.headers]');
+        kept.push(`Authorization = ${JSON.stringify(wh.auth_header.trim())}`);
+      }
+    }
+    return kept.join('\n') + '\n';
+  }
+
+  function renderWebhookCard(wh, container) {
+    const card = document.createElement('div');
+    card.className = 'gui-webhook-card';
+
+    const top = document.createElement('div');
+    top.className = 'gui-webhook-top';
+    const enLbl = document.createElement('label');
+    enLbl.className = 'gui-field gui-field-check';
+    const enCb = document.createElement('input');
+    enCb.type = 'checkbox';
+    enCb.checked = Boolean(wh.enabled);
+    enCb.dataset.whField = 'enabled';
+    const enSp = document.createElement('span');
+    enSp.textContent = 'Enabled';
+    enLbl.append(enCb, enSp);
+
+    const rmBtn = document.createElement('button');
+    rmBtn.type = 'button';
+    rmBtn.className = 'ctrl-btn ctrl-btn-danger';
+    rmBtn.textContent = 'Remove';
+    rmBtn.addEventListener('click', () => card.remove());
+    top.append(enLbl, rmBtn);
+    card.appendChild(top);
+
+    const grid = document.createElement('div');
+    grid.className = 'gui-grid';
+    const defs = [
+      ['name', 'Webhook name (e.g. grokbot)', 'text', wh.name || ''],
+      ['url', 'Webhook URL (https://...)', 'text', wh.url || ''],
+      ['min_severity', 'Min severity', 'select', wh.min_severity || 'warning'],
+      ['cooldown_minutes', 'Cooldown (min)', 'number', String(wh.cooldown_minutes ?? 15)],
+      ['timeout_secs', 'Timeout (s)', 'number', String(wh.timeout_secs ?? 10)],
+      ['hmac_secret', 'HMAC-SHA256 secret (optional)', 'password', wh.hmac_secret || ''],
+      ['auth_header', 'Authorization header (optional)', 'password', wh.auth_header || ''],
+    ];
+    for (const [key, lblText, ftype, val] of defs) {
+      const wrap = document.createElement('label');
+      wrap.className = 'gui-field';
+      const sp = document.createElement('span');
+      sp.className = 'gui-label';
+      sp.textContent = lblText;
+      wrap.appendChild(sp);
+      if (ftype === 'select') {
+        const sel = document.createElement('select');
+        sel.className = 'gui-input';
+        sel.dataset.whField = key;
+        for (const optVal of ['info', 'warning', 'high', 'critical']) {
+          const opt = document.createElement('option');
+          opt.value = optVal;
+          opt.textContent = optVal;
+          if (optVal === val) opt.selected = true;
+          sel.appendChild(opt);
+        }
+        wrap.appendChild(sel);
+      } else {
+        const inp = document.createElement('input');
+        inp.className = 'gui-input';
+        inp.type = ftype;
+        inp.value = val;
+        inp.dataset.whField = key;
+        if (ftype === 'password') {
+          const row = document.createElement('div');
+          row.className = 'gui-secret-row';
+          const eye = document.createElement('button');
+          eye.type = 'button';
+          eye.className = 'ctrl-btn';
+          eye.textContent = 'Show';
+          eye.setAttribute('aria-pressed', 'false');
+          eye.setAttribute('aria-label', `Show ${lblText}`);
+          eye.addEventListener('click', () => {
+            const isPwd = inp.type === 'password';
+            inp.type = isPwd ? 'text' : 'password';
+            eye.textContent = isPwd ? 'Hide' : 'Show';
+            eye.setAttribute('aria-pressed', String(isPwd));
+            eye.setAttribute('aria-label', `${isPwd ? 'Hide' : 'Show'} ${lblText}`);
+          });
+          row.append(inp, eye);
+          wrap.appendChild(row);
+        } else {
+          wrap.appendChild(inp);
+        }
+      }
+      grid.appendChild(wrap);
+    }
+    card.appendChild(grid);
+    container.appendChild(card);
+  }
 
   function buildGuiFormFromToml(toml, kind) {
     if (!settingsGuiForm) return;
@@ -1182,6 +1371,40 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       frag.appendChild(fs);
     }
 
+    // Interactive Webhooks section ([[alerts.webhooks]] for GrokBot, Discord, Slack, etc.)
+    const whFs = document.createElement('fieldset');
+    whFs.className = 'gui-group';
+    const whLeg = document.createElement('legend');
+    whLeg.textContent = kind === 'hub'
+      ? 'Fleet Webhooks (GrokBot / Discord / Slack - All Servers)'
+      : 'Webhooks (GrokBot / Discord / Slack)';
+    whFs.appendChild(whLeg);
+
+    const whList = document.createElement('div');
+    whList.id = 'gui-webhooks-list';
+    whList.className = 'gui-webhooks-list';
+    for (const wh of parseWebhooksFromToml(toml)) {
+      renderWebhookCard(wh, whList);
+    }
+    const addWhBtn = document.createElement('button');
+    addWhBtn.type = 'button';
+    addWhBtn.className = 'ctrl-btn';
+    addWhBtn.textContent = '+ Add Webhook';
+    addWhBtn.addEventListener('click', () => {
+      renderWebhookCard({
+        name: 'grokbot',
+        enabled: true,
+        url: '',
+        min_severity: 'warning',
+        timeout_secs: 10,
+        cooldown_minutes: 15,
+        hmac_secret: '',
+        auth_header: '',
+      }, whList);
+    });
+    whFs.append(whList, addWhBtn);
+    frag.appendChild(whFs);
+
     settingsGuiForm.replaceChildren(frag);
   }
 
@@ -1195,8 +1418,27 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       const ftype = el.dataset.ftype || 'text';
       const val = ftype === 'bool' ? el.checked : el.value;
       if (ftype === 'secret' && !String(val || '').trim()) continue;
+      if (section === 'alerts.telegram' && key === 'chat_id' && !String(val || '').trim()) continue;
       toml = writeTomlVal(toml, section, key, formatTomlValue(ftype, val));
     }
+
+    const whCards = settingsGuiForm.querySelectorAll('.gui-webhook-card');
+    const hooks = [];
+    for (const card of whCards) {
+      const get = (k) => card.querySelector(`[data-wh-field="${k}"]`);
+      const enEl = get('enabled');
+      hooks.push({
+        name: (get('name')?.value || '').trim(),
+        enabled: Boolean(enEl && enEl.checked),
+        url: (get('url')?.value || '').trim(),
+        min_severity: get('min_severity')?.value || 'warning',
+        cooldown_minutes: Number(get('cooldown_minutes')?.value || 15),
+        timeout_secs: Number(get('timeout_secs')?.value || 10),
+        hmac_secret: (get('hmac_secret')?.value || '').trim(),
+        auth_header: (get('auth_header')?.value || '').trim(),
+      });
+    }
+    toml = replaceWebhooksInToml(toml, hooks);
     settingsEditor.value = toml;
   }
 
@@ -2481,6 +2723,9 @@ dialog.settings-modal::backdrop {{ background: rgba(0, 0, 0, 0.55); }}
 .gui-label {{ font-size: 0.76rem; color: var(--muted); font-weight: 600; }}
 .gui-input {{ inline-size: 100%; padding: 0.36rem 0.6rem; border: 1px solid var(--control-border); border-radius: 6px; background: var(--surface); color: var(--text); font-size: 0.82rem; }}
 .gui-secret-row {{ display: flex; gap: 0.35rem; align-items: center; }}
+.gui-webhooks-list {{ display: flex; flex-direction: column; gap: 0.65rem; margin-bottom: 0.6rem; }}
+.gui-webhook-card {{ border: 1px solid var(--border); border-radius: 8px; padding: 0.6rem 0.75rem; background: var(--surface); display: flex; flex-direction: column; gap: 0.5rem; }}
+.gui-webhook-top {{ display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; }}
 .settings-textarea {{ inline-size: 100%; min-block-size: 320px; padding: 0.65rem; border: 1px solid var(--control-border); border-radius: 8px; background: var(--bg); color: var(--text); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.79rem; line-height: 1.45; resize: vertical; }}
 .modal-footer {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.6rem; padding: 0.75rem 1.05rem; border-top: 1px solid var(--border); background: var(--surface); }}
 .modal-actions {{ display: flex; align-items: center; gap: 0.45rem; }}

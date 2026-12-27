@@ -1,0 +1,368 @@
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use reqwest::{redirect, Client};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
+
+const REPO: &str = "neshala/sentinel-monitor";
+const LATEST_RELEASE_API: &str =
+    "https://api.github.com/repos/neshala/sentinel-monitor/releases/latest";
+const MAX_ARCHIVE_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Deserialize)]
+struct GithubRelease {
+    tag_name: String,
+}
+
+/// Parse a `vX.Y.Z` or `X.Y.Z` version string into `(major, minor, patch)`.
+pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim().trim_start_matches('v');
+    let core = trimmed.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// Return true if `candidate` is strictly newer than `current`.
+pub fn is_newer_version(current: &str, candidate: &str) -> bool {
+    match (parse_semver(current), parse_semver(candidate)) {
+        (Some(cur), Some(cand)) => cand > cur,
+        _ => false,
+    }
+}
+
+/// Extract the expected lowercase hex SHA-256 digest for `filename` from a `SHA256SUMS.txt` file.
+pub fn extract_expected_sha256(sums_text: &str, filename: &str) -> Option<String> {
+    for line in sums_text.lines() {
+        let mut parts = line.split_whitespace();
+        let hash = parts.next()?;
+        let name = parts.next()?.trim_start_matches('*');
+        if name == filename && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn current_linux_musl_target() -> Option<&'static str> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    match std::env::consts::ARCH {
+        "x86_64" => Some("x86_64-unknown-linux-musl"),
+        "aarch64" => Some("aarch64-unknown-linux-musl"),
+        _ => None,
+    }
+}
+
+fn build_updater_client() -> Result<Client, reqwest::Error> {
+    // Allow redirects strictly to GitHub's official release asset hosts only.
+    let policy = redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("too many redirects");
+        }
+        let allowed = attempt.url().host_str().is_some_and(|h| {
+            h == "github.com"
+                || h == "api.github.com"
+                || h.ends_with(".githubusercontent.com")
+                || h == "release-assets.githubusercontent.com"
+        });
+        if attempt.url().scheme() == "https" && allowed {
+            attempt.follow()
+        } else {
+            attempt.error("blocked redirect to untrusted host")
+        }
+    });
+
+    Client::builder()
+        .user_agent(concat!("sentinel-monitor/", env!("CARGO_PKG_VERSION")))
+        .redirect(policy)
+        .timeout(Duration::from_secs(30))
+        .build()
+}
+
+/// Spawn a background non-root self-updater task for `run` and `hub` daemons.
+///
+/// Checks GitHub Releases every `interval_hours` (with an initial delay of 120s so startup
+/// telemetry and scans finish first). When a newer static `musl` binary is found and passes
+/// strict SHA-256 verification and `--version` sanity check, atomically replaces the current
+/// executable, cancels `ct` to release listening ports, and `exec()`s the new binary in-place
+/// (preserving the same PID for `systemd --user` and `nohup`).
+pub fn spawn_auto_updater(
+    enabled: bool,
+    interval_hours: u64,
+    ct: CancellationToken,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if !enabled {
+        return None;
+    }
+    let Some(target) = current_linux_musl_target() else {
+        debug!("auto-update is only active on Linux x86_64/aarch64 binaries");
+        return None;
+    };
+    let Ok(client) = build_updater_client() else {
+        warn!("failed to initialize auto-updater HTTP client");
+        return None;
+    };
+
+    let interval = Duration::from_secs(interval_hours.max(1).saturating_mul(3600));
+    Some(tokio::spawn(async move {
+        // Initial delay so startup is never slowed down.
+        tokio::select! {
+            _ = ct.cancelled() => return,
+            _ = tokio::time::sleep(Duration::from_secs(120)) => {}
+        }
+
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        loop {
+            tokio::select! {
+                _ = ct.cancelled() => break,
+                _ = ticker.tick() => {
+                    match check_and_apply_update(&client, target).await {
+                        Ok(Some((new_ver, exe_path))) => {
+                            info!(
+                                from = env!("CARGO_PKG_VERSION"),
+                                to = %new_ver,
+                                exe = %exe_path.display(),
+                                "auto-update installed and verified; restarting in-place"
+                            );
+                            // Signal HTTP/MCP listeners to close cleanly before exec().
+                            ct.cancel();
+                            tokio::time::sleep(Duration::from_millis(800)).await;
+                            exec_restart(&exe_path);
+                            break;
+                        }
+                        Ok(None) => {
+                            debug!(version = env!("CARGO_PKG_VERSION"), "auto-update: already up to date");
+                        }
+                        Err(err) => {
+                            debug!(error = %err, "auto-update check skipped/failed");
+                        }
+                    }
+                }
+            }
+        }
+    }))
+}
+
+async fn check_and_apply_update(
+    client: &Client,
+    target: &str,
+) -> Result<Option<(String, PathBuf)>, String> {
+    let exe_path = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    let exe_dir = exe_path
+        .parent()
+        .ok_or_else(|| "executable has no parent directory".to_string())?;
+
+    // Check latest release metadata.
+    let resp = client
+        .get(LATEST_RELEASE_API)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| e.without_url().to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "GitHub API returned HTTP {}",
+            resp.status().as_u16()
+        ));
+    }
+    let rel: GithubRelease = resp
+        .json()
+        .await
+        .map_err(|e| format!("failed to parse release JSON: {e}"))?;
+
+    let current = env!("CARGO_PKG_VERSION");
+    if !is_newer_version(current, &rel.tag_name) {
+        return Ok(None);
+    }
+
+    let tag = rel.tag_name.trim();
+    if !tag
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return Err("invalid release tag characters".to_string());
+    }
+
+    let archive_name = format!("sentinel-monitor-{target}.tar.gz");
+    let base = format!("https://github.com/{REPO}/releases/download/{tag}");
+    let sums_url = format!("{base}/SHA256SUMS.txt");
+    let archive_url = format!("{base}/{archive_name}");
+
+    let sums_resp = client
+        .get(&sums_url)
+        .send()
+        .await
+        .map_err(|e| e.without_url().to_string())?;
+    if !sums_resp.status().is_success() {
+        return Err(format!(
+            "SHA256SUMS.txt returned HTTP {}",
+            sums_resp.status().as_u16()
+        ));
+    }
+    let sums_text = sums_resp
+        .text()
+        .await
+        .map_err(|e| format!("failed to read SHA256SUMS.txt: {e}"))?;
+    let expected_sha = extract_expected_sha256(&sums_text, &archive_name)
+        .ok_or_else(|| format!("checksum entry for {archive_name} missing in SHA256SUMS.txt"))?;
+
+    let arch_resp = client
+        .get(&archive_url)
+        .send()
+        .await
+        .map_err(|e| e.without_url().to_string())?;
+    if !arch_resp.status().is_success() {
+        return Err(format!(
+            "archive returned HTTP {}",
+            arch_resp.status().as_u16()
+        ));
+    }
+    let archive_bytes = arch_resp
+        .bytes()
+        .await
+        .map_err(|e| format!("failed to download archive: {e}"))?;
+    if archive_bytes.len() > MAX_ARCHIVE_BYTES {
+        return Err("downloaded archive exceeds size cap".to_string());
+    }
+
+    let actual_sha = hex::encode(Sha256::digest(&archive_bytes));
+    if actual_sha != expected_sha {
+        return Err(format!(
+            "SHA-256 mismatch for {archive_name}: expected {expected_sha}, got {actual_sha}"
+        ));
+    }
+
+    let exe_path_clone = exe_path.clone();
+    let exe_dir_clone = exe_dir.to_path_buf();
+    let tag_owned = tag.to_string();
+    tokio::task::spawn_blocking(move || {
+        install_verified_archive(&archive_bytes, &exe_dir_clone, &exe_path_clone, &tag_owned)
+    })
+    .await
+    .map_err(|e| format!("installer task panicked: {e}"))??;
+
+    Ok(Some((tag.to_string(), exe_path)))
+}
+
+fn install_verified_archive(
+    archive_bytes: &[u8],
+    exe_dir: &Path,
+    exe_path: &Path,
+    tag: &str,
+) -> Result<(), String> {
+    let pid = std::process::id();
+    let stage_dir = exe_dir.join(format!(".sentinel-update-{pid}"));
+    let _ = std::fs::remove_dir_all(&stage_dir);
+    std::fs::create_dir_all(&stage_dir).map_err(|e| format!("mkdir stage failed: {e}"))?;
+
+    let result = (|| -> Result<(), String> {
+        let tar_path = stage_dir.join("release.tar.gz");
+        std::fs::write(&tar_path, archive_bytes).map_err(|e| format!("write tar failed: {e}"))?;
+
+        let status = Command::new("tar")
+            .arg("-xzf")
+            .arg(&tar_path)
+            .arg("-C")
+            .arg(&stage_dir)
+            .arg("sentinel-monitor")
+            .status()
+            .map_err(|e| format!("tar extraction failed: {e}"))?;
+        if !status.success() {
+            return Err("tar exited with non-zero status".to_string());
+        }
+
+        let extracted = stage_dir.join("sentinel-monitor");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&extracted, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| format!("chmod failed: {e}"))?;
+        }
+
+        // Sanity-check new binary before swapping.
+        let ver_out = Command::new(&extracted)
+            .arg("--version")
+            .output()
+            .map_err(|e| format!("new binary --version failed: {e}"))?;
+        if !ver_out.status.success() {
+            return Err("new binary --version exited non-zero".to_string());
+        }
+        let ver_str = String::from_utf8_lossy(&ver_out.stdout);
+        let expected_num = tag.trim_start_matches('v');
+        if !ver_str.contains(expected_num) {
+            return Err(format!(
+                "new binary reported unexpected version '{}'",
+                ver_str.trim()
+            ));
+        }
+
+        // Atomic swap inside same directory.
+        let staged_bin = exe_dir.join(format!(".sentinel-monitor.new.{pid}"));
+        std::fs::rename(&extracted, &staged_bin)
+            .map_err(|e| format!("stage rename failed: {e}"))?;
+        if let Err(err) = std::fs::rename(&staged_bin, exe_path) {
+            let _ = std::fs::remove_file(&staged_bin);
+            return Err(format!("atomic binary swap failed: {err}"));
+        }
+        Ok(())
+    })();
+
+    let _ = std::fs::remove_dir_all(&stage_dir);
+    result
+}
+
+#[cfg(unix)]
+fn exec_restart(exe_path: &Path) {
+    use std::os::unix::process::CommandExt;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let err = Command::new(exe_path).args(&args).exec();
+    warn!(error = %err, "exec() restart failed after auto-update");
+}
+
+#[cfg(not(unix))]
+fn exec_restart(_exe_path: &Path) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compares_semver_versions_cleanly() {
+        assert!(is_newer_version("0.5.9", "v0.6.0"));
+        assert!(is_newer_version("0.5.9", "0.5.10"));
+        assert!(!is_newer_version("0.6.0", "v0.6.0"));
+        assert!(!is_newer_version("0.6.0", "v0.5.9"));
+        assert!(!is_newer_version("0.6.0", "invalid"));
+    }
+
+    #[test]
+    fn parses_sha256sums_lines_correctly() {
+        let hash = "a".repeat(64);
+        let sums = format!(
+            "{hash}  sentinel-monitor-x86_64-unknown-linux-musl.tar.gz\n\
+             {hash} *sentinel-monitor-aarch64-unknown-linux-musl.tar.gz\n"
+        );
+        assert_eq!(
+            extract_expected_sha256(&sums, "sentinel-monitor-x86_64-unknown-linux-musl.tar.gz"),
+            Some(hash.clone())
+        );
+        assert_eq!(
+            extract_expected_sha256(&sums, "sentinel-monitor-aarch64-unknown-linux-musl.tar.gz"),
+            Some(hash)
+        );
+        assert_eq!(extract_expected_sha256(&sums, "other.tar.gz"), None);
+    }
+}

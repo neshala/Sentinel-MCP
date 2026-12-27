@@ -10,3 +10,4 @@ pub mod report;
 pub mod security;
 pub mod storage;
 pub mod tui;
+pub mod updater;

@@ -80,6 +80,12 @@ impl Config {
         if self.server.top_processes_count == 0 {
             errors.push("server.top_processes_count must be greater than 0".to_string());
         }
+        if self.server.auto_update && self.server.auto_update_interval_hours == 0 {
+            errors.push(
+                "server.auto_update_interval_hours must be greater than 0 when server.auto_update = true"
+                    .to_string(),
+            );
+        }
 
         // [mcp]
         if self.mcp.enabled && self.mcp.transport == McpTransport::Http {
@@ -405,6 +411,10 @@ pub struct ServerConfig {
     pub sqlite_path: PathBuf,
     pub retention_days: u64,
     pub top_processes_count: usize,
+    /// Periodically check GitHub Releases and self-update the non-root binary (SHA-256 verified).
+    pub auto_update: bool,
+    /// Hours between automatic update checks (default: 6).
+    pub auto_update_interval_hours: u64,
 }
 
 impl Default for ServerConfig {
@@ -416,6 +426,8 @@ impl Default for ServerConfig {
             sqlite_path: PathBuf::from("./sentinel.db"),
             retention_days: 7,
             top_processes_count: 10,
+            auto_update: true,
+            auto_update_interval_hours: 6,
         }
     }
 }

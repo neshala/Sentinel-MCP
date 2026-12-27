@@ -364,6 +364,28 @@ async fn cmd_hub(path: &Path) -> Result<()> {
     let hmac_secret = cfg.fleet.hub_hmac_secret.clone();
     let stale_after = cfg.fleet.stale_after_secs as i64;
 
+    let hub_alerts = if cfg
+        .alerts
+        .telegram
+        .as_ref()
+        .map(|t| t.enabled)
+        .unwrap_or(false)
+        || cfg.alerts.webhooks.iter().any(|w| w.enabled)
+    {
+        Some(Arc::new(
+            AlertEngine::new(cfg.clone(), storage.clone())
+                .context("failed to initialize Hub alert engine")?,
+        ))
+    } else {
+        None
+    };
+
+    let updater_task = sentinel_monitor::updater::spawn_auto_updater(
+        cfg.server.auto_update,
+        cfg.server.auto_update_interval_hours,
+        ct.clone(),
+    );
+
     let server_task = tokio::spawn(async move {
         if let Err(err) = fleet::hub::serve_hub(
             storage,
@@ -372,6 +394,7 @@ async fn cmd_hub(path: &Path) -> Result<()> {
             ingest_token,
             hmac_secret,
             stale_after,
+            hub_alerts,
             hub_ct,
         )
         .await
@@ -384,6 +407,9 @@ async fn cmd_hub(path: &Path) -> Result<()> {
     info!("received shutdown signal, stopping Fleet Hub cleanly");
     ct.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(3), server_task).await;
+    if let Some(handle) = updater_task {
+        handle.abort();
+    }
     Ok(())
 }
 
@@ -411,6 +437,13 @@ async fn cmd_run(path: &Path) -> Result<()> {
         .context("failed to initialize security scanner")?;
 
     let ct = CancellationToken::new();
+
+    // 0. Optional non-root self-auto-updater (enabled by default; opt-out via server.auto_update = false)
+    let _updater_task = sentinel_monitor::updater::spawn_auto_updater(
+        cfg.server.auto_update,
+        cfg.server.auto_update_interval_hours,
+        ct.clone(),
+    );
 
     // 1. Background periodic non-root CVE & AI Threat Scanner
     let scanner_task = {

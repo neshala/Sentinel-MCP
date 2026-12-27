@@ -188,10 +188,12 @@ cmd_web() {
     fi
     echo "Press Ctrl+C to stop."
 
-    (
-        sleep 0.6
-        open_browser "$url"
-    ) &
+    if [ "${SENTINEL_NO_BROWSER:-0}" != "1" ]; then
+        (
+            sleep 0.6
+            open_browser "$url"
+        ) &
+    fi
 
     local self_path
     self_path="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
@@ -204,6 +206,7 @@ cmd_web() {
     SENTINEL_LOCAL_PORT="$LOCAL_PORT" \
     SENTINEL_FLEET_HOSTS="$FLEET_HOSTS" \
     SENTINEL_FLEET_SCRIPT="$self_path" \
+    SENTINEL_ALLOWED_HOSTS="${SENTINEL_ALLOWED_HOSTS:-}" \
     python3 - <<'PY'
 import hmac
 import http.server
@@ -232,12 +235,24 @@ ALLOWED_EXACT = {"/", "/report", "/api/v1/nodes", "/api/v1/alerts", "/api/v1/his
 ALLOWED_PREFIXES = ("/report/node/", "/api/v1/nodes/")
 ALLOWED_ACTIONS = {"all-start", "all-stop", "restart", "start", "stop", "hub-status", "onboard"}
 HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+EXTRA_HOSTS = [
+    h.strip().lower()
+    for h in re.split(r"[\s,]+", os.environ.get("SENTINEL_ALLOWED_HOSTS", ""))
+    if h.strip()
+]
 ALLOWED_ORIGINS = {
     f"http://127.0.0.1:{PORT}",
     f"http://localhost:{PORT}",
     f"http://[::1]:{PORT}",
 }
 ALLOWED_HOSTS = {f"127.0.0.1:{PORT}", f"localhost:{PORT}", f"[::1]:{PORT}"}
+for _eh in EXTRA_HOSTS:
+    ALLOWED_HOSTS.add(_eh)
+    ALLOWED_HOSTS.add(f"{_eh}:{PORT}")
+    ALLOWED_ORIGINS.add(f"https://{_eh}")
+    ALLOWED_ORIGINS.add(f"http://{_eh}")
+    ALLOWED_ORIGINS.add(f"https://{_eh}:{PORT}")
+    ALLOWED_ORIGINS.add(f"http://{_eh}:{PORT}")
 PASSTHROUGH_HEADERS = (
     "Content-Security-Policy",
     "X-Content-Type-Options",
@@ -339,10 +354,10 @@ class LoopbackProxy(http.server.BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def _check_loopback_origin(self, require_same_origin: bool = False) -> bool:
-        host = (self.headers.get("Host") or "").strip()
+        host = (self.headers.get("Host") or "").strip().lower()
         if not host or host not in ALLOWED_HOSTS:
             return False
-        origin = (self.headers.get("Origin") or "").strip()
+        origin = (self.headers.get("Origin") or "").strip().lower()
         if origin and origin not in ALLOWED_ORIGINS:
             return False
         if require_same_origin:
