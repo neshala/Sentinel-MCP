@@ -1984,15 +1984,18 @@ fn apply_schema_and_migrations(conn: &Connection) -> Result<(), StorageError> {
             "#,
             [],
         );
-        let _ = conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_cve_cache_kev_rank ON cve_cache (in_kev DESC, severity_rank ASC, last_seen_at DESC)",
-            [],
-        );
-        let _ = conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_cve_cache_sev_kev_rank ON cve_cache (severity, in_kev DESC, last_seen_at DESC)",
-            [],
-        );
     }
+
+    // Create composite CVE indexes after `severity_rank` is guaranteed to exist on both fresh
+    // and migrated pre-v0.5.8 databases.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_cve_cache_kev_rank ON cve_cache (in_kev DESC, severity_rank ASC, last_seen_at DESC)",
+        [],
+    )?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_cve_cache_sev_kev_rank ON cve_cache (severity, in_kev DESC, last_seen_at DESC)",
+        [],
+    )?;
 
     // Safe migration for pre-v0.5.0 databases lacking `tls_cert_days_remaining` on `endpoint_checks`.
     let has_tls_col: bool = conn
@@ -2424,5 +2427,46 @@ mod tests {
         assert_eq!(summaries[0].reported_at, 2_000);
         assert_eq!(summaries[0].critical_cves, 1);
         assert_eq!(summaries[0].high_cves, 2);
+    }
+
+    #[test]
+    fn migrates_legacy_cve_cache_without_severity_rank_column() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE cve_cache (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                cve_id TEXT NOT NULL,
+                package_name TEXT NOT NULL,
+                package_version TEXT NOT NULL,
+                ecosystem TEXT NOT NULL,
+                severity TEXT NOT NULL,
+                in_kev INTEGER NOT NULL DEFAULT 0,
+                ai_watchlist_match INTEGER NOT NULL DEFAULT 0,
+                summary TEXT NOT NULL,
+                first_seen_at INTEGER NOT NULL,
+                last_seen_at INTEGER NOT NULL,
+                raw_json TEXT NOT NULL,
+                UNIQUE (cve_id, package_name, package_version, ecosystem)
+            );
+            INSERT INTO cve_cache
+                (cve_id, package_name, package_version, ecosystem, severity, in_kev, ai_watchlist_match, summary, first_seen_at, last_seen_at, raw_json)
+            VALUES
+                ('CVE-2026-0001', 'openssl', '3.0.1', 'NVD/Runtime', 'critical', 1, 0, 'legacy row', 100, 100, '{}');
+            "#,
+        )
+        .unwrap();
+
+        apply_schema_and_migrations(&conn).unwrap();
+
+        let (sev, rank): (String, i32) = conn
+            .query_row(
+                "SELECT severity, severity_rank FROM cve_cache WHERE cve_id = 'CVE-2026-0001'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(sev, "CRITICAL");
+        assert_eq!(rank, 1);
     }
 }
