@@ -295,6 +295,13 @@ pub struct FleetNodeReport {
     /// are unchanged since the previous push; the Hub preserves the previously stored lists.
     #[serde(default)]
     pub security_unchanged: bool,
+    /// True once at least one CVE/EOL security scan has finished on this server.
+    #[serde(default = "default_true_compat")]
+    pub security_scan_completed: bool,
+}
+
+fn default_true_compat() -> bool {
+    true
 }
 
 /// Lightweight fleet node counter summary fetched without deserializing full CVE/EOL JSON payloads.

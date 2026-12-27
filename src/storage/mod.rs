@@ -1116,7 +1116,8 @@ impl Storage {
                     COALESCE(CAST(json_extract(payload_json, '$.critical_cves') AS INTEGER), 0),
                     COALESCE(CAST(json_extract(payload_json, '$.high_cves') AS INTEGER), 0),
                     COALESCE(CAST(json_extract(payload_json, '$.kev_cves') AS INTEGER), 0),
-                    COALESCE(CAST(json_extract(payload_json, '$.eol_issues') AS INTEGER), 0)
+                    COALESCE(CAST(json_extract(payload_json, '$.eol_issues') AS INTEGER), 0),
+                    COALESCE(CAST(json_extract(payload_json, '$.security_scan_completed') AS INTEGER), 1)
                 FROM fleet_nodes
                 ORDER BY hostname ASC
                 "#,
@@ -1168,7 +1169,8 @@ impl Storage {
                     COALESCE(CAST(json_extract(payload_json, '$.medium_cves') AS INTEGER), 0),
                     COALESCE(CAST(json_extract(payload_json, '$.low_cves') AS INTEGER), 0),
                     COALESCE(CAST(json_extract(payload_json, '$.kev_cves') AS INTEGER), 0),
-                    COALESCE(CAST(json_extract(payload_json, '$.eol_issues') AS INTEGER), 0)
+                    COALESCE(CAST(json_extract(payload_json, '$.eol_issues') AS INTEGER), 0),
+                    COALESCE(CAST(json_extract(payload_json, '$.security_scan_completed') AS INTEGER), 1)
                 FROM fleet_nodes
                 ORDER BY hostname ASC
                 "#,
@@ -1203,6 +1205,7 @@ impl Storage {
                     endpoints: Vec::new(),
                     databases: Vec::new(),
                     security_unchanged: false,
+                    security_scan_completed: r.get::<_, i64>(21)? != 0,
                 })
             })?;
             let mut out = Vec::new();
@@ -1588,6 +1591,31 @@ impl Storage {
             }
         }
         Ok(grouped)
+    }
+
+    /// Record the Unix timestamp of the most recently completed security scan.
+    pub fn set_last_security_scan_at(&self, ts: i64) -> Result<(), StorageError> {
+        let conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+        conn.execute(
+            "INSERT INTO app_meta (key, value) VALUES ('last_security_scan_at', ?1) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![ts.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Return the Unix timestamp of the last completed security scan, if any.
+    pub fn last_security_scan_at(&self) -> Result<Option<i64>, StorageError> {
+        self.with_reader(|conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM app_meta WHERE key = 'last_security_scan_at'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(raw.and_then(|v| v.parse::<i64>().ok()))
+        })
     }
 
     /// Query historical fleet aggregate points since `since_ts` (ascending by timestamp).
@@ -2409,6 +2437,7 @@ mod tests {
             endpoints: vec![],
             databases: vec![],
             security_unchanged: false,
+            security_scan_completed: true,
         };
         assert!(storage.upsert_fleet_node(&newer).unwrap());
 

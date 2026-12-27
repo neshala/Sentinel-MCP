@@ -219,7 +219,7 @@ async fn check_and_apply_update(
     let expected_sha = extract_expected_sha256(&sums_text, &archive_name)
         .ok_or_else(|| format!("checksum entry for {archive_name} missing in SHA256SUMS.txt"))?;
 
-    let arch_resp = client
+    let mut arch_resp = client
         .get(&archive_url)
         .send()
         .await
@@ -230,12 +230,22 @@ async fn check_and_apply_update(
             arch_resp.status().as_u16()
         ));
     }
-    let archive_bytes = arch_resp
-        .bytes()
+    if let Some(len) = arch_resp.content_length() {
+        if len as usize > MAX_ARCHIVE_BYTES {
+            return Err("downloaded archive exceeds size cap".to_string());
+        }
+    }
+    // Stream response chunks with a hard 32 MiB cap before buffering in memory.
+    let mut archive_bytes = Vec::new();
+    while let Some(chunk) = arch_resp
+        .chunk()
         .await
-        .map_err(|e| format!("failed to download archive: {e}"))?;
-    if archive_bytes.len() > MAX_ARCHIVE_BYTES {
-        return Err("downloaded archive exceeds size cap".to_string());
+        .map_err(|e| format!("failed to stream archive: {e}"))?
+    {
+        if archive_bytes.len().saturating_add(chunk.len()) > MAX_ARCHIVE_BYTES {
+            return Err("downloaded archive exceeds size cap".to_string());
+        }
+        archive_bytes.extend_from_slice(&chunk);
     }
 
     let actual_sha = hex::encode(Sha256::digest(&archive_bytes));
@@ -264,9 +274,18 @@ fn install_verified_archive(
     tag: &str,
 ) -> Result<(), String> {
     let pid = std::process::id();
-    let stage_dir = exe_dir.join(format!(".sentinel-update-{pid}"));
-    let _ = std::fs::remove_dir_all(&stage_dir);
-    std::fs::create_dir_all(&stage_dir).map_err(|e| format!("mkdir stage failed: {e}"))?;
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let stage_dir = exe_dir.join(format!(".sentinel-update-{pid}-{nonce}"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&stage_dir)
+            .map_err(|e| format!("mkdir private stage dir failed: {e}"))?;
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir(&stage_dir).map_err(|e| format!("mkdir stage failed: {e}"))?;
 
     let result = (|| -> Result<(), String> {
         let tar_path = stage_dir.join("release.tar.gz");

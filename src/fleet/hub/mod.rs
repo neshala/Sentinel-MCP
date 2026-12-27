@@ -637,6 +637,28 @@ pub async fn serve_hub(
                         if !pending.is_empty() {
                             engine.dispatch_all(pending);
                         }
+                        // Prune old alert history / cooldowns periodically (at most once per hour).
+                        static LAST_HUB_ALERT_PRUNE: std::sync::atomic::AtomicI64 =
+                            std::sync::atomic::AtomicI64::new(0);
+                        let prev_p =
+                            LAST_HUB_ALERT_PRUNE.load(std::sync::atomic::Ordering::Relaxed);
+                        if now.saturating_sub(prev_p) >= 3600
+                            && LAST_HUB_ALERT_PRUNE
+                                .compare_exchange(
+                                    prev_p,
+                                    now,
+                                    std::sync::atomic::Ordering::Relaxed,
+                                    std::sync::atomic::Ordering::Relaxed,
+                                )
+                                .is_ok()
+                        {
+                            let st_p = storage_w.clone();
+                            let cutoff = now.saturating_sub(30 * 86_400);
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = st_p.prune_before(cutoff);
+                            })
+                            .await;
+                        }
                     }
                 }
             }
@@ -683,7 +705,7 @@ fn fleet_event_to_pending_alert(ev: &FleetAlertEvent) -> PendingAlert {
         .map(|dt| dt.to_rfc3339())
         .unwrap_or_else(|| Utc::now().to_rfc3339());
     PendingAlert {
-        rule_key: format!("fleet:{}:{}:{}", ev.category, ev.hostname, ev.title),
+        rule_key: format!("fleet:{}:{}", ev.category, ev.hostname),
         payload: AlertPayload {
             event_id: Uuid::new_v4().to_string(),
             timestamp: ts,
@@ -965,6 +987,7 @@ async fn handle_list_nodes(State(state): State<ReadState>) -> Json<serde_json::V
                 "eol_issues": n.eol_issues,
                 "endpoints_unhealthy": n.endpoints_unhealthy,
                 "databases_unhealthy": n.databases_unhealthy,
+                "security_scan_completed": n.security_scan_completed,
             })
         })
         .collect();
@@ -1199,6 +1222,7 @@ mod tests {
             endpoints: vec![],
             databases: vec![],
             security_unchanged: false,
+            security_scan_completed: true,
         };
 
         // 1. Push with wrong HMAC secret -> rejected 401
@@ -1412,7 +1436,7 @@ mod tests {
         assert!(node_html.contains("CVE-2024-38474"));
         assert!(node_html.contains("php 8.1 is EOL"));
         assert!(node_html.contains("id=\"cve-search\""));
-        assert!(node_html.contains("data-theme=\"dark\""));
+        assert!(node_html.contains("id=\"theme-toggle-btn\""));
         assert!(node_html.contains("class=\"brand-shield\""));
         // Verify Security Findings & CVEs appear BEFORE OS & Runtime EOL on the node detail page
         let cve_pos = node_html.find("id=\"cve-heading\"").unwrap();

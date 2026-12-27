@@ -254,6 +254,7 @@ mod tests {
             endpoints: vec![],
             databases: vec![],
             security_unchanged: false,
+            security_scan_completed: true,
         }
     }
 

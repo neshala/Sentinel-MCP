@@ -22,43 +22,92 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
   const REFRESH_MS = 30000;
   const THEME_KEY = 'color-scheme';
   const metaScheme = document.querySelector('meta[name="color-scheme"]');
-  const themeButtons = Array.from(document.querySelectorAll('.theme-btn'));
+  const themeToggleBtn = document.getElementById('theme-toggle-btn');
 
   function getStoredTheme() {
     try {
       const v = window.localStorage.getItem(THEME_KEY);
-      return v === 'light' || v === 'dark' ? v : 'system';
+      return v === 'light' || v === 'dark' ? v : null;
     } catch (_e) {
-      return 'system';
+      return null;
     }
+  }
+
+  function isEffectiveDark() {
+    const stored = getStoredTheme();
+    if (stored === 'dark') return true;
+    if (stored === 'light') return false;
+    return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+  }
+
+  function renderThemeIcon(dark) {
+    if (!themeToggleBtn) return;
+    themeToggleBtn.title = dark ? 'Switch to light theme' : 'Switch to dark theme';
+    themeToggleBtn.setAttribute('aria-label', dark ? 'Switch to light theme' : 'Switch to dark theme');
+    themeToggleBtn.setAttribute('aria-pressed', String(dark));
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', '15');
+    svg.setAttribute('height', '15');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    if (dark) {
+      const c = document.createElementNS(ns, 'circle');
+      c.setAttribute('cx', '12'); c.setAttribute('cy', '12'); c.setAttribute('r', '4');
+      svg.appendChild(c);
+      for (const [x1, y1, x2, y2] of [[12,2,12,4],[12,20,12,22],[4.93,4.93,6.34,6.34],[17.66,17.66,19.07,19.07],[2,12,4,12],[20,12,22,12],[6.34,17.66,4.93,19.07],[19.07,6.34,17.66,4.93]]) {
+        const l = document.createElementNS(ns, 'line');
+        l.setAttribute('x1', String(x1)); l.setAttribute('y1', String(y1));
+        l.setAttribute('x2', String(x2)); l.setAttribute('y2', String(y2));
+        svg.appendChild(l);
+      }
+    } else {
+      const p = document.createElementNS(ns, 'path');
+      p.setAttribute('d', 'M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z');
+      svg.appendChild(p);
+    }
+    themeToggleBtn.replaceChildren(svg);
   }
 
   function applyTheme(mode, persist) {
-    const normalized = mode === 'light' || mode === 'dark' ? mode : 'system';
     if (metaScheme) {
-      metaScheme.content = normalized === 'system' ? 'light dark' : normalized;
+      metaScheme.content = mode === 'light' || mode === 'dark' ? mode : 'light dark';
     }
     if (persist) {
       try {
-        if (normalized === 'system') {
-          window.localStorage.removeItem(THEME_KEY);
-        } else {
-          window.localStorage.setItem(THEME_KEY, normalized);
-        }
+        if (mode === 'light' || mode === 'dark') window.localStorage.setItem(THEME_KEY, mode);
+        else window.localStorage.removeItem(THEME_KEY);
       } catch (_e) {}
     }
-    for (const btn of themeButtons) {
-      btn.setAttribute('aria-pressed', String(btn.dataset.theme === normalized));
-    }
+    renderThemeIcon(isEffectiveDark());
   }
 
   applyTheme(getStoredTheme(), false);
-  for (const btn of themeButtons) {
-    btn.addEventListener('click', () => applyTheme(btn.dataset.theme || 'system', true));
+  if (themeToggleBtn) {
+    themeToggleBtn.addEventListener('click', () => {
+      applyTheme(isEffectiveDark() ? 'light' : 'dark', true);
+    });
   }
   window.addEventListener('storage', (ev) => {
     if (ev.key === THEME_KEY) applyTheme(getStoredTheme(), false);
   });
+
+  function localizeTimeElements() {
+    for (const el of document.querySelectorAll('time[data-iso]')) {
+      const iso = el.getAttribute('data-iso');
+      if (!iso) continue;
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) continue;
+      el.textContent = el.dataset.format === 'time' ? d.toLocaleTimeString() : d.toLocaleString();
+      el.title = iso;
+    }
+  }
+  localizeTimeElements();
 
   const input = document.getElementById('fleet-search');
   const tbody = document.querySelector('#fleet-table tbody');
@@ -146,6 +195,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
   let settingsOpenerEl = null;
   let loadedConfigSnapshot = '';
   let settingsLoading = false;
+  let settingsDirty = false;
   const settingsLoadingEl = document.getElementById('settings-loading');
 
   function setLoading(active) {
@@ -891,6 +941,8 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     if (!controlMeta || controlBusy) return;
     if (action === 'all-stop') {
       if (!window.confirm('Stop ALL fleet agents and the central Hub?')) return;
+    } else if (action === 'upgrade' && !host) {
+      if (!window.confirm('Force upgrade ALL fleet servers (and Hub) to the latest release?')) return;
     } else if (action === 'stop' && host) {
       if (!window.confirm(`Stop sentinel-monitor agent on "${host}"?`)) return;
     } else if (action === 'onboard') {
@@ -1127,7 +1179,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     for (const line of lines) {
       const trimmed = line.trim();
       if (/^\[\[alerts\.webhooks\]\]$/.test(trimmed)) {
-        cur = { name: '', enabled: true, url: '', min_severity: 'warning', timeout_secs: 10, cooldown_minutes: 15, hmac_secret: '', auth_header: '' };
+        cur = { name: '', enabled: true, url: '', method: 'POST', min_severity: 'warning', timeout_secs: 10, cooldown_minutes: 15, hmac_secret: '', auth_header: '', extra_headers: [] };
         hooks.push(cur);
         inHeaders = false;
         continue;
@@ -1150,6 +1202,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       if (v.startsWith('"') && v.endsWith('"')) v = v.slice(1, -1);
       if (inHeaders) {
         if (k.toLowerCase() === 'authorization') cur.auth_header = v;
+        else cur.extra_headers.push([k, v]);
       } else if (k === 'enabled') {
         cur.enabled = v.toLowerCase() === 'true';
       } else if (k === 'timeout_secs' || k === 'cooldown_minutes') {
@@ -1184,15 +1237,26 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       kept.push(`name = ${JSON.stringify(wh.name.trim() || 'webhook')}`);
       kept.push(`enabled = ${wh.enabled ? 'true' : 'false'}`);
       kept.push(`url = ${JSON.stringify(wh.url.trim())}`);
+      if (wh.method && wh.method.toUpperCase() !== 'POST') {
+        kept.push(`method = ${JSON.stringify(wh.method.toUpperCase())}`);
+      }
       kept.push(`min_severity = ${JSON.stringify(wh.min_severity || 'warning')}`);
       kept.push(`timeout_secs = ${Math.max(1, Number(wh.timeout_secs) || 10)}`);
       kept.push(`cooldown_minutes = ${Math.max(0, Number(wh.cooldown_minutes) || 15)}`);
       if (wh.hmac_secret && wh.hmac_secret.trim()) {
         kept.push(`hmac_secret = ${JSON.stringify(wh.hmac_secret.trim())}`);
       }
-      if (wh.auth_header && wh.auth_header.trim()) {
+      const hasExtra = Array.isArray(wh.extra_headers) && wh.extra_headers.length > 0;
+      if ((wh.auth_header && wh.auth_header.trim()) || hasExtra) {
         kept.push('[alerts.webhooks.headers]');
-        kept.push(`Authorization = ${JSON.stringify(wh.auth_header.trim())}`);
+        if (wh.auth_header && wh.auth_header.trim()) {
+          kept.push(`Authorization = ${JSON.stringify(wh.auth_header.trim())}`);
+        }
+        if (hasExtra) {
+          for (const [hk, hv] of wh.extra_headers) {
+            kept.push(`${hk} = ${JSON.stringify(hv)}`);
+          }
+        }
       }
     }
     return kept.join('\n') + '\n';
@@ -1201,6 +1265,8 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
   function renderWebhookCard(wh, container) {
     const card = document.createElement('div');
     card.className = 'gui-webhook-card';
+    card.dataset.whMethod = wh.method || 'POST';
+    card.dataset.whExtraHeaders = JSON.stringify(wh.extra_headers || []);
 
     const top = document.createElement('div');
     top.className = 'gui-webhook-top';
@@ -1214,12 +1280,63 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     enSp.textContent = 'Enabled';
     enLbl.append(enCb, enSp);
 
+    const actions = document.createElement('div');
+    actions.className = 'modal-actions';
+    const testStatus = document.createElement('span');
+    testStatus.className = 'meta';
+    testStatus.setAttribute('role', 'status');
+    testStatus.setAttribute('aria-live', 'polite');
+
+    const testBtn = document.createElement('button');
+    testBtn.type = 'button';
+    testBtn.className = 'ctrl-btn';
+    testBtn.textContent = 'Test';
+    testBtn.addEventListener('click', async () => {
+      if (!controlMeta) return;
+      const get = (k) => card.querySelector(`[data-wh-field="${k}"]`);
+      const url = (get('url')?.value || '').trim();
+      if (!url) {
+        testStatus.textContent = 'Enter webhook URL first.';
+        return;
+      }
+      testBtn.disabled = true;
+      testStatus.textContent = 'Sending test...';
+      try {
+        const resp = await fetch('/local/webhook/test', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Fleet-Control-Token': controlMeta.csrf_token || '',
+          },
+          body: JSON.stringify({
+            name: (get('name')?.value || 'webhook').trim(),
+            url,
+            method: card.dataset.whMethod || 'POST',
+            hmac_secret: (get('hmac_secret')?.value || '').trim(),
+            auth_header: (get('auth_header')?.value || '').trim(),
+          }),
+        });
+        const data = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
+        testStatus.textContent = data.ok
+          ? `Test OK (HTTP ${data.status || 200})`
+          : `Failed: ${data.error || `HTTP ${data.status || resp.status}`}`;
+      } catch (err) {
+        testStatus.textContent = `Error: ${err.message || err}`;
+      } finally {
+        testBtn.disabled = false;
+      }
+    });
+
     const rmBtn = document.createElement('button');
     rmBtn.type = 'button';
     rmBtn.className = 'ctrl-btn ctrl-btn-danger';
     rmBtn.textContent = 'Remove';
-    rmBtn.addEventListener('click', () => card.remove());
-    top.append(enLbl, rmBtn);
+    rmBtn.addEventListener('click', () => {
+      settingsDirty = true;
+      card.remove();
+    });
+    actions.append(testStatus, testBtn, rmBtn);
+    top.append(enLbl, actions);
     card.appendChild(top);
 
     const grid = document.createElement('div');
@@ -1394,15 +1511,18 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     addWhBtn.className = 'ctrl-btn';
     addWhBtn.textContent = '+ Add Webhook';
     addWhBtn.addEventListener('click', () => {
+      settingsDirty = true;
       renderWebhookCard({
         name: 'grokbot',
         enabled: true,
         url: '',
+        method: 'POST',
         min_severity: 'warning',
         timeout_secs: 10,
         cooldown_minutes: 15,
         hmac_secret: '',
         auth_header: '',
+        extra_headers: [],
       }, whList);
     });
     whFs.append(whList, addWhBtn);
@@ -1430,15 +1550,19 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     for (const card of whCards) {
       const get = (k) => card.querySelector(`[data-wh-field="${k}"]`);
       const enEl = get('enabled');
+      let extraHeaders = [];
+      try { extraHeaders = JSON.parse(card.dataset.whExtraHeaders || '[]'); } catch (_e) {}
       hooks.push({
         name: (get('name')?.value || '').trim(),
         enabled: Boolean(enEl && enEl.checked),
         url: (get('url')?.value || '').trim(),
+        method: card.dataset.whMethod || 'POST',
         min_severity: get('min_severity')?.value || 'warning',
         cooldown_minutes: Number(get('cooldown_minutes')?.value || 15),
         timeout_secs: Number(get('timeout_secs')?.value || 10),
         hmac_secret: (get('hmac_secret')?.value || '').trim(),
         auth_header: (get('auth_header')?.value || '').trim(),
+        extra_headers: extraHeaders,
       });
     }
     toml = replaceWebhooksInToml(toml, hooks);
@@ -1512,10 +1636,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
 
   function hasUnsavedSettingsChanges() {
     if (settingsLoading || !settingsEditor || settingsEditor.disabled) return false;
-    if (activeSettingsTab === 'config' && configEditorMode === 'gui') {
-      applyGuiFormToToml();
-    }
-    return settingsEditor.value !== loadedConfigSnapshot;
+    return settingsDirty;
   }
 
   function requestCloseSettings() {
@@ -1540,6 +1661,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     configEditorMode = 'raw';
     loadedConfigSnapshot = '';
     settingsLoading = true;
+    settingsDirty = false;
     mcpRevealToken = false;
     setConfigEditorMode('raw');
     switchSettingsTab('config');
@@ -1631,6 +1753,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       }
       if (settingsStatus) settingsStatus.textContent = data.message || 'Saved and validated.';
       loadedConfigSnapshot = settingsEditor.value;
+      settingsDirty = false;
       activeMcpData = data.mcp || activeMcpData;
       renderMcpSnippet();
       window.setTimeout(() => { void refreshNodes(false); }, 1500);
@@ -1643,6 +1766,15 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
 
   if (settingsTabConfig) settingsTabConfig.addEventListener('click', () => switchSettingsTab('config'));
   if (settingsTabMcp) settingsTabMcp.addEventListener('click', () => switchSettingsTab('mcp'));
+  if (settingsEditor) {
+    settingsEditor.addEventListener('input', () => {
+      settingsDirty = settingsEditor.value !== loadedConfigSnapshot;
+    });
+  }
+  if (settingsGuiForm) {
+    settingsGuiForm.addEventListener('input', () => { settingsDirty = true; });
+    settingsGuiForm.addEventListener('change', () => { settingsDirty = true; });
+  }
   if (settingsModeToggle) {
     settingsModeToggle.addEventListener('click', () => {
       setConfigEditorMode(configEditorMode === 'raw' ? 'gui' : 'raw');
@@ -1992,25 +2124,35 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     tdUptime.textContent = n.uptime || '-';
     tr.appendChild(tdUptime);
 
+    const scanDone = n.security_scan_completed !== false;
+    const isScanning = !scanDone && crit === 0 && high === 0 && kev === 0 && eol === 0;
+
     const tdCves = document.createElement('td');
-    const grid = document.createElement('span');
-    grid.className = 'cve-grid';
-    grid.appendChild(
-      crit > 0
-        ? makeSlot(makeChip('chip-crit', `C:${crit}`))
-        : makeSlot('C:0', 'cve-zero')
-    );
-    grid.appendChild(makeSlot(`H:${high}`, high === 0 ? 'cve-zero' : ''));
-    grid.appendChild(
-      kev > 0
-        ? makeSlot(makeChip('chip-kev', `KEV ${kev}`))
-        : makeSlot('', 'cve-zero')
-    );
-    tdCves.appendChild(grid);
+    if (isScanning) {
+      tdCves.appendChild(makeChip('chip-scan', 'Scanning...'));
+    } else {
+      const grid = document.createElement('span');
+      grid.className = 'cve-grid';
+      grid.appendChild(
+        crit > 0
+          ? makeSlot(makeChip('chip-crit', `C:${crit}`))
+          : makeSlot('C:0', 'cve-zero')
+      );
+      grid.appendChild(makeSlot(`H:${high}`, high === 0 ? 'cve-zero' : ''));
+      grid.appendChild(
+        kev > 0
+          ? makeSlot(makeChip('chip-kev', `KEV ${kev}`))
+          : makeSlot('', 'cve-zero')
+      );
+      tdCves.appendChild(grid);
+    }
     tr.appendChild(tdCves);
 
     const tdEol = document.createElement('td');
-    if (eol > 0) {
+    if (isScanning) {
+      tdEol.className = 'muted-cell';
+      tdEol.textContent = '…';
+    } else if (eol > 0) {
       tdEol.appendChild(makeChip('chip-warn', String(eol)));
     } else {
       tdEol.className = 'muted-cell';
@@ -2147,7 +2289,9 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     if (item.created_at) {
       const ts = document.createElement('div');
       ts.className = 'alert-item-ts';
-      ts.textContent = item.created_at;
+      const d = new Date(item.created_at);
+      ts.textContent = Number.isNaN(d.getTime()) ? item.created_at : d.toLocaleString();
+      ts.title = item.created_at;
       li.appendChild(ts);
     }
     return li;
@@ -2317,7 +2461,11 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       const totalEol = nodes.reduce((acc, n) => acc + Number(n.eol_issues || 0), 0);
 
       const genEl = document.getElementById('fleet-generated-at');
-      if (genEl && data.generated_at) genEl.textContent = data.generated_at.slice(11, 19) + 'Z';
+      if (genEl && data.generated_at) {
+        genEl.setAttribute('data-iso', data.generated_at);
+        const d = new Date(data.generated_at);
+        genEl.textContent = Number.isNaN(d.getTime()) ? data.generated_at : d.toLocaleTimeString();
+      }
       const hdrOnline = document.getElementById('header-online');
       if (hdrOnline) hdrOnline.textContent = `${online}/${nodes.length} online`;
       const kpiNodes = document.getElementById('kpi-nodes');
@@ -2462,43 +2610,92 @@ pub(super) const NODE_REPORT_SCRIPT: &str = r#"
 (() => {
   const THEME_KEY = 'color-scheme';
   const metaScheme = document.querySelector('meta[name="color-scheme"]');
-  const themeButtons = Array.from(document.querySelectorAll('.theme-btn'));
+  const themeToggleBtn = document.getElementById('theme-toggle-btn');
 
   function getStoredTheme() {
     try {
       const v = window.localStorage.getItem(THEME_KEY);
-      return v === 'light' || v === 'dark' ? v : 'system';
+      return v === 'light' || v === 'dark' ? v : null;
     } catch (_e) {
-      return 'system';
+      return null;
     }
+  }
+
+  function isEffectiveDark() {
+    const stored = getStoredTheme();
+    if (stored === 'dark') return true;
+    if (stored === 'light') return false;
+    return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+  }
+
+  function renderThemeIcon(dark) {
+    if (!themeToggleBtn) return;
+    themeToggleBtn.title = dark ? 'Switch to light theme' : 'Switch to dark theme';
+    themeToggleBtn.setAttribute('aria-label', dark ? 'Switch to light theme' : 'Switch to dark theme');
+    themeToggleBtn.setAttribute('aria-pressed', String(dark));
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', '15');
+    svg.setAttribute('height', '15');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    if (dark) {
+      const c = document.createElementNS(ns, 'circle');
+      c.setAttribute('cx', '12'); c.setAttribute('cy', '12'); c.setAttribute('r', '4');
+      svg.appendChild(c);
+      for (const [x1, y1, x2, y2] of [[12,2,12,4],[12,20,12,22],[4.93,4.93,6.34,6.34],[17.66,17.66,19.07,19.07],[2,12,4,12],[20,12,22,12],[6.34,17.66,4.93,19.07],[19.07,6.34,17.66,4.93]]) {
+        const l = document.createElementNS(ns, 'line');
+        l.setAttribute('x1', String(x1)); l.setAttribute('y1', String(y1));
+        l.setAttribute('x2', String(x2)); l.setAttribute('y2', String(y2));
+        svg.appendChild(l);
+      }
+    } else {
+      const p = document.createElementNS(ns, 'path');
+      p.setAttribute('d', 'M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z');
+      svg.appendChild(p);
+    }
+    themeToggleBtn.replaceChildren(svg);
   }
 
   function applyTheme(mode, persist) {
-    const normalized = mode === 'light' || mode === 'dark' ? mode : 'system';
     if (metaScheme) {
-      metaScheme.content = normalized === 'system' ? 'light dark' : normalized;
+      metaScheme.content = mode === 'light' || mode === 'dark' ? mode : 'light dark';
     }
     if (persist) {
       try {
-        if (normalized === 'system') {
-          window.localStorage.removeItem(THEME_KEY);
-        } else {
-          window.localStorage.setItem(THEME_KEY, normalized);
-        }
+        if (mode === 'light' || mode === 'dark') window.localStorage.setItem(THEME_KEY, mode);
+        else window.localStorage.removeItem(THEME_KEY);
       } catch (_e) {}
     }
-    for (const btn of themeButtons) {
-      btn.setAttribute('aria-pressed', String(btn.dataset.theme === normalized));
-    }
+    renderThemeIcon(isEffectiveDark());
   }
 
   applyTheme(getStoredTheme(), false);
-  for (const btn of themeButtons) {
-    btn.addEventListener('click', () => applyTheme(btn.dataset.theme || 'system', true));
+  if (themeToggleBtn) {
+    themeToggleBtn.addEventListener('click', () => {
+      applyTheme(isEffectiveDark() ? 'light' : 'dark', true);
+    });
   }
   window.addEventListener('storage', (ev) => {
     if (ev.key === THEME_KEY) applyTheme(getStoredTheme(), false);
   });
+
+  function localizeTimeElements() {
+    for (const el of document.querySelectorAll('time[data-iso]')) {
+      const iso = el.getAttribute('data-iso');
+      if (!iso) continue;
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) continue;
+      el.textContent = el.dataset.format === 'time' ? d.toLocaleTimeString() : d.toLocaleString();
+      el.title = iso;
+    }
+  }
+  localizeTimeElements();
 
   const input = document.getElementById('cve-search');
   const buttons = Array.from(document.querySelectorAll('.filter-btn'));
@@ -2587,6 +2784,7 @@ pub fn render_fleet_html(nodes: &[FleetNodeReport], stale_after_secs: i64) -> St
     let total_critical: usize = nodes.iter().map(|n| n.critical_cves).sum();
     let total_kev: usize = nodes.iter().map(|n| n.kev_cves).sum();
     let total_eol: usize = nodes.iter().map(|n| n.eol_issues).sum();
+    let updated_iso = Utc::now().to_rfc3339();
     let updated_time = Utc::now().format("%H:%M:%SZ").to_string();
 
     let mut html = String::with_capacity(34 * 1024);
@@ -2654,11 +2852,9 @@ h1 {{ margin: 0; font-size: 1.18rem; font-weight: 700; letter-spacing: -0.015em;
 .kpi-kev {{ color: var(--kev-fg); }}
 .kpi-warn {{ color: var(--warn-fg); }}
 .header-right {{ display: flex; flex-wrap: wrap; align-items: center; gap: 0.55rem; position: relative; }}
-.theme-switch {{ display: inline-flex; border: 1px solid var(--control-border); border-radius: 7px; background: var(--surface); }}
-.theme-btn {{ border: none; border-inline-end: 1px solid var(--control-border); background: transparent; color: var(--muted); padding: 0.3rem 0.62rem; font-size: 0.77rem; font-weight: 600; cursor: pointer; }}
-.theme-btn:first-child {{ border-start-start-radius: 6px; border-end-start-radius: 6px; }}
-.theme-btn:last-child {{ border-inline-end: none; border-start-end-radius: 6px; border-end-end-radius: 6px; }}
-.theme-btn[aria-pressed="true"] {{ background: var(--accent-solid-bg); color: var(--accent-solid-fg); }}
+.theme-icon-btn {{ inline-size: 30px; block-size: 30px; padding: 0; border: 1px solid var(--control-border); border-radius: 7px; background: var(--surface); color: var(--muted); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }}
+.theme-icon-btn:hover {{ background: var(--surface-alt); color: var(--text); }}
+.scan-banner {{ padding: 0.55rem 0.85rem; margin-bottom: 0.75rem; border: 1px solid var(--warn-bd); border-radius: 8px; background: var(--warn-bg); color: var(--warn-fg); font-size: 0.84rem; font-weight: 600; }}
 .alerts-btn {{ position: relative; display: inline-flex; align-items: center; gap: 0.35rem; padding: 0.32rem 0.72rem; border: 1px solid var(--control-border); border-radius: 7px; background: var(--surface); color: var(--text); font-size: 0.8rem; font-weight: 600; cursor: pointer; }}
 .alerts-btn:hover {{ background: var(--surface-alt); }}
 .alerts-badge {{ position: absolute; inset-block-start: -0.4rem; inset-inline-end: -0.4rem; min-inline-size: 1.22rem; block-size: 1.22rem; padding: 0 0.28rem; border-radius: 999px; background: #dc2626; color: #ffffff; font-size: 0.69rem; font-weight: 800; display: inline-flex; align-items: center; justify-content: center; border: 2px solid var(--bg); line-height: 1; }}
@@ -2707,7 +2903,7 @@ h1 {{ margin: 0; font-size: 1.18rem; font-weight: 700; letter-spacing: -0.015em;
 .seg-btn {{ border: none; border-inline-end: 1px solid var(--control-border); background: transparent; color: var(--muted); padding: 0.22rem 0.52rem; font-size: 0.74rem; font-weight: 600; cursor: pointer; }}
 .seg-btn:first-child {{ border-start-start-radius: 6px; border-end-start-radius: 6px; }}
 .seg-btn:last-child {{ border-inline-end: none; border-start-end-radius: 6px; border-end-end-radius: 6px; }}
-.seg-btn[aria-pressed="true"] {{ background: var(--accent-solid-bg); color: var(--accent-solid-fg); }}
+.seg-btn[aria-pressed="true"] {{ background: var(--accent-solid-bg); color: var(--accent-solid-fg); box-shadow: inset 0 -2px 0 var(--accent); }}
 .chart-svg-wrap {{ position: relative; inline-size: 100%; }}
 #fleet-history-svg {{ display: block; inline-size: 100%; block-size: 112px; color: var(--text); border-radius: 6px; }}
 .chart-select {{ padding: 0.22rem 0.5rem; border: 1px solid var(--control-border); border-radius: 7px; background: var(--bg); color: var(--text); font-size: 0.75rem; font-weight: 600; cursor: pointer; }}
@@ -2742,6 +2938,7 @@ tbody tr:hover {{ background: var(--surface-alt); }}
 .chip-kev {{ background: var(--kev-bg); color: var(--kev-fg); border-color: var(--kev-bd); }}
 .chip-warn {{ background: var(--warn-bg); color: var(--warn-fg); border-color: var(--warn-bd); }}
 .chip-ok {{ background: var(--ok-bg); color: var(--ok-fg); border-color: var(--ok-bd); }}
+.chip-scan {{ background: var(--surface-alt); color: var(--muted); border-color: var(--control-border); font-weight: 600; }}
 .cve-grid {{ display: inline-grid; grid-template-columns: 3.15rem 3.45rem 3.95rem; align-items: center; gap: 0.25rem; font-variant-numeric: tabular-nums; }}
 .cve-slot {{ display: inline-flex; align-items: center; }}
 .cve-zero {{ color: var(--muted); }}
@@ -2806,7 +3003,7 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
         <div class="header-meta">
           <span id="header-online" class="meta">{online}/{total} online</span>
           <span class="meta">·</span>
-          <span class="meta">Updated <span id="fleet-generated-at">{updated_time}</span></span>
+          <span class="meta">Updated <time id="fleet-generated-at" data-iso="{updated_iso}" data-format="time">{updated_time}</time></span>
           <span class="meta">·</span>
           <span class="meta">Hub v{version}</span>
           <span id="fleet-loading" class="loading-pill" hidden><span class="spinner" aria-hidden="true"></span><span>Refreshing...</span></span>
@@ -2815,11 +3012,7 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
     </a>
   </div>
   <div class="header-right">
-    <div class="theme-switch" role="group" aria-label="Color theme">
-      <button type="button" class="theme-btn" data-theme="system" aria-pressed="true">System</button>
-      <button type="button" class="theme-btn" data-theme="light" aria-pressed="false">Light</button>
-      <button type="button" class="theme-btn" data-theme="dark" aria-pressed="false">Dark</button>
-    </div>
+    <button id="theme-toggle-btn" class="theme-icon-btn" type="button" aria-label="Toggle color theme" title="Toggle color theme"></button>
     <button id="fleet-alerts-btn" class="alerts-btn" type="button" aria-expanded="false" aria-controls="fleet-alerts-panel" hidden>
       <span>Alerts</span>
       <span id="fleet-alerts-sr" class="sr-only"></span>
@@ -2854,12 +3047,14 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
     <button id="ctrl-hub-settings" type="button" class="ctrl-btn" title="Edit Hub config (hub.toml) &amp; Fleet MCP">Hub Config &amp; MCP</button>
     <button type="button" class="ctrl-btn" data-ctrl-action="all-start" data-ctrl-scope="global">Start All</button>
     <button type="button" class="ctrl-btn" data-ctrl-action="restart" data-ctrl-scope="global">Restart All</button>
+    <button type="button" class="ctrl-btn" data-ctrl-action="upgrade" data-ctrl-scope="global" title="Force upgrade Hub and all agents to latest release">Upgrade All</button>
     <button type="button" class="ctrl-btn ctrl-btn-danger" data-ctrl-action="all-stop" data-ctrl-scope="global">Stop All</button>
     <span class="ctrl-sep" aria-hidden="true"></span>
     <label class="sr-only" for="ctrl-host-select">Select server</label>
     <select id="ctrl-host-select" class="ctrl-select"></select>
     <button type="button" class="ctrl-btn" data-ctrl-action="start" data-ctrl-scope="selected">Start</button>
     <button type="button" class="ctrl-btn" data-ctrl-action="restart" data-ctrl-scope="selected">Restart</button>
+    <button type="button" class="ctrl-btn" data-ctrl-action="upgrade" data-ctrl-scope="selected" title="Force upgrade selected server">Upgrade</button>
     <button type="button" class="ctrl-btn ctrl-btn-danger" data-ctrl-action="stop" data-ctrl-scope="selected">Stop</button>
     <span class="ctrl-sep" aria-hidden="true"></span>
     <label class="sr-only" for="ctrl-onboard-host">New server SSH alias</label>
@@ -2931,6 +3126,7 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
         favicon = SHIELD_FAVICON_DATA_URI,
         theme_init = THEME_INIT_SCRIPT,
         shield_svg = SHIELD_LOGO_SVG,
+        updated_iso = escape_html(&updated_iso),
         updated_time = escape_html(&updated_time),
         version = escape_html(env!("CARGO_PKG_VERSION")),
         online = online_count,
@@ -2973,7 +3169,19 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
         } else {
             "<span class=\"cve-slot cve-zero\"></span>".to_string()
         };
-        let eol_cell = if n.eol_issues > 0 {
+        let is_scanning = !n.security_scan_completed
+            && n.critical_cves == 0
+            && n.high_cves == 0
+            && n.kev_cves == 0
+            && n.eol_issues == 0;
+        let cve_cell = if is_scanning {
+            "<td><span class=\"chip chip-scan\">Scanning...</span></td>".to_string()
+        } else {
+            format!("<td><span class=\"cve-grid\">{crit_slot}{high_slot}{kev_slot}</span></td>")
+        };
+        let eol_cell = if is_scanning {
+            "<td class=\"muted-cell\">&hellip;</td>".to_string()
+        } else if n.eol_issues > 0 {
             format!(
                 "<td><span class=\"chip chip-warn\">{}</span></td>",
                 n.eol_issues
@@ -2997,7 +3205,7 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
         let status_num = if stale { 0 } else { 1 };
         let _ = writeln!(
             html,
-            "<tr data-status=\"{status_num}\" data-hostname=\"{host_attr}\" data-tags=\"{tags_attr}\" data-cpu=\"{cpu:.2}\" data-uptime=\"{uptime_secs}\" data-cve=\"{cve_score}\" data-eol=\"{eol}\" data-checks=\"{checks_score}\" data-version=\"{ver_attr}\"><td class=\"status-col\"><span class=\"status-dot-only {st_cls}\" title=\"{st_lbl}\" aria-label=\"{st_lbl}\" role=\"img\"></span></td><td class=\"host-cell\"><div class=\"host-cell-inner\"><a class=\"host-link\" href=\"/report/node/{host_href}\"><code>{host}</code></a></div></td><td class=\"muted-cell\">{tags}</td><td>{cpu:.1}% &middot; {ram} &middot; {disk:.1}%</td><td class=\"muted-cell\">{uptime}</td><td><span class=\"cve-grid\">{crit_slot}{high_slot}{kev_slot}</span></td>{eol_cell}{checks_cell}<td class=\"muted-cell\"><code>{ver}</code></td><td class=\"ctrl-col\" hidden></td></tr>",
+            "<tr data-status=\"{status_num}\" data-hostname=\"{host_attr}\" data-tags=\"{tags_attr}\" data-cpu=\"{cpu:.2}\" data-uptime=\"{uptime_secs}\" data-cve=\"{cve_score}\" data-eol=\"{eol}\" data-checks=\"{checks_score}\" data-version=\"{ver_attr}\"><td class=\"status-col\"><span class=\"status-dot-only {st_cls}\" title=\"{st_lbl}\" aria-label=\"{st_lbl}\" role=\"img\"></span></td><td class=\"host-cell\"><div class=\"host-cell-inner\"><a class=\"host-link\" href=\"/report/node/{host_href}\"><code>{host}</code></a></div></td><td class=\"muted-cell\">{tags}</td><td>{cpu:.1}% &middot; {ram} &middot; {disk:.1}%</td><td class=\"muted-cell\">{uptime}</td>{cve_cell}{eol_cell}{checks_cell}<td class=\"muted-cell\"><code>{ver}</code></td><td class=\"ctrl-col\" hidden></td></tr>",
             status_num = status_num,
             host_attr = escaped_host,
             tags_attr = escape_html(&tags),
@@ -3015,9 +3223,7 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
             ram = escape_html(&format_memory_pair(n.ram_used_bytes, n.ram_total_bytes)),
             disk = n.disk_max_used_percent,
             uptime = escape_html(&format_uptime(n.uptime_secs)),
-            crit_slot = crit_slot,
-            high_slot = high_slot,
-            kev_slot = kev_slot,
+            cve_cell = cve_cell,
             eol_cell = eol_cell,
             checks_cell = checks_cell,
             ver = escape_html(&n.sentinel_version),
@@ -3160,11 +3366,9 @@ h2 {{ margin: 1.2rem 0 0.55rem; font-size: 1.05rem; }}
 .meta {{ color: var(--muted); font-size: 0.8rem; margin-top: 0.12rem; }}
 .back-link {{ display: inline-block; padding: 0.3rem 0.68rem; border: 1px solid var(--control-border); border-radius: 7px; background: var(--surface); color: var(--text); text-decoration: none; font-size: 0.8rem; font-weight: 600; }}
 .back-link:hover {{ background: var(--surface-alt); border-color: var(--text); }}
-.theme-switch {{ display: inline-flex; border: 1px solid var(--control-border); border-radius: 7px; background: var(--surface); }}
-.theme-btn {{ border: none; border-inline-end: 1px solid var(--control-border); background: transparent; color: var(--muted); padding: 0.3rem 0.62rem; font-size: 0.77rem; font-weight: 600; cursor: pointer; }}
-.theme-btn:first-child {{ border-start-start-radius: 6px; border-end-start-radius: 6px; }}
-.theme-btn:last-child {{ border-inline-end: none; border-start-end-radius: 6px; border-end-end-radius: 6px; }}
-.theme-btn[aria-pressed="true"] {{ background: var(--accent-solid-bg); color: var(--accent-solid-fg); }}
+.theme-icon-btn {{ inline-size: 30px; block-size: 30px; padding: 0; border: 1px solid var(--control-border); border-radius: 7px; background: var(--surface); color: var(--muted); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }}
+.theme-icon-btn:hover {{ background: var(--surface-alt); color: var(--text); }}
+.scan-banner {{ padding: 0.55rem 0.85rem; margin-bottom: 0.75rem; border: 1px solid var(--warn-bd); border-radius: 8px; background: var(--warn-bg); color: var(--warn-fg); font-size: 0.84rem; font-weight: 600; }}
 .jump-nav {{ display: flex; flex-wrap: wrap; gap: 0.4rem; margin-bottom: 0.75rem; }}
 .jump-nav a {{ padding: 0.24rem 0.65rem; border: 1px solid var(--control-border); border-radius: 999px; background: var(--surface); color: var(--text); font-size: 0.78rem; font-weight: 600; text-decoration: none; }}
 .jump-nav a:hover {{ background: var(--surface-alt); }}
@@ -3209,7 +3413,7 @@ tbody tr:hover {{ background: var(--surface-alt); }}
 .filter-group {{ display: flex; flex-wrap: wrap; gap: 0.35rem; }}
 .filter-btn {{ padding: 0.32rem 0.65rem; border: 1px solid var(--control-border); border-radius: 6px; background: var(--surface); color: var(--text); font-size: 0.79rem; font-weight: 600; cursor: pointer; }}
 .filter-btn:hover {{ color: var(--text); border-color: var(--control-border); }}
-.filter-btn[aria-pressed="true"] {{ background: var(--accent-solid-bg); color: var(--accent-solid-fg); border-color: var(--accent-solid-bg); }}
+.filter-btn[aria-pressed="true"] {{ background: var(--accent-solid-bg); color: var(--accent-solid-fg); border-color: var(--accent); box-shadow: inset 0 -2px 0 var(--accent); }}
 .filter-status {{ margin: 0 0 0.45rem; font-size: 0.8rem; color: var(--muted); }}
 .empty-cell {{ text-align: center; color: var(--muted); font-style: italic; padding: 1rem; }}
 .sr-only {{ position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }}
@@ -3227,19 +3431,16 @@ a:focus-visible, button:focus-visible, input:focus-visible, .table-wrapper:focus
       {shield_svg}
       <div>
         <h1><code>{host}</code> <span class="status-dot-wrap {st_cls}"><span class="status-dot" aria-hidden="true"></span>{st_lbl}</span></h1>
-        <div class="meta">Reported {reported_iso} · Tags: {tags} · v{ver}</div>
+        <div class="meta">Reported <time data-iso="{reported_iso}">{reported_iso}</time> · Tags: {tags} · v{ver}</div>
       </div>
     </a>
   </div>
   <div style="display:flex;align-items:center;gap:0.55rem;flex-wrap:wrap;">
     <a class="back-link" href="/report">&larr; Fleet</a>
-    <div class="theme-switch" role="group" aria-label="Color theme">
-      <button type="button" class="theme-btn" data-theme="system" aria-pressed="true">System</button>
-      <button type="button" class="theme-btn" data-theme="light" aria-pressed="false">Light</button>
-      <button type="button" class="theme-btn" data-theme="dark" aria-pressed="false">Dark</button>
-    </div>
+    <button id="theme-toggle-btn" class="theme-icon-btn" type="button" aria-label="Toggle color theme" title="Toggle color theme"></button>
   </div>
 </header>
+{scan_banner}
 <nav class="jump-nav" aria-label="Report sections">
   <a href="#cve-heading">Security Findings &amp; CVEs ({total_cves})</a>
   <a href="#eol-heading">OS &amp; Runtime EOL ({eol})</a>
@@ -3289,6 +3490,11 @@ a:focus-visible, button:focus-visible, input:focus-visible, .table-wrapper:focus
         st_cls = st_cls,
         st_lbl = st_lbl,
         reported_iso = escape_html(&reported_iso),
+        scan_banner = if !node.security_scan_completed && node.top_cves.is_empty() {
+            "<div class=\"scan-banner\" role=\"status\">Initial CVE &amp; EOL security scan is still running on this server. Results will appear automatically once the scan finishes.</div>"
+        } else {
+            ""
+        },
         tags = escape_html(&tags),
         ver = escape_html(&node.sentinel_version),
         total_cves = node.top_cves.len(),

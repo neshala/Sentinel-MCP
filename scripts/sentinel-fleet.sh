@@ -35,6 +35,9 @@ LOCAL_PORT="${LOCAL_PORT:-8790}"
 WEB_PORT="${WEB_PORT:-8791}"
 FLEET_HOSTS="${FLEET_HOSTS:-}"
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=8 -o LogLevel=ERROR)
+if [ -n "${SENTINEL_SSH_CONFIG:-}" ]; then
+    SSH_OPTS+=(-F "$SENTINEL_SSH_CONFIG")
+fi
 TUNNEL_SUPERVISOR_PID=""
 
 die() {
@@ -207,7 +210,10 @@ cmd_web() {
     SENTINEL_FLEET_HOSTS="$FLEET_HOSTS" \
     SENTINEL_FLEET_SCRIPT="$self_path" \
     SENTINEL_ALLOWED_HOSTS="${SENTINEL_ALLOWED_HOSTS:-}" \
+    SENTINEL_SSH_CONFIG="${SENTINEL_SSH_CONFIG:-}" \
     python3 - <<'PY'
+import datetime
+import hashlib
 import hmac
 import http.server
 import json
@@ -219,6 +225,7 @@ import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 
 TOKEN = os.environ["SENTINEL_HUB_TOKEN"]
 UPSTREAM = os.environ["SENTINEL_UPSTREAM"]
@@ -230,16 +237,28 @@ FLEET_HOSTS = [h for h in os.environ.get("SENTINEL_FLEET_HOSTS", "").split() if 
 SCRIPT_PATH = os.environ["SENTINEL_FLEET_SCRIPT"]
 CSRF_TOKEN = secrets.token_hex(32)
 SSH_BASE = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "LogLevel=ERROR"]
+SSH_CONFIG = os.environ.get("SENTINEL_SSH_CONFIG", "").strip()
+if SSH_CONFIG:
+    SSH_BASE.extend(["-F", SSH_CONFIG])
 
 ALLOWED_EXACT = {"/", "/report", "/api/v1/nodes", "/api/v1/alerts", "/api/v1/history", "/healthz"}
 ALLOWED_PREFIXES = ("/report/node/", "/api/v1/nodes/")
-ALLOWED_ACTIONS = {"all-start", "all-stop", "restart", "start", "stop", "hub-status", "onboard"}
+ALLOWED_ACTIONS = {"all-start", "all-stop", "restart", "start", "stop", "hub-status", "onboard", "upgrade"}
 HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+ALLOWED_HOST_RE = re.compile(r"^[a-z0-9.-]+(?::[0-9]{1,5})?$")
 EXTRA_HOSTS = [
     h.strip().lower()
     for h in re.split(r"[\s,]+", os.environ.get("SENTINEL_ALLOWED_HOSTS", ""))
-    if h.strip()
+    if h.strip() and ALLOWED_HOST_RE.match(h.strip().lower())
 ]
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"Redirect ({code}) blocked", headers, fp)
+
+
+NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect)
 ALLOWED_ORIGINS = {
     f"http://127.0.0.1:{PORT}",
     f"http://localhost:{PORT}",
@@ -544,12 +563,58 @@ class LoopbackProxy(http.server.BaseHTTPRequestHandler):
             else:
                 self.send_error(502, "Hub tunnel unreachable - reconnecting automatically")
 
+    def _handle_webhook_test(self, req_data: dict):
+        url = str(req_data.get("url", "")).strip()
+        name = str(req_data.get("name", "webhook")).strip() or "webhook"
+        method = str(req_data.get("method", "POST")).strip().upper() or "POST"
+        hmac_secret = str(req_data.get("hmac_secret", "")).strip()
+        auth_header = str(req_data.get("auth_header", "")).strip()
+        host = str(req_data.get("host", "")).strip()
+
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            self._send_json(400, {"ok": False, "error": "Webhook URL must start with http:// or https://"})
+            return
+        if method not in {"POST", "PUT", "PATCH"}:
+            self._send_json(400, {"ok": False, "error": f"Unsupported HTTP method '{method}'"})
+            return
+
+        payload = {
+            "event_id": str(uuid.uuid4()),
+            "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "server": host or HUB_SSH or "sentinel-monitor",
+            "category": "info",
+            "severity": "info",
+            "title": f"Sentinel-Monitor Webhook Test ({name})",
+            "summary": f"Test notification sent from Sentinel-Monitor Web UI for webhook '{name}'.",
+            "details": {"test": True, "webhook": name},
+        }
+        raw = json.dumps(payload).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": "sentinel-monitor-webhook-test",
+        }
+        if auth_header:
+            headers["Authorization"] = auth_header
+        if hmac_secret:
+            sig = hmac.new(hmac_secret.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+            headers["X-Sentinel-Signature-256"] = f"sha256={sig}"
+
+        req = urllib.request.Request(url, data=raw, headers=headers, method=method)
+        try:
+            with NO_REDIRECT_OPENER.open(req, timeout=10) as resp:
+                self._send_json(200, {"ok": True, "status": resp.status})
+        except urllib.error.HTTPError as err:
+            self._send_json(200, {"ok": False, "status": err.code, "error": f"HTTP {err.code}: {err.reason}"})
+        except Exception as err:
+            self._send_json(200, {"ok": False, "error": str(err)})
+
     def do_POST(self):
         path = self.path.split("?", 1)[0]
-        if path not in {"/local/control/action", "/local/config"}:
+        if path not in {"/local/control/action", "/local/config", "/local/webhook/test"}:
             self.send_error(404, "Not Found")
             return
-        if not self._check_loopback_origin():
+        if not self._check_loopback_origin(require_same_origin=True):
             self._send_json(403, {"ok": False, "error": "Forbidden origin", "output": "Forbidden origin"})
             return
         if not self._check_csrf():
@@ -574,6 +639,9 @@ class LoopbackProxy(http.server.BaseHTTPRequestHandler):
         if path == "/local/config":
             self._handle_save_config(req_data)
             return
+        if path == "/local/webhook/test":
+            self._handle_webhook_test(req_data)
+            return
 
         action = str(req_data.get("action", "")).strip()
         host = str(req_data.get("host", "")).strip()
@@ -588,13 +656,13 @@ class LoopbackProxy(http.server.BaseHTTPRequestHandler):
                 self._send_json(400, {"ok": False, "output": "Invalid SSH host alias for onboard."})
                 return
             cmd.append(host)
-        elif action in {"start", "stop", "restart"}:
+        elif action in {"start", "stop", "restart", "upgrade"}:
             if host:
-                if host not in FLEET_HOSTS:
+                if host not in FLEET_HOSTS and host != HUB_SSH:
                     self._send_json(400, {"ok": False, "output": f"Unknown fleet host '{host}'."})
                     return
                 cmd.append(host)
-            elif action != "restart":
+            elif action not in {"restart", "upgrade"}:
                 self._send_json(400, {"ok": False, "output": f"Host is required for '{action}'."})
                 return
 
@@ -903,9 +971,18 @@ case "$cmd" in
         ;;
     upgrade)
         tag="$(resolve_release_tag)"
+        restarted_hub=0
         while IFS= read -r host; do
             remote_agent_action "$host" upgrade "$tag"
+            if [ -n "$HUB_SSH" ] && [ "$host" = "$HUB_SSH" ]; then
+                restarted_hub=1
+            fi
         done < <(resolve_targets "$@")
+        if [ "$restarted_hub" -eq 1 ] || [ "$#" -eq 0 ]; then
+            if [ -n "$HUB_SSH" ]; then
+                cmd_hub_action restart
+            fi
+        fi
         ;;
     onboard) cmd_onboard "$@" ;;
     -h|--help|help) usage ;;

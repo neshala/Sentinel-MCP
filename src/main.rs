@@ -614,17 +614,20 @@ async fn cmd_run(path: &Path) -> Result<()> {
                             let dbs = st.latest_database_checks().unwrap_or_default();
                             let cves = st.query_cve_findings(None, false).unwrap_or_default();
                             let eols = st.query_eol_findings(false).unwrap_or_default();
-                            Some((snap, eps, dbs, cves, eols))
+                            let scan_done = st.last_security_scan_at().ok().flatten().is_some()
+                                || !cves.is_empty()
+                                || !eols.is_empty();
+                            Some((snap, eps, dbs, cves, eols, scan_done))
                         })
                         .await
                         .ok()
                         .flatten();
 
-                        if let Some((snap, eps, dbs, cves, eols)) = bundle {
+                        if let Some((snap, eps, dbs, cves, eols, scan_done)) = bundle {
                             let fp = fleet::compute_security_fingerprint(&cves, &eols);
-                            let unchanged = last_security_fp == Some(fp);
-                            let mut report = fleet::build_node_report(
-                                &cfg_push, &snap, &eps, &dbs, &cves, &eols,
+                            let unchanged = scan_done && last_security_fp == Some(fp);
+                            let mut report = fleet::build_node_report_with_scan_state(
+                                &cfg_push, &snap, &eps, &dbs, &cves, &eols, scan_done,
                             );
                             if unchanged {
                                 report.top_cves.clear();
@@ -636,10 +639,13 @@ async fn cmd_run(path: &Path) -> Result<()> {
                             {
                                 warn!(error = %err, "failed to push fleet node report to hub");
                             } else {
-                                last_security_fp = Some(fp);
+                                if scan_done {
+                                    last_security_fp = Some(fp);
+                                }
                                 info!(
                                     hostname = %report.hostname,
                                     delta_heartbeat = unchanged,
+                                    security_scan_completed = scan_done,
                                     "pushed fleet node report to hub"
                                 );
                             }

@@ -214,6 +214,7 @@ impl SecurityScanner {
                     tracing::warn!(error = %err, "failed to persist EOL findings");
                 }
             }
+            let _ = storage_for_db.set_last_security_scan_at(now_secs);
             Ok::<_, SecurityScanError>(newly)
         })
         .await

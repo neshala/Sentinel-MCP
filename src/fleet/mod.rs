@@ -23,6 +23,27 @@ pub fn build_node_report(
     cves: &[CveFinding],
     eol_findings: &[EolCheckResult],
 ) -> FleetNodeReport {
+    build_node_report_with_scan_state(
+        config,
+        snapshot,
+        endpoints,
+        databases,
+        cves,
+        eol_findings,
+        true,
+    )
+}
+
+/// Build a compact `FleetNodeReport` with explicit `security_scan_completed` flag.
+pub fn build_node_report_with_scan_state(
+    config: &Config,
+    snapshot: &SystemSnapshot,
+    endpoints: &[EndpointCheckResult],
+    databases: &[DatabaseCheckResult],
+    cves: &[CveFinding],
+    eol_findings: &[EolCheckResult],
+    security_scan_completed: bool,
+) -> FleetNodeReport {
     let mut critical_cves = 0;
     let mut high_cves = 0;
     let mut medium_cves = 0;
@@ -75,6 +96,7 @@ pub fn build_node_report(
         endpoints: endpoints.to_vec(),
         databases: databases.to_vec(),
         security_unchanged: false,
+        security_scan_completed,
     }
 }
 

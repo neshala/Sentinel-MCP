@@ -17,34 +17,78 @@ pub const REPORT_INLINE_SCRIPT: &str = r#"
 (() => {
   const THEME_KEY = 'color-scheme';
   const metaScheme = document.querySelector('meta[name="color-scheme"]');
-  const themeButtons = Array.from(document.querySelectorAll('.theme-btn'));
+  const themeToggleBtn = document.getElementById('theme-toggle-btn');
   function getStoredTheme() {
     try {
       const v = window.localStorage.getItem(THEME_KEY);
-      return v === 'light' || v === 'dark' ? v : 'system';
-    } catch (_e) { return 'system'; }
+      return v === 'light' || v === 'dark' ? v : null;
+    } catch (_e) { return null; }
+  }
+  function isEffectiveDark() {
+    const stored = getStoredTheme();
+    if (stored === 'dark') return true;
+    if (stored === 'light') return false;
+    if (metaScheme && metaScheme.content === 'dark') return true;
+    if (metaScheme && metaScheme.content === 'light') return false;
+    return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+  }
+  function renderThemeIcon(dark) {
+    if (!themeToggleBtn) return;
+    themeToggleBtn.title = dark ? 'Switch to light theme' : 'Switch to dark theme';
+    themeToggleBtn.setAttribute('aria-label', dark ? 'Switch to light theme' : 'Switch to dark theme');
+    themeToggleBtn.setAttribute('aria-pressed', String(dark));
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', '15');
+    svg.setAttribute('height', '15');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    if (dark) {
+      const c = document.createElementNS(ns, 'circle');
+      c.setAttribute('cx', '12'); c.setAttribute('cy', '12'); c.setAttribute('r', '4');
+      svg.appendChild(c);
+      for (const [x1, y1, x2, y2] of [[12,2,12,4],[12,20,12,22],[4.93,4.93,6.34,6.34],[17.66,17.66,19.07,19.07],[2,12,4,12],[20,12,22,12],[6.34,17.66,4.93,19.07],[19.07,6.34,17.66,4.93]]) {
+        const l = document.createElementNS(ns, 'line');
+        l.setAttribute('x1', String(x1)); l.setAttribute('y1', String(y1));
+        l.setAttribute('x2', String(x2)); l.setAttribute('y2', String(y2));
+        svg.appendChild(l);
+      }
+    } else {
+      const p = document.createElementNS(ns, 'path');
+      p.setAttribute('d', 'M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z');
+      svg.appendChild(p);
+    }
+    themeToggleBtn.replaceChildren(svg);
   }
   function applyTheme(mode, persist) {
-    const normalized = mode === 'light' || mode === 'dark' ? mode : 'system';
-    if (metaScheme && (persist || normalized !== 'system')) {
-      metaScheme.content = normalized === 'system' ? 'light dark' : normalized;
+    if (metaScheme && (persist || mode === 'light' || mode === 'dark')) {
+      metaScheme.content = mode === 'light' || mode === 'dark' ? mode : 'light dark';
     }
     if (persist) {
       try {
-        if (normalized === 'system') window.localStorage.removeItem(THEME_KEY);
-        else window.localStorage.setItem(THEME_KEY, normalized);
+        if (mode === 'light' || mode === 'dark') window.localStorage.setItem(THEME_KEY, mode);
+        else window.localStorage.removeItem(THEME_KEY);
       } catch (_e) {}
     }
-    const effective = (metaScheme && (metaScheme.content === 'light' || metaScheme.content === 'dark'))
-      ? metaScheme.content
-      : normalized;
-    for (const btn of themeButtons) {
-      btn.setAttribute('aria-pressed', String(btn.dataset.theme === effective));
-    }
+    renderThemeIcon(isEffectiveDark());
   }
   applyTheme(getStoredTheme(), false);
-  for (const btn of themeButtons) {
-    btn.addEventListener('click', () => applyTheme(btn.dataset.theme || 'system', true));
+  if (themeToggleBtn) {
+    themeToggleBtn.addEventListener('click', () => applyTheme(isEffectiveDark() ? 'light' : 'dark', true));
+  }
+  for (const el of document.querySelectorAll('time[data-iso]')) {
+    const iso = el.getAttribute('data-iso');
+    if (!iso) continue;
+    const d = new Date(iso);
+    if (!Number.isNaN(d.getTime())) {
+      el.textContent = d.toLocaleString();
+      el.title = iso;
+    }
   }
 
   const cveTable = document.getElementById('cve-table');
@@ -419,11 +463,8 @@ section h2 {{
 .brand-row {{ display: flex; align-items: center; gap: 0.65rem; }}
 .brand-shield {{ flex-shrink: 0; display: block; }}
 .header-right {{ display: flex; align-items: center; gap: 0.7rem; flex-wrap: wrap; }}
-.theme-switch {{ display: inline-flex; border: 1px solid var(--control-border); border-radius: 7px; background: var(--surface); }}
-.theme-btn {{ border: none; border-inline-end: 1px solid var(--control-border); background: transparent; color: var(--muted); padding: 0.28rem 0.6rem; font-size: 0.77rem; font-weight: 600; cursor: pointer; }}
-.theme-btn:first-child {{ border-start-start-radius: 6px; border-end-start-radius: 6px; }}
-.theme-btn:last-child {{ border-inline-end: none; border-start-end-radius: 6px; border-end-end-radius: 6px; }}
-.theme-btn[aria-pressed="true"] {{ background: var(--accent-solid-bg); color: var(--accent-solid-fg); }}
+.theme-icon-btn {{ inline-size: 30px; block-size: 30px; padding: 0; border: 1px solid var(--control-border); border-radius: 7px; background: var(--surface); color: var(--muted); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }}
+.theme-icon-btn:hover {{ background: var(--surface-alt); color: var(--text); }}
 .summary-toggle {{ margin-inline-start: 0.35rem; padding: 0; border: none; background: transparent; color: var(--accent); font-size: 0.78rem; font-weight: 500; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }}
 .summary-toggle:hover {{ opacity: 0.8; }}
 
@@ -472,7 +513,8 @@ section h2 {{
 .filter-btn[aria-pressed="true"] {{
   background: var(--accent-solid-bg);
   color: var(--accent-solid-fg);
-  border-color: var(--accent-solid-bg);
+  border-color: var(--accent);
+  box-shadow: inset 0 -2px 0 var(--accent);
 }}
 .filter-status {{
   margin: 0 0 0.6rem;
@@ -583,16 +625,12 @@ code {{
     {shield_svg}
     <div>
       <h1>Sentinel-Monitor Report: <code>{hostname}</code></h1>
-      <div class="meta">Generated {generated_at} · Sentinel-Monitor v{version} · Non-root read-only report</div>
+      <div class="meta">Generated <time data-iso="{generated_at}">{generated_at}</time> · Sentinel-Monitor v{version} · Non-root read-only report</div>
     </div>
   </div>
   <div class="header-right">
     <div class="meta">Uptime: {uptime} · Load: {l1:.2} / {l5:.2} / {l15:.2}</div>
-    <div class="theme-switch" role="group" aria-label="Color theme">
-      <button type="button" class="theme-btn" data-theme="system" aria-pressed="true">System</button>
-      <button type="button" class="theme-btn" data-theme="light" aria-pressed="false">Light</button>
-      <button type="button" class="theme-btn" data-theme="dark" aria-pressed="false">Dark</button>
-    </div>
+    <button id="theme-toggle-btn" class="theme-icon-btn" type="button" aria-label="Toggle color theme" title="Toggle color theme"></button>
   </div>
 </header>
 

@@ -162,4 +162,9 @@ CREATE TABLE IF NOT EXISTS fleet_node_history (
 
 CREATE INDEX IF NOT EXISTS idx_fleet_node_history_ts
     ON fleet_node_history (ts);
+
+CREATE TABLE IF NOT EXISTS app_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 "#;

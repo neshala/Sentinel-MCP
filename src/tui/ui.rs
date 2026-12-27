@@ -196,7 +196,9 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &TuiApp) {
         .split(rows[1]);
 
     let (crit, high, med, low, kev) = app.cve_counts();
-    let sec_card_lines = if app.scan_in_progress && app.cve_findings.is_empty() {
+    let pending_initial_scan =
+        (app.scan_in_progress || !app.security_scan_completed) && app.cve_findings.is_empty();
+    let sec_card_lines = if pending_initial_scan {
         vec![
             Line::from(Span::styled(
                 "Scanning CVEs & KEV...",
@@ -204,7 +206,7 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &TuiApp) {
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
             )),
-            Line::from("OSV.dev + CISA KEV + DNF/YUM"),
+            Line::from("Please wait - initial scan running"),
         ]
     } else {
         vec![
@@ -238,25 +240,26 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &TuiApp) {
     } else {
         Color::Green
     };
-    let eol_card_lines = if app.scan_in_progress && app.eol_findings.is_empty() {
-        vec![
-            Line::from(Span::styled(
-                "Checking lifecycle...",
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            )),
-            Line::from("Probing OS & runtimes"),
-        ]
-    } else {
-        vec![
-            Line::from(Span::styled(
-                format!("{eol_issues} / {} need attention", app.eol_findings.len()),
-                Style::default().fg(eol_color).add_modifier(Modifier::BOLD),
-            )),
-            Line::from("Checked via endoflife.date"),
-        ]
-    };
+    let eol_card_lines =
+        if (app.scan_in_progress || !app.security_scan_completed) && app.eol_findings.is_empty() {
+            vec![
+                Line::from(Span::styled(
+                    "Checking lifecycle...",
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from("Probing OS & runtimes"),
+            ]
+        } else {
+            vec![
+                Line::from(Span::styled(
+                    format!("{eol_issues} / {} need attention", app.eol_findings.len()),
+                    Style::default().fg(eol_color).add_modifier(Modifier::BOLD),
+                )),
+                Line::from("Checked via endoflife.date"),
+            ]
+        };
     let eol_card = Paragraph::new(eol_card_lines).block(
         Block::default()
             .title(" EOL / Outdated ")

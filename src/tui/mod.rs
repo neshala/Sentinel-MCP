@@ -122,6 +122,7 @@ pub struct TuiApp {
     pub status_message: String,
     pub refresh_in_progress: bool,
     pub scan_in_progress: bool,
+    pub security_scan_completed: bool,
     pub should_quit: bool,
 }
 
@@ -156,6 +157,7 @@ impl TuiApp {
             status_message: "Ready (read-only non-root monitor)".to_string(),
             refresh_in_progress: false,
             scan_in_progress: false,
+            security_scan_completed: false,
             should_quit: false,
         };
         app.reload_from_storage(storage);
@@ -166,6 +168,9 @@ impl TuiApp {
     pub fn reload_from_storage(&mut self, storage: &Storage) {
         self.cve_findings = storage.query_cve_findings(None, false).unwrap_or_default();
         self.eol_findings = storage.query_eol_findings(false).unwrap_or_default();
+        self.security_scan_completed = storage.last_security_scan_at().ok().flatten().is_some()
+            || !self.cve_findings.is_empty()
+            || !self.eol_findings.is_empty();
         self.recent_alerts = storage.recent_alerts(100).unwrap_or_default();
     }
 
