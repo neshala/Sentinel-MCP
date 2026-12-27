@@ -2086,7 +2086,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     const codeVer = document.createElement('code');
     codeVer.textContent = ver || '-';
     wrap.appendChild(codeVer);
-    const alias = controlMeta ? resolveSshAlias(host) : null;
+    const alias = controlMeta ? matchSshAlias(host) : null;
     if (alias && HUB_VERSION && isOlderVersion(ver, HUB_VERSION)) {
       const upBtn = document.createElement('button');
       upBtn.type = 'button';
@@ -3263,7 +3263,8 @@ dialog.settings-modal::backdrop {{ background: rgba(0, 0, 0, 0.55); }}
 .sr-only {{ position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }}
 .skip-link {{ position: absolute; inset-block-start: -100px; inset-inline-start: 1rem; z-index: 100; padding: 0.45rem 0.8rem; border-radius: 7px; background: #0f172a; color: #ffffff; font-weight: 700; text-decoration: none; }}
 .skip-link:focus-visible {{ inset-block-start: 0.6rem; }}
-a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, pre:focus-visible, svg:focus-visible, .table-wrapper:focus-visible, #main-content:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
+a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, pre:focus-visible, svg:focus-visible, .table-wrapper:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
+#main-content:focus {{ outline: none; }}
 @media (prefers-reduced-motion: reduce) {{ .spinner {{ animation: none; }} * {{ transition: none !important; }} }}
 </style>
 </head>
@@ -3753,7 +3754,8 @@ tbody tr:hover {{ background: var(--surface-alt); }}
 .sr-only {{ position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }}
 .skip-link {{ position: absolute; inset-block-start: -100px; inset-inline-start: 1rem; z-index: 100; padding: 0.45rem 0.8rem; border-radius: 7px; background: #0f172a; color: #ffffff; font-weight: 700; text-decoration: none; }}
 .skip-link:focus-visible {{ inset-block-start: 0.6rem; }}
-a:focus-visible, button:focus-visible, input:focus-visible, svg:focus-visible, .table-wrapper:focus-visible, #main-content:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
+a:focus-visible, button:focus-visible, input:focus-visible, svg:focus-visible, .table-wrapper:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
+#main-content:focus {{ outline: none; }}
 </style>
 </head>
 <body data-hostname="{host}">
