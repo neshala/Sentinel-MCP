@@ -243,6 +243,37 @@ SSH_CONFIG = os.environ.get("SENTINEL_SSH_CONFIG", "").strip()
 if SSH_CONFIG:
     SSH_BASE.extend(["-F", SSH_CONFIG])
 
+
+def build_host_alias_map(hosts: list[str], hub_ssh: str) -> dict[str, str]:
+    mapping: dict[str, str] = {}
+    all_aliases = list(dict.fromkeys([h for h in hosts if h] + ([hub_ssh] if hub_ssh else [])))
+    for alias in all_aliases:
+        mapping[alias.lower()] = alias
+        try:
+            proc = subprocess.run(
+                SSH_BASE + ["-G", alias],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            if proc.returncode == 0:
+                for line in proc.stdout.splitlines():
+                    if line.startswith("hostname "):
+                        fqdn = line.split(" ", 1)[1].strip().lower()
+                        if fqdn:
+                            mapping[fqdn] = alias
+                            short = fqdn.split(".", 1)[0]
+                            if short and short not in mapping:
+                                mapping[short] = alias
+                        break
+        except Exception:
+            pass
+    return mapping
+
+
+HOST_ALIASES = build_host_alias_map(FLEET_HOSTS, HUB_SSH)
+
 ALLOWED_EXACT = {"/", "/report", "/api/v1/nodes", "/api/v1/alerts", "/api/v1/history", "/api/v1/export", "/healthz"}
 ALLOWED_PREFIXES = ("/report/node/", "/api/v1/nodes/")
 ALLOWED_ACTIONS = {"all-start", "all-stop", "restart", "start", "stop", "hub-status", "onboard", "upgrade", "rescan"}
@@ -517,6 +548,7 @@ class LoopbackProxy(http.server.BaseHTTPRequestHandler):
                     "enabled": True,
                     "hub_ssh": HUB_SSH,
                     "hosts": FLEET_HOSTS,
+                    "host_aliases": HOST_ALIASES,
                     "csrf_token": CSRF_TOKEN,
                 },
             )
@@ -817,9 +849,18 @@ remote_agent_action() {
             has_sd=1
         fi
         stop_bg() {
-            pids=\$(ps -u \"\$USER\" -o pid=,args= | awk '/sentinel-monitor/ && / run(\$| )/ && !/awk/ {print \$1}')
+            pids=\$(ps -u \"\$USER\" -o pid=,args= | awk '(/sentinel-monitor/ || /sentinel-monito/) && / run(\$| )/ && !/awk/ {print \$1}')
             if [ -n \"\$pids\" ]; then
                 kill \$pids >/dev/null 2>&1 || true
+                for _i in 1 2 3 4 5; do
+                    alive=\$(ps -u \"\$USER\" -o pid=,args= | awk '(/sentinel-monitor/ || /sentinel-monito/) && / run(\$| )/ && !/awk/ {print \$1}')
+                    [ -z \"\$alive\" ] && break
+                    sleep 0.5
+                done
+                alive=\$(ps -u \"\$USER\" -o pid=,args= | awk '(/sentinel-monitor/ || /sentinel-monito/) && / run(\$| )/ && !/awk/ {print \$1}')
+                if [ -n \"\$alive\" ]; then
+                    kill -9 \$alive >/dev/null 2>&1 || true
+                fi
             fi
         }
         case '$action' in

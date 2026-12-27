@@ -335,9 +335,64 @@ async fn cmd_tui(path: &Path, refresh_secs: u64) -> Result<()> {
     tui::run_tui(cfg, storage, refresh_secs).await
 }
 
+/// Advisory non-blocking OS file lock (`flock`) that guarantees at most one daemon instance
+/// (`run` or `hub`) can operate on the same configuration/database at a time.
+struct InstanceLock {
+    #[cfg(unix)]
+    _file: std::fs::File,
+}
+
+impl InstanceLock {
+    fn acquire(mode: &str, db_path: &Path) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
+            use std::os::unix::fs::OpenOptionsExt;
+            use std::os::unix::io::AsRawFd;
+
+            let euid = unsafe { libc::geteuid() };
+            let lock_dir = std::env::temp_dir().join(format!("sentinel-monitor-{euid}"));
+            storage::create_private_dir_all(&lock_dir)
+                .map_err(|e| anyhow::anyhow!("failed to prepare lock dir: {e}"))?;
+
+            let mut h = DefaultHasher::new();
+            mode.hash(&mut h);
+            db_path.to_string_lossy().hash(&mut h);
+            let lock_path = lock_dir.join(format!("sentinel-{mode}-{:016x}.lock", h.finish()));
+
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&lock_path)
+                .with_context(|| {
+                    format!("failed to open instance lock '{}'", lock_path.display())
+                })?;
+
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                anyhow::bail!(
+                    "another sentinel-monitor '{mode}' instance is already running (lock held on '{}')",
+                    lock_path.display()
+                );
+            }
+            Ok(Self { _file: file })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (mode, db_path);
+            Ok(Self {})
+        }
+    }
+}
+
 async fn cmd_hub(path: &Path) -> Result<()> {
     let cfg = Config::from_file(path)
         .with_context(|| format!("failed to load config '{}'", path.display()))?;
+    let _instance_lock = InstanceLock::acquire("hub", &cfg.server.sqlite_path)?;
     let bearer_token = cfg
         .fleet
         .hub_bearer_token
@@ -417,6 +472,7 @@ async fn cmd_hub(path: &Path) -> Result<()> {
 async fn cmd_run(path: &Path) -> Result<()> {
     let cfg = Config::from_file(path)
         .with_context(|| format!("failed to load config '{}'", path.display()))?;
+    let _instance_lock = InstanceLock::acquire("run", &cfg.server.sqlite_path)?;
 
     let storage = Storage::open(&cfg.server.sqlite_path).with_context(|| {
         format!(

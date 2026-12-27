@@ -118,6 +118,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       cb.addEventListener('change', updateExportCount);
       const code = document.createElement('code');
       code.textContent = h;
+      code.title = h;
       lbl.append(cb, code);
       frag.appendChild(lbl);
     }
@@ -921,9 +922,14 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
   }
 
   function matchSshAlias(hostname) {
-    if (!controlMeta || !Array.isArray(controlMeta.hosts)) return null;
+    if (!controlMeta) return null;
     const lower = String(hostname || '').toLowerCase();
     const shortName = lower.split('.')[0];
+    if (controlMeta.host_aliases && typeof controlMeta.host_aliases === 'object') {
+      if (controlMeta.host_aliases[lower]) return controlMeta.host_aliases[lower];
+      if (controlMeta.host_aliases[shortName]) return controlMeta.host_aliases[shortName];
+    }
+    if (!Array.isArray(controlMeta.hosts)) return null;
     for (const alias of controlMeta.hosts) {
       const a = String(alias).toLowerCase();
       if (a === lower || a === shortName || lower.startsWith(`${a}.`) || shortName.endsWith(`-${a}`)) {
@@ -1035,9 +1041,16 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     setControlsDisabled(true);
     if (ctrlOutputWrap && ctrlOutputCmd && ctrlOutputPre) {
       ctrlOutputWrap.hidden = false;
-      ctrlOutputCmd.textContent = host ? `Running: my-fleet ${action} ${host} ...` : `Running: my-fleet ${action} ...`;
+      const sp = document.createElement('span');
+      sp.className = 'spinner';
+      sp.setAttribute('aria-hidden', 'true');
+      const lbl = document.createElement('span');
+      lbl.textContent = host ? ` Running: my-fleet ${action} ${host} ...` : ` Running: my-fleet ${action} ...`;
+      ctrlOutputCmd.replaceChildren(sp, lbl);
       ctrlOutputPre.textContent = 'Executing over SSH...';
+      ctrlOutputWrap.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }
+    let succeeded = false;
     try {
       const resp = await fetch('/local/control/action', {
         method: 'POST',
@@ -1048,6 +1061,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
         body: JSON.stringify({ action, host: host || '' }),
       });
       const data = await resp.json().catch(() => ({ ok: false, output: `HTTP ${resp.status}` }));
+      succeeded = Boolean(data.ok);
       if (ctrlOutputCmd && ctrlOutputPre) {
         const prefix = data.ok ? 'OK' : `FAILED (exit ${data.exit_code ?? resp.status})`;
         ctrlOutputCmd.textContent = `${prefix}: ${data.command || `my-fleet ${action} ${host || ''}`.trim()}`;
@@ -1071,6 +1085,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     } finally {
       setControlsDisabled(false);
     }
+    return succeeded;
   }
 
   // --- Lightweight section-aware TOML helpers for GUI <-> Raw TOML sync ---
@@ -2095,9 +2110,26 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       upBtn.setAttribute('aria-label', `Update ${host} to ${HUB_VERSION}`);
       upBtn.disabled = controlBusy;
       upBtn.appendChild(makeUpgradeIcon(12));
-      upBtn.addEventListener('click', () => {
+      upBtn.addEventListener('click', async () => {
         if (!window.confirm(`Upgrade ${host} from v${ver} to v${HUB_VERSION}?`)) return;
-        void runFleetAction('upgrade', alias);
+        upBtn.disabled = true;
+        const sp = document.createElement('span');
+        sp.className = 'spinner';
+        sp.setAttribute('aria-hidden', 'true');
+        upBtn.replaceChildren(sp);
+        if (ctrlOutputWrap) {
+          ctrlOutputWrap.hidden = false;
+          ctrlOutputWrap.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        }
+        if (ctrlOutputPre) ctrlOutputPre.focus({ preventScroll: true });
+        const ok = await runFleetAction('upgrade', alias);
+        if (ok) {
+          codeVer.textContent = HUB_VERSION;
+          upBtn.remove();
+        } else {
+          upBtn.replaceChildren(makeUpgradeIcon(12));
+          upBtn.disabled = false;
+        }
       });
       wrap.appendChild(upBtn);
     }
@@ -2983,12 +3015,17 @@ pub(super) const NODE_REPORT_SCRIPT: &str = r#"
 
   function resolveAlias(host, meta) {
     if (!meta || !host) return null;
+    const hl = host.toLowerCase();
+    const shortName = hl.split('.')[0];
+    if (meta.host_aliases && typeof meta.host_aliases === 'object') {
+      if (meta.host_aliases[hl]) return meta.host_aliases[hl];
+      if (meta.host_aliases[shortName]) return meta.host_aliases[shortName];
+    }
     const all = Array.isArray(meta.hosts) ? meta.hosts.slice() : [];
     if (meta.hub_ssh && !all.includes(meta.hub_ssh)) all.push(meta.hub_ssh);
-    const hl = host.toLowerCase();
     for (const a of all) {
       const al = a.toLowerCase();
-      if (hl === al || hl.startsWith(al + '.') || hl.includes(al)) return a;
+      if (hl === al || hl.startsWith(al + '.') || shortName.endsWith('-' + al)) return a;
     }
     return null;
   }
@@ -3211,13 +3248,21 @@ tbody tr:hover {{ background: var(--surface-alt); }}
 .cve-grid {{ display: inline-grid; grid-template-columns: 3.15rem 3.45rem 3.95rem; align-items: center; gap: 0.25rem; font-variant-numeric: tabular-nums; }}
 .cve-slot {{ display: inline-flex; align-items: center; }}
 .cve-zero {{ color: var(--muted); }}
+input[type="checkbox"] {{ appearance: none; -webkit-appearance: none; inline-size: 16px; block-size: 16px; flex-shrink: 0; border: 1.5px solid var(--control-border); border-radius: 4.5px; background: var(--surface); display: inline-grid; place-content: center; cursor: pointer; margin: 0; transition: background-color 0.12s ease, border-color 0.12s ease; }}
+input[type="checkbox"]::after {{ content: ""; inline-size: 4px; block-size: 8px; border: solid #ffffff; border-width: 0 2px 2px 0; transform: rotate(45deg) scale(0); margin-block-end: 1.5px; transition: transform 0.12s ease; }}
+input[type="checkbox"]:hover {{ border-color: var(--text); }}
+input[type="checkbox"]:checked {{ background: var(--accent); border-color: var(--accent); }}
+input[type="checkbox"]:checked::after {{ transform: rotate(45deg) scale(1); }}
 .ver-wrap {{ display: inline-flex; align-items: center; gap: 0.28rem; }}
 .ver-upgrade-btn {{ inline-size: 20px; block-size: 20px; padding: 0; border: 1px solid var(--ok-bd); border-radius: 5px; background: var(--ok-bg); color: var(--ok-fg); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }}
 .ver-upgrade-btn:hover:not(:disabled) {{ filter: brightness(1.08); }}
 .ver-upgrade-btn:disabled {{ opacity: 0.35; cursor: not-allowed; }}
-.export-hosts-list {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 0.35rem 0.6rem; max-block-size: 260px; overflow-y: auto; padding: 0.6rem; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); }}
-.export-host-item {{ display: flex; align-items: center; gap: 0.45rem; font-size: 0.8rem; cursor: pointer; }}
-.export-host-item input {{ margin: 0; accent-color: var(--accent); cursor: pointer; }}
+.export-hosts-list {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.45rem; max-block-size: 290px; overflow-y: auto; padding: 0.65rem; border: 1px solid var(--border); border-radius: 9px; background: var(--bg); }}
+@media (max-width: 620px) {{ .export-hosts-list {{ grid-template-columns: minmax(0, 1fr); }} }}
+.export-host-item {{ display: flex; align-items: center; gap: 0.55rem; min-inline-size: 0; padding: 0.44rem 0.62rem; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); font-size: 0.8rem; cursor: pointer; transition: border-color 0.12s ease, background-color 0.12s ease; }}
+.export-host-item:hover {{ border-color: var(--control-border); background: var(--surface-alt); }}
+.export-host-item:has(input:checked) {{ border-color: light-dark(#94a3b8, #3b4b63); }}
+.export-host-item code {{ overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.79rem; }}
 .row-ctrl-group {{ display: inline-flex; align-items: center; gap: 0.22rem; }}
 .row-ctrl-btn {{ padding: 0.2rem 0.42rem; border: 1px solid light-dark(#cbd5e1, #334155); border-radius: 6px; background: transparent; color: light-dark(#64748b, #8b98ab); font-size: 0.74rem; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }}
 .row-ctrl-icon {{ inline-size: 26px; block-size: 26px; padding: 0; }}
@@ -3263,8 +3308,8 @@ dialog.settings-modal::backdrop {{ background: rgba(0, 0, 0, 0.55); }}
 .sr-only {{ position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }}
 .skip-link {{ position: absolute; inset-block-start: -100px; inset-inline-start: 1rem; z-index: 100; padding: 0.45rem 0.8rem; border-radius: 7px; background: #0f172a; color: #ffffff; font-weight: 700; text-decoration: none; }}
 .skip-link:focus-visible {{ inset-block-start: 0.6rem; }}
-a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, pre:focus-visible, svg:focus-visible, .table-wrapper:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
-#main-content:focus {{ outline: none; }}
+a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {{ outline: 1.5px solid var(--control-border); outline-offset: 1px; }}
+#main-content:focus, .table-wrapper:focus, pre:focus, svg:focus, dialog:focus {{ outline: none; }}
 @media (prefers-reduced-motion: reduce) {{ .spinner {{ animation: none; }} * {{ transition: none !important; }} }}
 </style>
 </head>
@@ -3713,11 +3758,11 @@ tbody tr:hover {{ background: var(--surface-alt); }}
 .nowrap {{ white-space: nowrap; }}
 .adv-link {{ color: var(--accent); text-decoration: none; font-weight: 600; }}
 .adv-link:hover {{ text-decoration: underline; }}
-.section-head {{ display: flex; justify-content: flex-start; align-items: center; gap: 0.3rem; margin: 1.2rem 0 0.55rem; }}
-.section-head h2 {{ margin: 0; }}
-.section-toggle-btn {{ inline-size: 24px; block-size: 24px; padding: 0; border: none; border-radius: 5px; background: transparent; color: var(--muted); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }}
-.section-toggle-btn:hover {{ color: var(--text); background: var(--surface-alt); }}
-.section-toggle-btn svg {{ transition: transform 0.15s ease; }}
+.section-head {{ margin: 1.2rem 0 0.55rem; }}
+.section-toggle-btn {{ padding: 0.15rem 0.25rem; margin-inline-start: -0.25rem; border: none; border-radius: 6px; background: transparent; color: var(--text); font: inherit; font-weight: 700; display: inline-flex; align-items: center; gap: 0.4rem; cursor: pointer; text-align: left; }}
+.section-toggle-btn:hover {{ color: var(--accent); }}
+.section-toggle-btn svg {{ color: var(--muted); transition: transform 0.15s ease; flex-shrink: 0; }}
+.section-toggle-btn:hover svg {{ color: var(--accent); }}
 .section-toggle-btn[aria-expanded="false"] svg {{ transform: rotate(-90deg); }}
 .summary-toggle {{ margin-inline-start: 0.35rem; padding: 0; border: none; background: transparent; color: var(--accent); font-size: 0.78rem; font-weight: 500; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }}
 .summary-toggle:hover {{ opacity: 0.8; }}
@@ -3754,8 +3799,8 @@ tbody tr:hover {{ background: var(--surface-alt); }}
 .sr-only {{ position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }}
 .skip-link {{ position: absolute; inset-block-start: -100px; inset-inline-start: 1rem; z-index: 100; padding: 0.45rem 0.8rem; border-radius: 7px; background: #0f172a; color: #ffffff; font-weight: 700; text-decoration: none; }}
 .skip-link:focus-visible {{ inset-block-start: 0.6rem; }}
-a:focus-visible, button:focus-visible, input:focus-visible, svg:focus-visible, .table-wrapper:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
-#main-content:focus {{ outline: none; }}
+a:focus-visible, button:focus-visible, input:focus-visible {{ outline: 1.5px solid var(--control-border); outline-offset: 1px; }}
+#main-content:focus, .table-wrapper:focus, svg:focus {{ outline: none; }}
 </style>
 </head>
 <body data-hostname="{host}">
@@ -3826,10 +3871,12 @@ a:focus-visible, button:focus-visible, input:focus-visible, svg:focus-visible, .
   <div class="card"><div class="kpi-label">Uptime</div><div class="kpi-value">{uptime}</div><div class="kpi-sub">EP: {ep_ok}/{ep_tot} · DB: {db_ok}/{db_tot}</div></div>
 </div>
 <section aria-labelledby="cve-heading">
-<div class="section-head">
-  <h2 id="cve-heading">Security Findings &amp; CVEs (<span id="cve-visible-count">{total_cves}</span> shown)</h2>
-  <button type="button" class="section-toggle-btn" aria-expanded="true" aria-controls="cve-section-body" aria-label="Toggle Security Findings section" title="Collapse section"><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 6 8 10 12 6"/></svg></button>
-</div>
+<h2 id="cve-heading" class="section-head">
+  <button type="button" class="section-toggle-btn" aria-expanded="true" aria-controls="cve-section-body" title="Collapse section">
+    <span>Security Findings &amp; CVEs (<span id="cve-visible-count">{total_cves}</span> shown)</span>
+    <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 6 8 10 12 6"/></svg>
+  </button>
+</h2>
 <div id="cve-section-body">
 <div class="toolbar">
   <div class="search-group">
@@ -3964,10 +4011,12 @@ a:focus-visible, button:focus-visible, input:focus-visible, svg:focus-visible, .
 
     html.push_str(
         "<section aria-labelledby=\"eol-heading\">\
-         <div class=\"section-head\">\
-           <h2 id=\"eol-heading\">OS &amp; Runtime Lifecycle (EOL / Outdated)</h2>\
-           <button type=\"button\" class=\"section-toggle-btn\" aria-expanded=\"true\" aria-controls=\"eol-section-body\" aria-label=\"Toggle OS &amp; Runtime Lifecycle section\" title=\"Collapse section\"><svg viewBox=\"0 0 16 16\" width=\"14\" height=\"14\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><polyline points=\"4 6 8 10 12 6\"/></svg></button>\
-         </div>\
+         <h2 id=\"eol-heading\" class=\"section-head\">\
+           <button type=\"button\" class=\"section-toggle-btn\" aria-expanded=\"true\" aria-controls=\"eol-section-body\" title=\"Collapse section\">\
+             <span>OS &amp; Runtime Lifecycle (EOL / Outdated)</span>\
+             <svg viewBox=\"0 0 16 16\" width=\"14\" height=\"14\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><polyline points=\"4 6 8 10 12 6\"/></svg>\
+           </button>\
+         </h2>\
          <div id=\"eol-section-body\">",
     );
     if node.eol_findings.is_empty() {
