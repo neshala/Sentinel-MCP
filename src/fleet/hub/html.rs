@@ -33,80 +33,160 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
   const liveControls = document.getElementById('fleet-live-controls');
   const refreshBtn = document.getElementById('fleet-refresh-now');
   const toggleBtn = document.getElementById('fleet-autorefresh-toggle');
-  const exportHtmlBtn = document.getElementById('fleet-export-html');
-  const exportJsonBtn = document.getElementById('fleet-export-json');
-  const selectAllCb = document.getElementById('fleet-select-all');
+  const exportBtn = document.getElementById('fleet-export-btn');
+  const exportDialog = document.getElementById('export-dialog');
+  const exportCloseBtn = document.getElementById('export-close');
+  const exportFormatSelect = document.getElementById('export-format-select');
+  const exportHostsList = document.getElementById('export-hosts-list');
+  const exportSelectAllBtn = document.getElementById('export-select-all');
+  const exportClearAllBtn = document.getElementById('export-clear-all');
+  const exportCountEl = document.getElementById('export-selected-count');
+  const exportStatusEl = document.getElementById('export-status');
+  const exportDownloadBtn = document.getElementById('export-download-btn');
   const tableRegion = document.getElementById('fleet-table-region');
   const loadingEl = document.getElementById('fleet-loading');
   const errorBanner = document.getElementById('fleet-error-banner');
   const errorText = document.getElementById('fleet-error-text');
   const errorRetryBtn = document.getElementById('fleet-error-retry');
+  const HUB_VERSION = (document.body.dataset.hubVersion || '').trim();
 
-  const selectedHosts = new Set();
+  function parseSemver(v) {
+    const m = String(v || '').trim().replace(/^v/, '').match(/^(\d+)\.(\d+)\.(\d+)/);
+    return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+  }
 
-  function updateExportButtons() {
-    const count = selectedHosts.size;
-    if (exportHtmlBtn) {
-      exportHtmlBtn.textContent = count > 0 ? `Export HTML (${count})` : 'Export HTML';
-      exportHtmlBtn.title = count > 0
-        ? `Download full HTML report for ${count} selected server(s)`
-        : 'Download full HTML report for all servers';
+  function isOlderVersion(cur, target) {
+    const a = parseSemver(cur);
+    const b = parseSemver(target);
+    if (!a || !b) return false;
+    for (let i = 0; i < 3; i++) {
+      if (a[i] < b[i]) return true;
+      if (a[i] > b[i]) return false;
     }
-    if (exportJsonBtn) {
-      exportJsonBtn.textContent = count > 0 ? `Export JSON (${count})` : 'Export JSON';
-      exportJsonBtn.title = count > 0
-        ? `Download full JSON report for ${count} selected server(s)`
-        : 'Download full JSON report for all servers';
+    return false;
+  }
+
+  function currentThemeMode() {
+    const meta = document.querySelector('meta[name="color-scheme"]');
+    if (meta && (meta.content === 'dark' || meta.content === 'light')) return meta.content;
+    return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  }
+
+  function makeUpgradeIcon(size) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 16 16');
+    svg.setAttribute('width', String(size || 12));
+    svg.setAttribute('height', String(size || 12));
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    const l = document.createElementNS(ns, 'line');
+    l.setAttribute('x1', '8'); l.setAttribute('y1', '13'); l.setAttribute('x2', '8'); l.setAttribute('y2', '3');
+    const p = document.createElementNS(ns, 'polyline');
+    p.setAttribute('points', '4 7 8 3 12 7');
+    svg.append(l, p);
+    return svg;
+  }
+
+  function updateExportCount() {
+    if (!exportHostsList || !exportCountEl) return;
+    const all = Array.from(exportHostsList.querySelectorAll('input[type="checkbox"]'));
+    const checked = all.filter((c) => c.checked).length;
+    exportCountEl.textContent = checked === all.length
+      ? `All ${all.length} servers selected`
+      : `${checked} of ${all.length} servers selected`;
+    if (exportDownloadBtn) exportDownloadBtn.disabled = checked === 0;
+  }
+
+  function openExportDialog() {
+    if (!exportDialog || !exportHostsList) return;
+    const hosts = Array.from(new Set(
+      dataRows().map((r) => r.dataset.hostname || '').filter(Boolean)
+    )).sort();
+    const frag = document.createDocumentFragment();
+    for (const h of hosts) {
+      const lbl = document.createElement('label');
+      lbl.className = 'export-host-item';
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.value = h;
+      cb.checked = true;
+      cb.addEventListener('change', updateExportCount);
+      const code = document.createElement('code');
+      code.textContent = h;
+      lbl.append(cb, code);
+      frag.appendChild(lbl);
     }
-    if (selectAllCb) {
-      const visibleCbs = Array.from(document.querySelectorAll('#fleet-table tbody tr[data-hostname]:not([hidden]) .row-sel-cb'));
-      const checkedCount = visibleCbs.filter((cb) => cb.checked).length;
-      selectAllCb.checked = visibleCbs.length > 0 && checkedCount === visibleCbs.length;
-      selectAllCb.indeterminate = checkedCount > 0 && checkedCount < visibleCbs.length;
+    exportHostsList.replaceChildren(frag);
+    if (exportStatusEl) exportStatusEl.textContent = '';
+    updateExportCount();
+    if (typeof exportDialog.showModal === 'function') exportDialog.showModal();
+    else exportDialog.setAttribute('open', '');
+  }
+
+  async function runExportDownload() {
+    if (!exportHostsList || !exportDownloadBtn) return;
+    const all = Array.from(exportHostsList.querySelectorAll('input[type="checkbox"]'));
+    const chosen = all.filter((c) => c.checked).map((c) => c.value);
+    if (chosen.length === 0) return;
+    const fmt = exportFormatSelect ? exportFormatSelect.value : 'html';
+    const params = new URLSearchParams({ format: fmt, theme: currentThemeMode() });
+    if (chosen.length < all.length) params.set('hosts', chosen.join(','));
+
+    exportDownloadBtn.disabled = true;
+    if (exportStatusEl) {
+      const sp = document.createElement('span');
+      sp.className = 'spinner';
+      sp.setAttribute('aria-hidden', 'true');
+      const txt = document.createElement('span');
+      txt.textContent = ` Generating ${fmt.toUpperCase()} report for ${chosen.length} server(s)...`;
+      exportStatusEl.replaceChildren(sp, txt);
+    }
+    try {
+      const resp = await fetch(`/api/v1/export?${params.toString()}`, { cache: 'no-store' });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const disp = resp.headers.get('Content-Disposition') || '';
+      const fnMatch = disp.match(/filename="([^"]+)"/);
+      const filename = fnMatch ? fnMatch[1] : `sentinel-fleet-report.${fmt}`;
+      const blob = await resp.blob();
+      const objUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = objUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(objUrl), 4000);
+      if (exportStatusEl) exportStatusEl.textContent = `Downloaded ${filename}`;
+    } catch (err) {
+      if (exportStatusEl) exportStatusEl.textContent = `Export failed: ${err.message || err}`;
+    } finally {
+      exportDownloadBtn.disabled = false;
     }
   }
 
-  function triggerFleetExport(fmt) {
-    const hosts = Array.from(selectedHosts).sort();
-    const params = new URLSearchParams({ format: fmt });
-    if (hosts.length > 0) params.set('hosts', hosts.join(','));
-    const a = document.createElement('a');
-    a.href = `/api/v1/export?${params.toString()}`;
-    a.download = '';
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
+  if (exportBtn) exportBtn.addEventListener('click', openExportDialog);
+  if (exportCloseBtn && exportDialog) {
+    exportCloseBtn.addEventListener('click', () => exportDialog.close());
   }
-
-  if (exportHtmlBtn) exportHtmlBtn.addEventListener('click', () => triggerFleetExport('html'));
-  if (exportJsonBtn) exportJsonBtn.addEventListener('click', () => triggerFleetExport('json'));
-  if (selectAllCb) {
-    selectAllCb.addEventListener('change', () => {
-      const checked = selectAllCb.checked;
-      for (const tr of document.querySelectorAll('#fleet-table tbody tr[data-hostname]:not([hidden])')) {
-        const host = tr.dataset.hostname || '';
-        const cb = tr.querySelector('.row-sel-cb');
-        if (cb) cb.checked = checked;
-        if (host) {
-          if (checked) selectedHosts.add(host);
-          else selectedHosts.delete(host);
-        }
-      }
-      updateExportButtons();
+  if (exportSelectAllBtn && exportHostsList) {
+    exportSelectAllBtn.addEventListener('click', () => {
+      for (const cb of exportHostsList.querySelectorAll('input[type="checkbox"]')) cb.checked = true;
+      updateExportCount();
     });
   }
-  if (tbody) {
-    tbody.addEventListener('change', (ev) => {
-      const cb = ev.target.closest('.row-sel-cb');
-      if (!cb) return;
-      const tr = cb.closest('tr[data-hostname]');
-      const host = tr ? (tr.dataset.hostname || '') : '';
-      if (host) {
-        if (cb.checked) selectedHosts.add(host);
-        else selectedHosts.delete(host);
-      }
-      updateExportButtons();
+  if (exportClearAllBtn && exportHostsList) {
+    exportClearAllBtn.addEventListener('click', () => {
+      for (const cb of exportHostsList.querySelectorAll('input[type="checkbox"]')) cb.checked = false;
+      updateExportCount();
     });
+  }
+  if (exportDownloadBtn) {
+    exportDownloadBtn.addEventListener('click', () => { void runExportDownload(); });
   }
 
   let filterTimer = null;
@@ -1998,18 +2078,50 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     return td;
   }
 
+  function buildVersionCell(host, ver) {
+    const tdVer = document.createElement('td');
+    tdVer.className = 'muted-cell ver-cell';
+    const wrap = document.createElement('span');
+    wrap.className = 'ver-wrap';
+    const codeVer = document.createElement('code');
+    codeVer.textContent = ver || '-';
+    wrap.appendChild(codeVer);
+    const alias = controlMeta ? resolveSshAlias(host) : null;
+    if (alias && HUB_VERSION && isOlderVersion(ver, HUB_VERSION)) {
+      const upBtn = document.createElement('button');
+      upBtn.type = 'button';
+      upBtn.className = 'ver-upgrade-btn';
+      upBtn.title = `Update ${host} from ${ver} to ${HUB_VERSION}`;
+      upBtn.setAttribute('aria-label', `Update ${host} to ${HUB_VERSION}`);
+      upBtn.disabled = controlBusy;
+      upBtn.appendChild(makeUpgradeIcon(12));
+      upBtn.addEventListener('click', () => {
+        if (!window.confirm(`Upgrade ${host} from v${ver} to v${HUB_VERSION}?`)) return;
+        void runFleetAction('upgrade', alias);
+      });
+      wrap.appendChild(upBtn);
+    }
+    tdVer.appendChild(wrap);
+    return tdVer;
+  }
+
   function hydrateExistingRows() {
     if (!controlMeta) return;
     if (ctrlColHeader) ctrlColHeader.hidden = false;
     if (emptyRow && emptyRow.firstElementChild) {
-      emptyRow.firstElementChild.setAttribute('colspan', '11');
+      emptyRow.firstElementChild.setAttribute('colspan', '10');
     }
     for (const tr of dataRows()) {
       const host = tr.dataset.hostname || '';
       const isOnline = tr.dataset.status === '1';
+      const ver = tr.dataset.version || '';
       const hostInner = tr.querySelector('.host-cell-inner');
       if (hostInner && isHubHost(host) && !hostInner.querySelector('.hub-pill')) {
         hostInner.appendChild(makeHubBadge(controlMeta.hub_ssh));
+      }
+      const existingVer = tr.querySelector('td.ver-cell');
+      if (existingVer) {
+        existingVer.replaceWith(buildVersionCell(host, ver));
       }
       const existing = tr.querySelector('td.ctrl-col');
       const replacement = buildRowActionCell(host, isOnline);
@@ -2093,16 +2205,6 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     tr.dataset.eol = String(eol);
     tr.dataset.checks = String(dbf + epf);
     tr.dataset.version = n.sentinel_version || '';
-
-    const tdSel = document.createElement('td');
-    tdSel.className = 'sel-col';
-    const selCb = document.createElement('input');
-    selCb.type = 'checkbox';
-    selCb.className = 'row-sel-cb';
-    selCb.checked = selectedHosts.has(host);
-    selCb.setAttribute('aria-label', `Select ${host}`);
-    tdSel.appendChild(selCb);
-    tr.appendChild(tdSel);
 
     const tdStatus = document.createElement('td');
     tdStatus.className = 'status-col';
@@ -2193,12 +2295,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     }
     tr.appendChild(tdChecks);
 
-    const tdVer = document.createElement('td');
-    tdVer.className = 'muted-cell';
-    const codeVer = document.createElement('code');
-    codeVer.textContent = n.sentinel_version || '-';
-    tdVer.appendChild(codeVer);
-    tr.appendChild(tdVer);
+    tr.appendChild(buildVersionCell(host, n.sentinel_version || ''));
 
     tr.appendChild(buildRowActionCell(host, isOnline));
 
@@ -2629,54 +2726,20 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
 "#;
 
 /// Inline client-side script embedded in per-host Fleet detail reports (`/report/node/{hostname}`),
-/// combining instant CVE search, severity filtering, expandable summaries, and section chevrons.
+/// combining single-host historical chart, on-demand Rescan, CVE search/filtering, expandable
+/// summaries, and section chevrons (working even on 0-CVE hosts).
 pub(super) const NODE_REPORT_SCRIPT: &str = r#"
 (() => {
-  const input = document.getElementById('cve-search');
-  const buttons = Array.from(document.querySelectorAll('.filter-btn'));
-  const rows = Array.from(document.querySelectorAll('#cve-table tbody tr[data-sev]'));
-  const emptyRow = document.getElementById('cve-empty-row');
-  const counter = document.getElementById('cve-visible-count');
-  const statusEl = document.getElementById('cve-filter-status');
-  if (!input || !rows.length) return;
-  let activeSev = 'ALL';
-  let statusTimer = null;
-
-  function announceStatus(shown) {
-    if (!statusEl) return;
-    statusEl.textContent = shown === 0
-      ? 'No security findings match the active filter.'
-      : `Showing ${shown} of ${rows.length} findings.`;
-  }
-
-  function applyFilter(immediateStatus) {
-    const q = input.value.trim().toLowerCase();
-    let shown = 0;
-    for (const row of rows) {
-      const sev = row.dataset.sev || '';
-      const isKev = row.dataset.kev === '1';
-      const sevOk = activeSev === 'ALL' || (activeSev === 'KEV' ? isKev : sev === activeSev);
-      const textOk = !q || row.textContent.toLowerCase().includes(q);
-      const visible = sevOk && textOk;
-      row.hidden = !visible;
-      if (visible) shown++;
-    }
-    if (emptyRow) emptyRow.hidden = shown !== 0;
-    if (counter) counter.textContent = String(shown);
-    if (statusTimer) clearTimeout(statusTimer);
-    if (immediateStatus) {
-      announceStatus(shown);
-    } else {
-      statusTimer = setTimeout(() => announceStatus(shown), 150);
-    }
-  }
-
-  input.addEventListener('input', () => applyFilter(false));
-  for (const btn of buttons) {
+  // 1. Section chevron toggles & expandable CVE summaries (always wired, even on 0-CVE hosts)
+  for (const btn of document.querySelectorAll('.section-toggle-btn')) {
     btn.addEventListener('click', () => {
-      activeSev = btn.dataset.sev || 'ALL';
-      for (const b of buttons) b.setAttribute('aria-pressed', String(b === btn));
-      applyFilter(true);
+      const targetId = btn.getAttribute('aria-controls');
+      const body = targetId ? document.getElementById(targetId) : null;
+      if (!body) return;
+      const expanded = btn.getAttribute('aria-expanded') === 'true';
+      body.hidden = expanded;
+      btn.setAttribute('aria-expanded', String(!expanded));
+      btn.title = expanded ? 'Expand section' : 'Collapse section';
     });
   }
   const cveTable = document.getElementById('cve-table');
@@ -2695,17 +2758,288 @@ pub(super) const NODE_REPORT_SCRIPT: &str = r#"
       btn.textContent = expanded ? 'Show all' : 'Show less';
     });
   }
-  for (const btn of document.querySelectorAll('.section-toggle-btn')) {
+
+  // 2. CVE search & severity filter buttons
+  const input = document.getElementById('cve-search');
+  const buttons = Array.from(document.querySelectorAll('.filter-btn'));
+  const rows = Array.from(document.querySelectorAll('#cve-table tbody tr[data-sev]'));
+  const emptyRow = document.getElementById('cve-empty-row');
+  const counter = document.getElementById('cve-visible-count');
+  const statusEl = document.getElementById('cve-filter-status');
+  if (input && rows.length) {
+    let activeSev = 'ALL';
+    let statusTimer = null;
+    function announceStatus(shown) {
+      if (!statusEl) return;
+      statusEl.textContent = shown === 0
+        ? 'No security findings match the active filter.'
+        : `Showing ${shown} of ${rows.length} findings.`;
+    }
+    function applyFilter(immediateStatus) {
+      const q = input.value.trim().toLowerCase();
+      let shown = 0;
+      for (const row of rows) {
+        const sev = row.dataset.sev || '';
+        const isKev = row.dataset.kev === '1';
+        const sevOk = activeSev === 'ALL' || (activeSev === 'KEV' ? isKev : sev === activeSev);
+        const textOk = !q || row.textContent.toLowerCase().includes(q);
+        const visible = sevOk && textOk;
+        row.hidden = !visible;
+        if (visible) shown++;
+      }
+      if (emptyRow) emptyRow.hidden = shown !== 0;
+      if (counter) counter.textContent = String(shown);
+      if (statusTimer) clearTimeout(statusTimer);
+      if (immediateStatus) announceStatus(shown);
+      else statusTimer = setTimeout(() => announceStatus(shown), 150);
+    }
+    input.addEventListener('input', () => applyFilter(false));
+    for (const btn of buttons) {
+      btn.addEventListener('click', () => {
+        activeSev = btn.dataset.sev || 'ALL';
+        for (const b of buttons) b.setAttribute('aria-pressed', String(b === btn));
+        applyFilter(true);
+      });
+    }
+  }
+
+  // 3. Single-host historical SVG line chart
+  const nodeHost = (document.body.dataset.hostname || '').trim();
+  const chartSvg = document.getElementById('node-history-svg');
+  const chartHeadline = document.getElementById('node-chart-headline');
+  const chartSub = document.getElementById('node-chart-sub');
+  const chartTooltip = document.getElementById('node-chart-tooltip');
+  const chartMetricBtns = Array.from(document.querySelectorAll('.chart-metric-btn'));
+  const chartRangeBtns = Array.from(document.querySelectorAll('.chart-range-btn'));
+  const NODE_METRICS = {
+    cpu: { label: 'CPU', unit: '%', color: '#38bdf8', decimals: 1, minMax: 10 },
+    ram: { label: 'RAM', unit: '%', color: '#22c55e', decimals: 1, minMax: 10 },
+    disk: { label: 'Disk', unit: '%', color: '#f59e0b', decimals: 1, minMax: 10 },
+    critical_cves: { label: 'Critical CVEs', unit: '', color: '#ef4444', decimals: 0, minMax: 5 },
+    kev_cves: { label: 'CISA KEV', unit: '', color: '#a855f7', decimals: 0, minMax: 5 },
+  };
+  let curMetric = 'cpu';
+  let curHours = 24;
+  let nodePoints = [];
+
+  function fmtVal(v, m) {
+    return `${Number(v || 0).toFixed(m.decimals)}${m.unit}`;
+  }
+  function fmtTs(ts, hrs) {
+    const d = new Date(Number(ts) * 1000);
+    return hrs > 24
+      ? d.toLocaleDateString([], { month: 'short', day: 'numeric' }) + ' ' + d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      : d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  }
+  function renderNodeChart() {
+    if (!chartSvg) return;
+    const m = NODE_METRICS[curMetric] || NODE_METRICS.cpu;
+    const ns = 'http://www.w3.org/2000/svg';
+    const W = 1000, H = 112, padL = 36, padR = 12, padT = 10, padB = 20;
+    const pw = W - padL - padR, ph = H - padT - padB;
+    chartSvg.replaceChildren();
+    if (!nodePoints.length) {
+      if (chartHeadline) chartHeadline.textContent = `${m.label}: -`;
+      if (chartSub) chartSub.textContent = 'Collecting history samples...';
+      return;
+    }
+    const vals = nodePoints.map((p) => Number(p[curMetric] || 0));
+    const latest = vals[vals.length - 1];
+    const minV = Math.min(...vals);
+    const maxV = Math.max(...vals);
+    const yMax = Math.max(m.minMax, maxV * 1.15);
+    const yMin = 0;
+    if (chartHeadline) chartHeadline.textContent = `${m.label}: ${fmtVal(latest, m)}`;
+    if (chartSub) chartSub.textContent = `min ${fmtVal(minV, m)} · max ${fmtVal(maxV, m)} · ${nodePoints.length} pts`;
+
+    const defs = document.createElementNS(ns, 'defs');
+    const grad = document.createElementNS(ns, 'linearGradient');
+    grad.id = 'node-chart-grad';
+    grad.setAttribute('x1', '0'); grad.setAttribute('y1', '0');
+    grad.setAttribute('x2', '0'); grad.setAttribute('y2', '1');
+    const s1 = document.createElementNS(ns, 'stop');
+    s1.setAttribute('offset', '0%'); s1.setAttribute('stop-color', m.color); s1.setAttribute('stop-opacity', '0.24');
+    const s2 = document.createElementNS(ns, 'stop');
+    s2.setAttribute('offset', '100%'); s2.setAttribute('stop-color', m.color); s2.setAttribute('stop-opacity', '0.01');
+    grad.append(s1, s2);
+    defs.appendChild(grad);
+    chartSvg.appendChild(defs);
+
+    const xAt = (i) => padL + (nodePoints.length === 1 ? pw / 2 : (i / (nodePoints.length - 1)) * pw);
+    const yAt = (v) => padT + ph - ((v - yMin) / (yMax - yMin || 1)) * ph;
+
+    for (let g = 0; g <= 2; g++) {
+      const y = padT + (ph * g) / 2;
+      const line = document.createElementNS(ns, 'line');
+      line.setAttribute('x1', String(padL)); line.setAttribute('x2', String(W - padR));
+      line.setAttribute('y1', String(y)); line.setAttribute('y2', String(y));
+      line.setAttribute('class', 'chart-grid');
+      chartSvg.appendChild(line);
+      const lbl = document.createElementNS(ns, 'text');
+      lbl.setAttribute('x', String(padL - 5)); lbl.setAttribute('y', String(y + 3));
+      lbl.setAttribute('text-anchor', 'end'); lbl.setAttribute('class', 'chart-axis');
+      lbl.textContent = fmtVal(yMax * (1 - g / 2), m);
+      chartSvg.appendChild(lbl);
+    }
+
+    const coords = nodePoints.map((p, i) => [xAt(i), yAt(Number(p[curMetric] || 0))]);
+    const pathD = coords.map(([x, y], i) => `${i === 0 ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)}`).join(' ');
+    const areaD = `${pathD} L${coords[coords.length - 1][0].toFixed(1)},${(padT + ph).toFixed(1)} L${coords[0][0].toFixed(1)},${(padT + ph).toFixed(1)} Z`;
+    const area = document.createElementNS(ns, 'path');
+    area.setAttribute('d', areaD); area.setAttribute('fill', 'url(#node-chart-grad)');
+    chartSvg.appendChild(area);
+    const stroke = document.createElementNS(ns, 'path');
+    stroke.setAttribute('d', pathD); stroke.setAttribute('fill', 'none');
+    stroke.setAttribute('stroke', m.color); stroke.setAttribute('stroke-width', '2');
+    stroke.setAttribute('stroke-linejoin', 'round'); stroke.setAttribute('stroke-linecap', 'round');
+    chartSvg.appendChild(stroke);
+
+    const tFirst = document.createElementNS(ns, 'text');
+    tFirst.setAttribute('x', String(padL)); tFirst.setAttribute('y', String(H - 4));
+    tFirst.setAttribute('class', 'chart-axis');
+    tFirst.textContent = fmtTs(nodePoints[0].ts, curHours);
+    const tLast = document.createElementNS(ns, 'text');
+    tLast.setAttribute('x', String(W - padR)); tLast.setAttribute('y', String(H - 4));
+    tLast.setAttribute('text-anchor', 'end'); tLast.setAttribute('class', 'chart-axis');
+    tLast.textContent = fmtTs(nodePoints[nodePoints.length - 1].ts, curHours);
+    chartSvg.append(tFirst, tLast);
+
+    const hoverLine = document.createElementNS(ns, 'line');
+    hoverLine.setAttribute('y1', String(padT)); hoverLine.setAttribute('y2', String(padT + ph));
+    hoverLine.setAttribute('class', 'chart-hover-line'); hoverLine.style.display = 'none';
+    const dot = document.createElementNS(ns, 'circle');
+    dot.setAttribute('r', '3.5'); dot.setAttribute('fill', m.color);
+    dot.setAttribute('stroke', 'var(--surface)'); dot.setAttribute('stroke-width', '1.5');
+    dot.setAttribute('cx', coords[coords.length - 1][0].toFixed(1));
+    dot.setAttribute('cy', coords[coords.length - 1][1].toFixed(1));
+    chartSvg.append(hoverLine, dot);
+
+    let focusedIdx = nodePoints.length - 1;
+    function inspectAt(idx) {
+      const i = Math.max(0, Math.min(nodePoints.length - 1, idx));
+      focusedIdx = i;
+      const [cx, cy] = coords[i];
+      hoverLine.setAttribute('x1', cx.toFixed(1)); hoverLine.setAttribute('x2', cx.toFixed(1));
+      hoverLine.style.display = '';
+      dot.setAttribute('cx', cx.toFixed(1)); dot.setAttribute('cy', cy.toFixed(1));
+      if (chartTooltip) {
+        const pt = nodePoints[i];
+        chartTooltip.textContent = `${fmtTs(pt.ts, curHours)} · ${m.label}: ${fmtVal(pt[curMetric], m)}`;
+        chartTooltip.style.opacity = '1';
+      }
+    }
+    chartSvg.onmousemove = (ev) => {
+      const rect = chartSvg.getBoundingClientRect();
+      if (!rect.width) return;
+      const frac = Math.max(0, Math.min(1, ((ev.clientX - rect.left) / rect.width * W - padL) / pw));
+      inspectAt(Math.round(frac * (nodePoints.length - 1)));
+    };
+    chartSvg.onmouseleave = () => {
+      hoverLine.style.display = 'none';
+      dot.setAttribute('cx', coords[coords.length - 1][0].toFixed(1));
+      dot.setAttribute('cy', coords[coords.length - 1][1].toFixed(1));
+      if (chartTooltip) chartTooltip.style.opacity = '0';
+    };
+    chartSvg.onkeydown = (ev) => {
+      if (ev.key === 'ArrowLeft') { ev.preventDefault(); inspectAt(focusedIdx - 1); }
+      else if (ev.key === 'ArrowRight') { ev.preventDefault(); inspectAt(focusedIdx + 1); }
+    };
+  }
+
+  async function fetchNodeHistory() {
+    if (!nodeHost || !chartSvg) return;
+    try {
+      const resp = await fetch(`/api/v1/history?hours=${curHours}&hosts=${encodeURIComponent(nodeHost)}`, { cache: 'no-store' });
+      if (!resp.ok) return;
+      const data = await resp.json();
+      const series = (data && data.series && data.series[nodeHost]) ? data.series[nodeHost] : [];
+      nodePoints = Array.isArray(series) ? series : [];
+      renderNodeChart();
+    } catch (_e) {}
+  }
+
+  for (const btn of chartMetricBtns) {
     btn.addEventListener('click', () => {
-      const targetId = btn.getAttribute('aria-controls');
-      const body = targetId ? document.getElementById(targetId) : null;
-      if (!body) return;
-      const expanded = btn.getAttribute('aria-expanded') === 'true';
-      body.hidden = expanded;
-      btn.setAttribute('aria-expanded', String(!expanded));
-      btn.title = expanded ? 'Expand section' : 'Collapse section';
+      curMetric = btn.dataset.metric || 'cpu';
+      for (const b of chartMetricBtns) b.setAttribute('aria-pressed', String(b === btn));
+      renderNodeChart();
     });
   }
+  for (const btn of chartRangeBtns) {
+    btn.addEventListener('click', () => {
+      curHours = Number(btn.dataset.hours || 24);
+      for (const b of chartRangeBtns) b.setAttribute('aria-pressed', String(b === btn));
+      void fetchNodeHistory();
+    });
+  }
+  void fetchNodeHistory();
+
+  // 4. On-demand Rescan button (available when served through local Fleet proxy)
+  const rescanBtn = document.getElementById('node-rescan-btn');
+  const rescanBanner = document.getElementById('node-rescan-banner');
+  const rescanText = document.getElementById('node-rescan-text');
+  let localMeta = null;
+  let sshAlias = null;
+
+  function resolveAlias(host, meta) {
+    if (!meta || !host) return null;
+    const all = Array.isArray(meta.hosts) ? meta.hosts.slice() : [];
+    if (meta.hub_ssh && !all.includes(meta.hub_ssh)) all.push(meta.hub_ssh);
+    const hl = host.toLowerCase();
+    for (const a of all) {
+      const al = a.toLowerCase();
+      if (hl === al || hl.startsWith(al + '.') || hl.includes(al)) return a;
+    }
+    return null;
+  }
+
+  async function initNodeRescan() {
+    if (!rescanBtn || !nodeHost) return;
+    try {
+      const resp = await fetch('/local/control/meta', { cache: 'no-store' });
+      if (!resp.ok) return;
+      const meta = await resp.json();
+      if (!meta || !meta.enabled || !meta.csrf_token) return;
+      const alias = resolveAlias(nodeHost, meta);
+      if (!alias) return;
+      localMeta = meta;
+      sshAlias = alias;
+      rescanBtn.hidden = false;
+    } catch (_e) {}
+  }
+
+  if (rescanBtn) {
+    rescanBtn.addEventListener('click', async () => {
+      if (!localMeta || !sshAlias) return;
+      rescanBtn.disabled = true;
+      if (rescanBanner && rescanText) {
+        rescanText.textContent = `Rescanning packages, NVD, OSV, CISA KEV & EOL on ${nodeHost}... This usually takes 5-20 seconds.`;
+        rescanBanner.hidden = false;
+      }
+      try {
+        const resp = await fetch('/local/control/action', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Fleet-Control-Token': localMeta.csrf_token,
+          },
+          body: JSON.stringify({ action: 'rescan', host: sshAlias }),
+        });
+        const data = await resp.json().catch(() => ({ ok: false, output: `HTTP ${resp.status}` }));
+        if (data.ok) {
+          if (rescanText) rescanText.textContent = `Rescan completed on ${nodeHost}. Reloading fresh findings...`;
+          window.setTimeout(() => window.location.reload(), 1200);
+        } else {
+          if (rescanText) rescanText.textContent = `Rescan failed: ${data.output || 'unknown error'}`;
+          rescanBtn.disabled = false;
+        }
+      } catch (err) {
+        if (rescanText) rescanText.textContent = `Rescan error: ${err.message || err}`;
+        rescanBtn.disabled = false;
+      }
+    });
+  }
+  void initNodeRescan();
 })();
 "#;
 
@@ -2877,8 +3211,13 @@ tbody tr:hover {{ background: var(--surface-alt); }}
 .cve-grid {{ display: inline-grid; grid-template-columns: 3.15rem 3.45rem 3.95rem; align-items: center; gap: 0.25rem; font-variant-numeric: tabular-nums; }}
 .cve-slot {{ display: inline-flex; align-items: center; }}
 .cve-zero {{ color: var(--muted); }}
-.sel-col {{ inline-size: 28px; text-align: center; padding-inline: 0.35rem; }}
-.sel-col input[type="checkbox"] {{ cursor: pointer; accent-color: var(--accent); margin: 0; vertical-align: middle; }}
+.ver-wrap {{ display: inline-flex; align-items: center; gap: 0.28rem; }}
+.ver-upgrade-btn {{ inline-size: 20px; block-size: 20px; padding: 0; border: 1px solid var(--ok-bd); border-radius: 5px; background: var(--ok-bg); color: var(--ok-fg); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }}
+.ver-upgrade-btn:hover:not(:disabled) {{ filter: brightness(1.08); }}
+.ver-upgrade-btn:disabled {{ opacity: 0.35; cursor: not-allowed; }}
+.export-hosts-list {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 0.35rem 0.6rem; max-block-size: 260px; overflow-y: auto; padding: 0.6rem; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); }}
+.export-host-item {{ display: flex; align-items: center; gap: 0.45rem; font-size: 0.8rem; cursor: pointer; }}
+.export-host-item input {{ margin: 0; accent-color: var(--accent); cursor: pointer; }}
 .row-ctrl-group {{ display: inline-flex; align-items: center; gap: 0.22rem; }}
 .row-ctrl-btn {{ padding: 0.2rem 0.42rem; border: 1px solid light-dark(#cbd5e1, #334155); border-radius: 6px; background: transparent; color: light-dark(#64748b, #8b98ab); font-size: 0.74rem; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }}
 .row-ctrl-icon {{ inline-size: 26px; block-size: 26px; padding: 0; }}
@@ -2928,7 +3267,7 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 @media (prefers-reduced-motion: reduce) {{ .spinner {{ animation: none; }} * {{ transition: none !important; }} }}
 </style>
 </head>
-<body>
+<body data-hub-version="{version}">
 <a class="skip-link" href="#main-content">Skip to main content</a>
 <div class="container">
 <header>
@@ -3050,8 +3389,7 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
     <p id="fleet-filter-status" class="filter-status" role="status" aria-live="polite" aria-atomic="true">{total}/{total} servers</p>
   </div>
   <div id="fleet-live-controls" class="refresh-controls" hidden>
-    <button id="fleet-export-html" class="ctrl-btn" type="button" title="Download full HTML report for all servers">Export HTML</button>
-    <button id="fleet-export-json" class="ctrl-btn" type="button" title="Download full JSON report for all servers">Export JSON</button>
+    <button id="fleet-export-btn" class="ctrl-btn" type="button" title="Export full HTML or JSON fleet report">Export</button>
     <button id="fleet-refresh-now" class="ctrl-btn" type="button">Refresh</button>
     <button id="fleet-autorefresh-toggle" class="auto-btn" type="button" aria-pressed="true"><span class="auto-dot" aria-hidden="true"></span><span class="auto-label">Auto 30s</span></button>
   </div>
@@ -3059,7 +3397,7 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 <div id="fleet-table-region" tabindex="0" aria-label="Fleet servers table" class="table-wrapper">
 <table id="fleet-table">
 <caption class="sr-only">Monitored fleet servers with status, metrics, CVEs, EOL issues, and controls</caption>
-<thead><tr><th scope="col" class="sel-col"><input id="fleet-select-all" type="checkbox" aria-label="Select all servers" title="Select all servers for export"></th><th scope="col" class="status-col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="status" title="Sort by status">St<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="ascending"><button type="button" class="sort-btn" data-sort-key="hostname">Hostname<span class="sort-ind" aria-hidden="true">↑</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="tags">Tags<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="cpu">CPU · RAM · Disk<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="uptime">Uptime<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="cve">CRIT / HIGH / KEV<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="eol">EOL<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="checks">DB/EP<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="version">Ver<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th id="ctrl-col-header" scope="col" class="ctrl-col" hidden>Actions</th></tr></thead>
+<thead><tr><th scope="col" class="status-col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="status" title="Sort by status">St<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="ascending"><button type="button" class="sort-btn" data-sort-key="hostname">Hostname<span class="sort-ind" aria-hidden="true">↑</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="tags">Tags<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="cpu">CPU · RAM · Disk<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="uptime">Uptime<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="cve">CRIT / HIGH / KEV<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="eol">EOL<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="checks">DB/EP<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="version">Ver<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th id="ctrl-col-header" scope="col" class="ctrl-col" hidden>Actions</th></tr></thead>
 <tbody>
 "##,
         favicon = SHIELD_FAVICON_DATA_URI,
@@ -3144,7 +3482,7 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
         let status_num = if stale { 0 } else { 1 };
         let _ = writeln!(
             html,
-            "<tr data-status=\"{status_num}\" data-hostname=\"{host_attr}\" data-tags=\"{tags_attr}\" data-cpu=\"{cpu:.2}\" data-uptime=\"{uptime_secs}\" data-cve=\"{cve_score}\" data-eol=\"{eol}\" data-checks=\"{checks_score}\" data-version=\"{ver_attr}\"><td class=\"sel-col\"><input type=\"checkbox\" class=\"row-sel-cb\" aria-label=\"Select {host_attr}\"></td><td class=\"status-col\"><span class=\"status-dot-only {st_cls}\" title=\"{st_lbl}\" aria-label=\"{st_lbl}\" role=\"img\"></span></td><td class=\"host-cell\"><div class=\"host-cell-inner\"><a class=\"host-link\" href=\"/report/node/{host_href}\"><code>{host}</code></a></div></td><td class=\"muted-cell\">{tags}</td><td>{cpu:.1}% &middot; {ram} &middot; {disk:.1}%</td><td class=\"muted-cell\">{uptime}</td>{cve_cell}{eol_cell}{checks_cell}<td class=\"muted-cell\"><code>{ver}</code></td><td class=\"ctrl-col\" hidden></td></tr>",
+            "<tr data-status=\"{status_num}\" data-hostname=\"{host_attr}\" data-tags=\"{tags_attr}\" data-cpu=\"{cpu:.2}\" data-uptime=\"{uptime_secs}\" data-cve=\"{cve_score}\" data-eol=\"{eol}\" data-checks=\"{checks_score}\" data-version=\"{ver_attr}\"><td class=\"status-col\"><span class=\"status-dot-only {st_cls}\" title=\"{st_lbl}\" aria-label=\"{st_lbl}\" role=\"img\"></span></td><td class=\"host-cell\"><div class=\"host-cell-inner\"><a class=\"host-link\" href=\"/report/node/{host_href}\"><code>{host}</code></a></div></td><td class=\"muted-cell\">{tags}</td><td>{cpu:.1}% &middot; {ram} &middot; {disk:.1}%</td><td class=\"muted-cell\">{uptime}</td>{cve_cell}{eol_cell}{checks_cell}<td class=\"muted-cell ver-cell\"><code>{ver}</code></td><td class=\"ctrl-col\" hidden></td></tr>",
             status_num = status_num,
             host_attr = escaped_host,
             tags_attr = escape_html(&tags),
@@ -3170,8 +3508,40 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
     }
 
     html.push_str(
-        r##"<tr id="fleet-empty-row" hidden><td colspan="10" class="empty-cell">No servers match the active filter.</td></tr>
+        r##"<tr id="fleet-empty-row" hidden><td colspan="9" class="empty-cell">No servers match the active filter.</td></tr>
 </tbody></table></div></section></main></div>
+<dialog id="export-dialog" class="settings-modal" aria-labelledby="export-title">
+  <div class="modal-head">
+    <div>
+      <h2 id="export-title">Export Full Fleet Report</h2>
+      <div class="meta">Choose report format and servers to include (uses your current theme).</div>
+    </div>
+    <button id="export-close" type="button" class="ctrl-btn" aria-label="Close export dialog">Close</button>
+  </div>
+  <div class="modal-body">
+    <label class="gui-field">
+      <span class="gui-label">Report format</span>
+      <select id="export-format-select" class="gui-input">
+        <option value="html">Full HTML Report (offline-ready, current theme)</option>
+        <option value="json">Full JSON Report (structured telemetry &amp; CVEs)</option>
+      </select>
+    </label>
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;">
+      <span id="export-selected-count" class="gui-label">All servers selected</span>
+      <div class="modal-actions">
+        <button id="export-select-all" type="button" class="ctrl-btn">Select all</button>
+        <button id="export-clear-all" type="button" class="ctrl-btn">Clear</button>
+      </div>
+    </div>
+    <div id="export-hosts-list" class="export-hosts-list" role="group" aria-label="Select servers to export"></div>
+  </div>
+  <div class="modal-footer">
+    <span id="export-status" class="modal-status" role="status" aria-live="polite" style="display:inline-flex;align-items:center;gap:0.4rem;"></span>
+    <div class="modal-actions">
+      <button id="export-download-btn" type="button" class="ctrl-btn">Download Report</button>
+    </div>
+  </div>
+</dialog>
 <dialog id="settings-dialog" class="settings-modal" aria-labelledby="settings-title">
   <div class="modal-head">
     <div>
@@ -3359,31 +3729,57 @@ tbody tr:hover {{ background: var(--surface-alt); }}
 .filter-btn[aria-pressed="true"] {{ background: var(--accent-solid-bg); color: var(--accent-solid-fg); border-color: var(--accent); box-shadow: inset 0 -2px 0 var(--accent); }}
 .filter-status {{ margin: 0 0 0.45rem; font-size: 0.8rem; color: var(--muted); }}
 .empty-cell {{ text-align: center; color: var(--muted); font-style: italic; padding: 1rem; }}
+.brand-logo-link {{ display: inline-flex; border-radius: 8px; flex-shrink: 0; }}
+.chart-card {{ background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 0.65rem 0.85rem 0.5rem; margin-bottom: 0.85rem; }}
+.chart-head {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.5rem; margin-bottom: 0.4rem; }}
+.chart-title-group {{ display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.55rem; }}
+.chart-headline {{ font-size: 0.88rem; font-weight: 700; font-variant-numeric: tabular-nums; }}
+.chart-sub {{ font-size: 0.76rem; color: var(--muted); font-variant-numeric: tabular-nums; }}
+.chart-controls {{ display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; }}
+.seg-group {{ display: inline-flex; border-radius: 7px; }}
+.seg-btn {{ padding: 0.22rem 0.52rem; border: 1px solid var(--control-border); margin-inline-start: -1px; background: var(--surface); color: var(--muted); font-size: 0.74rem; font-weight: 600; cursor: pointer; }}
+.seg-btn:first-child {{ margin-inline-start: 0; border-start-start-radius: 7px; border-end-start-radius: 7px; }}
+.seg-btn:last-child {{ border-start-end-radius: 7px; border-end-end-radius: 7px; }}
+.seg-btn[aria-pressed="true"] {{ background: var(--accent-solid-bg); color: var(--accent-solid-fg); border-color: var(--accent); box-shadow: inset 0 -2px 0 var(--accent); z-index: 1; position: relative; }}
+.chart-svg-wrap {{ position: relative; inline-size: 100%; }}
+#node-history-svg {{ display: block; inline-size: 100%; block-size: 112px; }}
+.chart-grid {{ stroke: var(--border); stroke-width: 1; stroke-dasharray: 2 3; }}
+.chart-axis {{ fill: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; }}
+.chart-hover-line {{ stroke: var(--muted); stroke-width: 1; stroke-dasharray: 3 3; }}
+.chart-tooltip {{ position: absolute; inset-block-start: 4px; inset-inline-end: 8px; padding: 0.18rem 0.5rem; border-radius: 6px; background: var(--surface-alt); border: 1px solid var(--border); font-size: 0.75rem; font-variant-numeric: tabular-nums; pointer-events: none; opacity: 0; transition: opacity 0.12s ease; }}
+.rescan-banner {{ display: flex; align-items: center; gap: 0.55rem; padding: 0.5rem 0.85rem; margin-bottom: 0.75rem; border: 1px solid var(--accent); border-radius: 8px; background: var(--surface); color: var(--text); font-size: 0.83rem; font-weight: 600; }}
+.spinner {{ inline-size: 14px; block-size: 14px; border: 2px solid var(--border); border-top-color: var(--accent); border-radius: 50%; animation: spin 0.75s linear infinite; flex-shrink: 0; }}
+@keyframes spin {{ to {{ transform: rotate(360deg); }} }}
 .sr-only {{ position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }}
 .skip-link {{ position: absolute; inset-block-start: -100px; inset-inline-start: 1rem; z-index: 100; padding: 0.45rem 0.8rem; border-radius: 7px; background: #0f172a; color: #ffffff; font-weight: 700; text-decoration: none; }}
 .skip-link:focus-visible {{ inset-block-start: 0.6rem; }}
-a:focus-visible, button:focus-visible, input:focus-visible, .table-wrapper:focus-visible, #main-content:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
+a:focus-visible, button:focus-visible, input:focus-visible, svg:focus-visible, .table-wrapper:focus-visible, #main-content:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
 </style>
 </head>
-<body>
+<body data-hostname="{host}">
 <a class="skip-link" href="#main-content">Skip to main content</a>
 <div class="container">
 <header>
   <div class="brand-row">
-    <a class="brand-link" href="/report" title="Return to Sentinel-Monitor Fleet overview">
+    <a class="brand-logo-link" href="/report" title="Return to Sentinel-Monitor Fleet overview" aria-label="Return to Fleet overview">
       {shield_svg}
-      <div>
-        <h1><code>{host}</code> <span class="status-dot-wrap {st_cls}"><span class="status-dot" aria-hidden="true"></span>{st_lbl}</span></h1>
-        <div class="meta">Reported <time data-iso="{reported_iso}">{reported_iso}</time> · Tags: {tags} · v{ver}</div>
-      </div>
     </a>
+    <div>
+      <h1><code>{host}</code> <span class="status-dot-wrap {st_cls}"><span class="status-dot" aria-hidden="true"></span>{st_lbl}</span></h1>
+      <div class="meta">Reported <time data-iso="{reported_iso}">{reported_iso}</time> · Tags: {tags} · v{ver}</div>
+    </div>
   </div>
   <div style="display:flex;align-items:center;gap:0.55rem;flex-wrap:wrap;">
+    <button id="node-rescan-btn" class="back-link" type="button" hidden title="Run immediate CVE, KEV &amp; EOL security scan on this server">Rescan</button>
     <a class="back-link" href="/report">&larr; Fleet</a>
     <button id="theme-toggle-btn" class="theme-icon-btn" type="button" aria-label="Toggle color theme" title="Toggle color theme"></button>
   </div>
 </header>
 {scan_banner}
+<div id="node-rescan-banner" class="rescan-banner" role="status" aria-live="polite" hidden>
+  <span class="spinner" aria-hidden="true"></span>
+  <span id="node-rescan-text">Scanning...</span>
+</div>
 <nav class="jump-nav" aria-label="Report sections">
   <a href="#cve-heading">Security Findings &amp; CVEs ({total_cves})</a>
   <a href="#eol-heading">OS &amp; Runtime EOL ({eol})</a>
@@ -3391,6 +3787,34 @@ a:focus-visible, button:focus-visible, input:focus-visible, .table-wrapper:focus
   {ep_nav}
 </nav>
 <main id="main-content" tabindex="-1">
+<section class="chart-card" aria-labelledby="node-chart-heading">
+  <h2 id="node-chart-heading" class="sr-only">Historical metrics for {host}</h2>
+  <div class="chart-head">
+    <div class="chart-title-group">
+      <span id="node-chart-headline" class="chart-headline">CPU: -</span>
+      <span id="node-chart-sub" class="chart-sub">Loading history...</span>
+    </div>
+    <div class="chart-controls">
+      <div class="seg-group" role="group" aria-label="Chart metric">
+        <button type="button" class="seg-btn chart-metric-btn" data-metric="cpu" aria-pressed="true">CPU %</button>
+        <button type="button" class="seg-btn chart-metric-btn" data-metric="ram" aria-pressed="false">RAM %</button>
+        <button type="button" class="seg-btn chart-metric-btn" data-metric="disk" aria-pressed="false">Disk %</button>
+        <button type="button" class="seg-btn chart-metric-btn" data-metric="critical_cves" aria-pressed="false">Crit CVEs</button>
+        <button type="button" class="seg-btn chart-metric-btn" data-metric="kev_cves" aria-pressed="false">KEV</button>
+      </div>
+      <div class="seg-group" role="group" aria-label="Chart timeframe">
+        <button type="button" class="seg-btn chart-range-btn" data-hours="1" aria-pressed="false">1h</button>
+        <button type="button" class="seg-btn chart-range-btn" data-hours="6" aria-pressed="false">6h</button>
+        <button type="button" class="seg-btn chart-range-btn" data-hours="24" aria-pressed="true">24h</button>
+        <button type="button" class="seg-btn chart-range-btn" data-hours="168" aria-pressed="false">7d</button>
+      </div>
+    </div>
+  </div>
+  <div class="chart-svg-wrap">
+    <svg id="node-history-svg" tabindex="0" viewBox="0 0 1000 112" preserveAspectRatio="none" role="img" aria-label="Historical telemetry chart for {host}"></svg>
+    <div id="node-chart-tooltip" class="chart-tooltip" aria-live="off"></div>
+  </div>
+</section>
 <div class="kpi-grid">
   <div class="card"><div class="kpi-label">Critical / High CVEs</div><div class="kpi-value">{crit} / {high}</div><div class="kpi-sub">Medium: {med} · Low: {low}</div></div>
   <div class="card"><div class="kpi-label">CISA KEV / EOL Issues</div><div class="kpi-value">{kev} / {eol}</div><div class="kpi-sub">Tracked findings: {total_cves}</div></div>
@@ -3660,7 +4084,16 @@ a:focus-visible, button:focus-visible, input:focus-visible, .table-wrapper:focus
 
 /// Render a self-contained, offline-ready Full Fleet HTML export covering all or selected nodes,
 /// including fleet KPIs, overview table, and detailed per-host CVE, EOL, database, and endpoint sections.
-pub fn render_fleet_export_html(nodes: &[FleetNodeReport], stale_after_secs: i64) -> String {
+pub fn render_fleet_export_html(
+    nodes: &[FleetNodeReport],
+    stale_after_secs: i64,
+    theme: Option<&str>,
+) -> String {
+    let color_scheme = match theme {
+        Some("dark") => "dark",
+        Some("light") => "light",
+        _ => "light dark",
+    };
     let now = Utc::now().timestamp();
     let online_count = nodes
         .iter()
@@ -3680,13 +4113,13 @@ pub fn render_fleet_export_html(nodes: &[FleetNodeReport], stale_after_secs: i64
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light dark">
+<meta name="color-scheme" content="{color_scheme}">
 <link rel="icon" type="image/svg+xml" href="{favicon}">
 <title>Sentinel-Monitor Full Fleet Report ({total} nodes)</title>
 <style>
 :root {{
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  color-scheme: light dark;
+  color-scheme: {color_scheme};
   --bg: light-dark(#f8fafc, #0b0f17);
   --surface: light-dark(#ffffff, #11161f);
   --surface-alt: light-dark(#f1f5f9, #161d29);
@@ -3701,6 +4134,10 @@ pub fn render_fleet_export_html(nodes: &[FleetNodeReport], stale_after_secs: i64
   --warn-bg: light-dark(#fffbeb, #2e2108); --warn-fg: light-dark(#b45309, #fcd34d); --warn-bd: light-dark(#fde68a, #78350f);
   --kev-bg: light-dark(#f5f3ff, #241338); --kev-fg: light-dark(#6d28d9, #d8b4fe); --kev-bd: light-dark(#ddd6fe, #581c87);
 }}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) {{ color-scheme: dark; }}
+:root:has(> head > meta[name="color-scheme"][content="light"]) {{ color-scheme: light; }}
+.theme-icon-btn {{ inline-size: 30px; block-size: 30px; padding: 0; border: 1px solid var(--control-border); border-radius: 7px; background: var(--surface); color: var(--muted); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }}
+.theme-icon-btn:hover {{ background: var(--surface-alt); color: var(--text); }}
 * {{ box-sizing: border-box; }}
 body {{ margin: 0; background: var(--bg); color: var(--text); line-height: 1.45; }}
 .container {{ max-inline-size: 1380px; margin-inline: auto; padding: 1rem 1.25rem 2.5rem; }}
@@ -3730,7 +4167,7 @@ tbody tr:last-child td {{ border-bottom: none; }}
 .node-link {{ color: var(--accent); text-decoration: none; font-weight: 600; }}
 .node-link:hover {{ text-decoration: underline; }}
 .nowrap {{ white-space: nowrap; }}
-@media print {{ .node-section {{ break-inside: avoid; }} }}
+@media print {{ .node-section {{ break-inside: avoid; }} .theme-icon-btn {{ display: none; }} }}
 </style>
 </head>
 <body>
@@ -3743,6 +4180,7 @@ tbody tr:last-child td {{ border-bottom: none; }}
       <div class="meta">Generated <time data-iso="{generated_iso}">{generated_iso}</time> &middot; Hub v{version} &middot; {online}/{total} online</div>
     </div>
   </div>
+  <button id="theme-toggle-btn" class="theme-icon-btn" type="button" aria-label="Toggle color theme" title="Toggle color theme"></button>
 </header>
 <main>
 <div class="kpi-grid">
@@ -3758,6 +4196,7 @@ tbody tr:last-child td {{ border-bottom: none; }}
 <thead><tr><th>Status</th><th>Hostname</th><th>Tags</th><th>CPU</th><th>RAM</th><th>Disk</th><th>Uptime</th><th>CRIT / HIGH / KEV</th><th>EOL</th><th>DB / EP Failed</th><th>Version</th></tr></thead>
 <tbody>
 "##,
+        color_scheme = color_scheme,
         favicon = SHIELD_FAVICON_DATA_URI,
         shield_svg = SHIELD_LOGO_SVG,
         generated_iso = escape_html(&generated_iso),

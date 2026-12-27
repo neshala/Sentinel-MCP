@@ -312,21 +312,29 @@ async fn fetch_nvd_for_target(
         }
 
         match req.send().await {
-            Ok(resp) if resp.status().is_success() => match resp.json::<NvdResponse>().await {
-                Ok(parsed) => {
-                    return parse_nvd_response(
-                        parsed,
-                        target,
-                        kev_ids,
-                        normalized_keywords,
-                        now_secs,
-                    );
+            Ok(resp) if resp.status().is_success() => {
+                match super::read_bounded_bytes(resp, 8 * 1024 * 1024).await {
+                    Ok(bytes) => match serde_json::from_slice::<NvdResponse>(&bytes) {
+                        Ok(parsed) => {
+                            return parse_nvd_response(
+                                parsed,
+                                target,
+                                kev_ids,
+                                normalized_keywords,
+                                now_secs,
+                            );
+                        }
+                        Err(err) => {
+                            warn!(runtime = %target.runtime_name, error = %err, "failed to decode NVD 2.0 response");
+                            return Vec::new();
+                        }
+                    },
+                    Err(err) => {
+                        warn!(runtime = %target.runtime_name, error = %err, "NVD 2.0 response exceeded size cap");
+                        return Vec::new();
+                    }
                 }
-                Err(err) => {
-                    warn!(runtime = %target.runtime_name, error = %err, "failed to decode NVD 2.0 response");
-                    return Vec::new();
-                }
-            },
+            }
             Ok(resp)
                 if (resp.status().as_u16() == 429 || resp.status().is_server_error())
                     && attempt == 0 =>

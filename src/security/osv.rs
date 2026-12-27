@@ -129,13 +129,17 @@ pub async fn query_osv_batch(
             return Err(format!("OSV batch API returned HTTP {}", resp.status()));
         }
 
-        let batch: OsvBatchResponse = resp
-            .json()
+        let raw_batch = super::read_bounded_bytes(resp, 8 * 1024 * 1024)
             .await
+            .map_err(|e| format!("OSV batch body rejected: {e}"))?;
+        let batch: OsvBatchResponse = serde_json::from_slice(&raw_batch)
             .map_err(|e| format!("failed to decode OSV batch response: {e}"))?;
 
         for (pkg, res_item) in chunk.iter().zip(batch.results) {
             for stub in res_item.vulns {
+                if !super::is_safe_advisory_id(&stub.id) {
+                    continue;
+                }
                 if seen_ids.insert(stub.id.clone()) {
                     unique_vuln_ids.push(stub.id.clone());
                 }
@@ -165,13 +169,21 @@ pub async fn query_osv_batch(
                 .send()
                 .await
             {
-                Ok(r) if r.status().is_success() => match r.json::<OsvVulnDetail>().await {
-                    Ok(detail) => Some((vuln_id, detail)),
-                    Err(err) => {
-                        warn!(vuln_id = %vuln_id, error = %err, "failed to decode OSV vuln detail");
-                        None
+                Ok(r) if r.status().is_success() => {
+                    match super::read_bounded_bytes(r, 1024 * 1024).await {
+                        Ok(bytes) => match serde_json::from_slice::<OsvVulnDetail>(&bytes) {
+                            Ok(detail) => Some((vuln_id, detail)),
+                            Err(err) => {
+                                warn!(vuln_id = %vuln_id, error = %err, "failed to decode OSV vuln detail");
+                                None
+                            }
+                        },
+                        Err(err) => {
+                            warn!(vuln_id = %vuln_id, error = %err, "OSV vuln detail exceeded size cap");
+                            None
+                        }
                     }
-                },
+                }
                 Ok(r) => {
                     warn!(vuln_id = %vuln_id, status = %r.status(), "failed to hydrate OSV vuln");
                     None

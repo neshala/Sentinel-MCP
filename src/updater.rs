@@ -12,6 +12,37 @@ const REPO: &str = "neshala/sentinel-monitor";
 const LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/neshala/sentinel-monitor/releases/latest";
 const MAX_ARCHIVE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_SUMS_BYTES: usize = 64 * 1024;
+const MAX_SIG_BYTES: usize = 1024;
+
+/// Compile-time pinned Ed25519 public key (32 bytes hex) used to cryptographically verify
+/// `SHA256SUMS.txt.sig` before any opt-in self-update archive is trusted.
+pub const RELEASE_SIGNING_PUBLIC_KEY_HEX: &str =
+    "64d203a7836d2c4352a6471506225ba4b0c2b4989ac95255006ffafafe1ca507";
+
+/// Verify a detached hex-encoded Ed25519 signature over `message` using a hex-encoded 32-byte
+/// Ed25519 public key.
+pub fn verify_ed25519_signature(
+    message: &[u8],
+    sig_hex: &str,
+    pub_key_hex: &str,
+) -> Result<(), String> {
+    let pub_bytes = hex::decode(pub_key_hex.trim())
+        .map_err(|e| format!("invalid pinned Ed25519 public key hex: {e}"))?;
+    if pub_bytes.len() != 32 {
+        return Err("pinned Ed25519 public key must be 32 bytes".to_string());
+    }
+    let sig_bytes =
+        hex::decode(sig_hex.trim()).map_err(|e| format!("invalid release signature hex: {e}"))?;
+    if sig_bytes.len() != 64 {
+        return Err("release Ed25519 signature must be 64 bytes".to_string());
+    }
+    let peer_key =
+        aws_lc_rs::signature::UnparsedPublicKey::new(&aws_lc_rs::signature::ED25519, pub_bytes);
+    peer_key
+        .verify(message, &sig_bytes)
+        .map_err(|_| "Ed25519 signature verification failed for SHA256SUMS.txt".to_string())
+}
 
 #[derive(Deserialize)]
 struct GithubRelease {
@@ -199,6 +230,7 @@ async fn check_and_apply_update(
     let archive_name = format!("sentinel-monitor-{target}.tar.gz");
     let base = format!("https://github.com/{REPO}/releases/download/{tag}");
     let sums_url = format!("{base}/SHA256SUMS.txt");
+    let sig_url = format!("{base}/SHA256SUMS.txt.sig");
     let archive_url = format!("{base}/{archive_name}");
 
     let sums_resp = client
@@ -212,11 +244,27 @@ async fn check_and_apply_update(
             sums_resp.status().as_u16()
         ));
     }
-    let sums_text = sums_resp
-        .text()
+    let sums_bytes = crate::security::read_bounded_bytes(sums_resp, MAX_SUMS_BYTES).await?;
+
+    let sig_resp = client
+        .get(&sig_url)
+        .send()
         .await
-        .map_err(|e| format!("failed to read SHA256SUMS.txt: {e}"))?;
-    let expected_sha = extract_expected_sha256(&sums_text, &archive_name)
+        .map_err(|e| e.without_url().to_string())?;
+    if !sig_resp.status().is_success() {
+        return Err(format!(
+            "SHA256SUMS.txt.sig missing or rejected (HTTP {}); refusing unsigned update",
+            sig_resp.status().as_u16()
+        ));
+    }
+    let sig_bytes = crate::security::read_bounded_bytes(sig_resp, MAX_SIG_BYTES).await?;
+    let sig_hex = std::str::from_utf8(&sig_bytes)
+        .map_err(|_| "SHA256SUMS.txt.sig is not valid UTF-8".to_string())?;
+    verify_ed25519_signature(&sums_bytes, sig_hex, RELEASE_SIGNING_PUBLIC_KEY_HEX)?;
+
+    let sums_text = std::str::from_utf8(&sums_bytes)
+        .map_err(|_| "SHA256SUMS.txt is not valid UTF-8".to_string())?;
+    let expected_sha = extract_expected_sha256(sums_text, &archive_name)
         .ok_or_else(|| format!("checksum entry for {archive_name} missing in SHA256SUMS.txt"))?;
 
     let mut arch_resp = client
@@ -383,5 +431,22 @@ mod tests {
             Some(hash)
         );
         assert_eq!(extract_expected_sha256(&sums, "other.tar.gz"), None);
+    }
+
+    #[test]
+    fn verifies_ed25519_release_signature_and_rejects_tampering() {
+        use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&aws_lc_rs::rand::SystemRandom::new()).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pub_hex = hex::encode(kp.public_key().as_ref());
+
+        let msg = b"deadbeef  sentinel-monitor-x86_64-unknown-linux-musl.tar.gz\n";
+        let sig_hex = hex::encode(kp.sign(msg).as_ref());
+
+        assert!(verify_ed25519_signature(msg, &sig_hex, &pub_hex).is_ok());
+        assert!(verify_ed25519_signature(b"tampered\n", &sig_hex, &pub_hex).is_err());
+        assert!(verify_ed25519_signature(msg, &"00".repeat(64), &pub_hex).is_err());
+        assert_eq!(RELEASE_SIGNING_PUBLIC_KEY_HEX.len(), 64);
     }
 }

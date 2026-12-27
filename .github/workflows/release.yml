@@ -142,6 +142,25 @@ jobs:
             } >> ../release-notes.md
           fi
 
+      - name: Sign SHA256SUMS.txt with Ed25519
+        if: startsWith(github.ref, 'refs/tags/v')
+        working-directory: release-assets
+        env:
+          RELEASE_SIGNING_PRIVATE_KEY: ${{ secrets.RELEASE_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [ -z "$RELEASE_SIGNING_PRIVATE_KEY" ]; then
+            echo "ERROR: RELEASE_SIGNING_PRIVATE_KEY secret is not configured" >&2
+            exit 1
+          fi
+          KEY_FILE="$(mktemp)"
+          trap 'rm -f "$KEY_FILE"' EXIT
+          chmod 600 "$KEY_FILE"
+          printf '%s\n' "$RELEASE_SIGNING_PRIVATE_KEY" > "$KEY_FILE"
+          openssl pkeyutl -sign -inkey "$KEY_FILE" -rawin -in SHA256SUMS.txt \
+            | od -An -tx1 | tr -d ' \n' > SHA256SUMS.txt.sig
+          printf '\n' >> SHA256SUMS.txt.sig
+          wc -c SHA256SUMS.txt.sig
+
       - name: Upload complete release bundle artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -158,3 +177,4 @@ jobs:
           files: |
             release-assets/sentinel-monitor-*.tar.gz
             release-assets/SHA256SUMS.txt
+            release-assets/SHA256SUMS.txt.sig

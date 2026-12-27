@@ -42,10 +42,16 @@ pub async fn fetch_kev_set(client: &Client, url: &str) -> HashSet<String> {
         }
     };
 
-    match resp.text().await {
-        Ok(body) => parse_kev_feed(&body),
+    match super::read_bounded_bytes(resp, 16 * 1024 * 1024).await {
+        Ok(bytes) => match std::str::from_utf8(&bytes) {
+            Ok(body) => parse_kev_feed(body),
+            Err(_) => {
+                warn!("CISA KEV response was not valid UTF-8");
+                HashSet::new()
+            }
+        },
         Err(err) => {
-            warn!(error = %err, "failed to read CISA KEV response body");
+            warn!(error = %err, "failed to read bounded CISA KEV response body");
             HashSet::new()
         }
     }
@@ -59,7 +65,7 @@ pub fn parse_kev_feed(json_text: &str) -> HashSet<String> {
     feed.vulnerabilities
         .into_iter()
         .map(|v| v.cve_id.trim().to_ascii_uppercase())
-        .filter(|id| !id.is_empty())
+        .filter(|id| super::is_safe_advisory_id(id))
         .collect()
 }
 

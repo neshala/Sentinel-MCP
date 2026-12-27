@@ -245,7 +245,7 @@ if SSH_CONFIG:
 
 ALLOWED_EXACT = {"/", "/report", "/api/v1/nodes", "/api/v1/alerts", "/api/v1/history", "/api/v1/export", "/healthz"}
 ALLOWED_PREFIXES = ("/report/node/", "/api/v1/nodes/")
-ALLOWED_ACTIONS = {"all-start", "all-stop", "restart", "start", "stop", "hub-status", "onboard", "upgrade"}
+ALLOWED_ACTIONS = {"all-start", "all-stop", "restart", "start", "stop", "hub-status", "onboard", "upgrade", "rescan"}
 HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 ALLOWED_HOST_RE = re.compile(r"^[a-z0-9.-]+(?::[0-9]{1,5})?$")
 EXTRA_HOSTS = [
@@ -698,7 +698,7 @@ class LoopbackProxy(http.server.BaseHTTPRequestHandler):
                 self._send_json(400, {"ok": False, "output": "Invalid SSH host alias for onboard."})
                 return
             cmd.append(host)
-        elif action in {"start", "stop", "restart", "upgrade"}:
+        elif action in {"start", "stop", "restart", "upgrade", "rescan"}:
             if host:
                 if host not in FLEET_HOSTS and host != HUB_SSH:
                     self._send_json(400, {"ok": False, "output": f"Unknown fleet host '{host}'."})
@@ -846,6 +846,18 @@ remote_agent_action() {
                     mkdir -p \"\$HOME/.local/share/sentinel-monitor\"
                     nohup \"\$HOME/.local/bin/sentinel-monitor\" --config \"\$HOME/.config/sentinel-monitor/config.toml\" run </dev/null >> \"\$HOME/.local/share/sentinel-monitor/sentinel.log\" 2>&1 &
                 fi
+                ;;
+            rescan)
+                \"\$HOME/.local/bin/sentinel-monitor\" --config \"\$HOME/.config/sentinel-monitor/config.toml\" scan >/dev/null
+                if [ \"\$has_sd\" -eq 1 ]; then
+                    systemctl --user restart sentinel-monitor
+                else
+                    stop_bg
+                    sleep 1
+                    mkdir -p \"\$HOME/.local/share/sentinel-monitor\"
+                    nohup \"\$HOME/.local/bin/sentinel-monitor\" --config \"\$HOME/.config/sentinel-monitor/config.toml\" run </dev/null >> \"\$HOME/.local/share/sentinel-monitor/sentinel.log\" 2>&1 &
+                fi
+                sleep 2
                 ;;
             upgrade)
                 SENTINEL_VERSION='${ref}' curl -fsSL \"https://raw.githubusercontent.com/neshala/sentinel-monitor/${ref}/scripts/install.sh\" | SENTINEL_VERSION='${ref}' sh >/dev/null
@@ -1009,7 +1021,7 @@ case "$cmd" in
         done < <(resolve_targets "$@")
         cmd_hub_action stop
         ;;
-    start|stop|restart)
+    start|stop|restart|rescan)
         while IFS= read -r host; do
             remote_agent_action "$host" "$cmd"
         done < <(resolve_targets "$@")

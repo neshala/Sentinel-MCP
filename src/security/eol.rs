@@ -198,23 +198,31 @@ pub async fn check_eol_targets(
                 .send()
                 .await
             {
-                Ok(resp) if resp.status().is_success() => match resp.json::<Vec<EolCycle>>().await {
-                    Ok(cycles) => Some((
-                        idx,
-                        evaluate_cycles(
-                            &target.product,
-                            &target.installed_version,
-                            &cycles,
-                            warn_days as i64,
-                            today,
-                            checked_at,
-                        ),
-                    )),
-                    Err(err) => {
-                        warn!(product = %target.product, error = %err, "failed to decode endoflife.date response");
-                        None
+                Ok(resp) if resp.status().is_success() => {
+                    match super::read_bounded_bytes(resp, 2 * 1024 * 1024).await {
+                        Ok(bytes) => match serde_json::from_slice::<Vec<EolCycle>>(&bytes) {
+                            Ok(cycles) => Some((
+                                idx,
+                                evaluate_cycles(
+                                    &target.product,
+                                    &target.installed_version,
+                                    &cycles,
+                                    warn_days as i64,
+                                    today,
+                                    checked_at,
+                                ),
+                            )),
+                            Err(err) => {
+                                warn!(product = %target.product, error = %err, "failed to decode endoflife.date response");
+                                None
+                            }
+                        },
+                        Err(err) => {
+                            warn!(product = %target.product, error = %err, "endoflife.date response exceeded size cap");
+                            None
+                        }
                     }
-                },
+                }
                 Ok(resp) => {
                     warn!(product = %target.product, status = %resp.status(), "endoflife.date returned non-200");
                     None

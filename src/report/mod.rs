@@ -1049,6 +1049,15 @@ code {{
 
 pub fn advisory_reference_url(id: &str) -> Option<String> {
     let trimmed = id.trim();
+    if trimmed.len() < 3
+        || trimmed.len() > 64
+        || trimmed.contains("..")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return None;
+    }
     if trimmed.starts_with("CVE-") {
         Some(format!("https://nvd.nist.gov/vuln/detail/{trimmed}"))
     } else if trimmed.starts_with("GHSA-") {

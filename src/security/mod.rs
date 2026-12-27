@@ -20,6 +20,82 @@ use crate::models::{CveFinding, EolCheckResult};
 use crate::storage::Storage;
 
 const MIN_ON_DEMAND_SCAN_INTERVAL_SECS: u64 = 60;
+const MAX_FEED_FINDINGS: usize = 5_000;
+
+/// Stream an HTTP response body with a strict upper bound in bytes so a compromised or
+/// misbehaving upstream vulnerability feed cannot trigger unbounded memory allocation (OOM).
+pub(crate) async fn read_bounded_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(cl) = resp.content_length() {
+        if cl > max_bytes as u64 {
+            return Err(format!(
+                "upstream response Content-Length ({cl} B) exceeds limit ({max_bytes} B)"
+            ));
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| e.without_url().to_string())?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "upstream response body exceeded size cap ({max_bytes} B)"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+/// Strip ASCII/Unicode control characters (including ANSI terminal escape sequences) and cap
+/// character length on untrusted text coming from external CVE / EOL feeds.
+pub(crate) fn sanitize_feed_text(raw: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_chars));
+    let mut chars = raw.chars().peekable();
+    let mut count = 0usize;
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            // Skip CSI ANSI escape sequences like `\x1b[31m`.
+            if chars.peek() == Some(&'[') {
+                let _ = chars.next();
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        let mapped = if ch == '\n' || ch == '\r' || ch == '\t' {
+            ' '
+        } else if ch.is_control() {
+            continue;
+        } else {
+            ch
+        };
+        if count >= max_chars {
+            break;
+        }
+        out.push(mapped);
+        count += 1;
+    }
+    out.trim().to_string()
+}
+
+/// Validate that an advisory/CVE identifier contains only safe path/link characters (no slashes,
+/// whitespace, or traversal sequences).
+pub(crate) fn is_safe_advisory_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    (3..=64).contains(&trimmed.len())
+        && !trimmed.contains("..")
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
 
 #[derive(Debug, Error)]
 pub enum SecurityScanError {
@@ -198,6 +274,23 @@ impl SecurityScanner {
         findings.extend(nvd_findings);
         findings.extend(dnf_findings);
         findings.extend(apt_findings);
+
+        // Sanitize untrusted external feed fields and enforce a hard cap before persisting.
+        findings.retain(|f| is_safe_advisory_id(&f.cve_id));
+        findings.truncate(MAX_FEED_FINDINGS);
+        for f in &mut findings {
+            f.cve_id = f.cve_id.trim().to_string();
+            f.package_name = sanitize_feed_text(&f.package_name, 128);
+            f.package_version = sanitize_feed_text(&f.package_version, 64);
+            f.ecosystem = sanitize_feed_text(&f.ecosystem, 64);
+            f.summary = sanitize_feed_text(&f.summary, 600);
+        }
+        let mut eol_results = eol_results;
+        for e in &mut eol_results {
+            e.product = sanitize_feed_text(&e.product, 64);
+            e.installed_version = sanitize_feed_text(&e.installed_version, 64);
+            e.summary = sanitize_feed_text(&e.summary, 400);
+        }
 
         // Persist CVE and EOL caches off the Tokio worker pool.
         let storage_for_db = self.storage.clone();

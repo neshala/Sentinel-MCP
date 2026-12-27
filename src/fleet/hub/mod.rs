@@ -1087,9 +1087,10 @@ async fn handle_list_history(State(state): State<ReadState>, uri: Uri) -> Json<s
     }))
 }
 
-fn parse_export_query(uri: &Uri) -> (String, Option<Vec<String>>) {
+fn parse_export_query(uri: &Uri) -> (String, Option<Vec<String>>, Option<String>) {
     let mut format = "html".to_string();
     let mut hosts: Option<Vec<String>> = None;
+    let mut theme: Option<String> = None;
     if let Some(q) = uri.query() {
         for pair in q.split('&') {
             if let Some((k, v)) = pair.split_once('=') {
@@ -1097,6 +1098,11 @@ fn parse_export_query(uri: &Uri) -> (String, Option<Vec<String>>) {
                     let lower = v.to_ascii_lowercase();
                     if lower == "json" || lower == "html" {
                         format = lower;
+                    }
+                } else if k == "theme" {
+                    let lower = v.to_ascii_lowercase();
+                    if lower == "dark" || lower == "light" {
+                        theme = Some(lower);
                     }
                 } else if k == "hosts" && !v.is_empty() {
                     let parsed: Vec<String> = v
@@ -1116,11 +1122,11 @@ fn parse_export_query(uri: &Uri) -> (String, Option<Vec<String>>) {
             }
         }
     }
-    (format, hosts)
+    (format, hosts, theme)
 }
 
 async fn handle_fleet_export(State(state): State<ReadState>, uri: Uri) -> Response {
-    let (format, host_filter) = parse_export_query(&uri);
+    let (format, host_filter, theme) = parse_export_query(&uri);
     let storage = state.storage.clone();
     let stale_after = state.stale_after_secs;
     let stamp = Utc::now().format("%Y%m%d-%H%M%S").to_string();
@@ -1181,9 +1187,11 @@ async fn handle_fleet_export(State(state): State<ReadState>, uri: Uri) -> Respon
             .into_response();
     }
 
-    let html = tokio::task::spawn_blocking(move || render_fleet_export_html(&nodes, stale_after))
-        .await
-        .unwrap_or_default();
+    let html = tokio::task::spawn_blocking(move || {
+        render_fleet_export_html(&nodes, stale_after, theme.as_deref())
+    })
+    .await
+    .unwrap_or_default();
     let disposition =
         format!("attachment; filename=\"sentinel-fleet-report-{scope}-{stamp}.html\"");
     (
