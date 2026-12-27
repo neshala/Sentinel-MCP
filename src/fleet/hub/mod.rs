@@ -1,7 +1,7 @@
 mod events;
 mod html;
 
-pub use html::{render_fleet_html, render_fleet_node_html};
+pub use html::{render_fleet_export_html, render_fleet_html, render_fleet_node_html};
 
 use events::detect_fleet_events;
 use html::{FLEET_OVERVIEW_SCRIPT, NODE_REPORT_SCRIPT, THEME_INIT_SCRIPT};
@@ -45,7 +45,7 @@ use crate::models::{
     format_memory_pair, format_uptime, AlertCategory, AlertPayload, FleetAlertEvent,
     FleetNodeReport,
 };
-use crate::report::csp_sha256_source;
+use crate::report::{csp_sha256_source, SHARED_UI_JS};
 use crate::storage::Storage;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -536,6 +536,7 @@ pub fn build_hub_router_with_alerts(
         .route("/api/v1/nodes/{hostname}", get(handle_get_node))
         .route("/api/v1/alerts", get(handle_list_alerts))
         .route("/api/v1/history", get(handle_list_history))
+        .route("/api/v1/export", get(handle_fleet_export))
         .route("/report", get(handle_fleet_report))
         .route("/report/node/{hostname}", get(handle_fleet_node_report))
         .with_state(read_state)
@@ -546,8 +547,9 @@ pub fn build_hub_router_with_alerts(
         ));
 
     let csp = HeaderValue::from_str(&format!(
-        "default-src 'none'; style-src 'unsafe-inline'; script-src {} {} {}; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        "default-src 'none'; style-src 'unsafe-inline'; script-src {} {} {} {}; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
         csp_sha256_source(THEME_INIT_SCRIPT),
+        csp_sha256_source(SHARED_UI_JS),
         csp_sha256_source(FLEET_OVERVIEW_SCRIPT),
         csp_sha256_source(NODE_REPORT_SCRIPT),
     ))
@@ -705,7 +707,7 @@ fn fleet_event_to_pending_alert(ev: &FleetAlertEvent) -> PendingAlert {
         .map(|dt| dt.to_rfc3339())
         .unwrap_or_else(|| Utc::now().to_rfc3339());
     PendingAlert {
-        rule_key: format!("fleet:{}:{}", ev.category, ev.hostname),
+        rule_key: format!("fleet:{}:{}:{}", ev.category, ev.severity, ev.hostname),
         payload: AlertPayload {
             event_id: Uuid::new_v4().to_string(),
             timestamp: ts,
@@ -1085,6 +1087,122 @@ async fn handle_list_history(State(state): State<ReadState>, uri: Uri) -> Json<s
     }))
 }
 
+fn parse_export_query(uri: &Uri) -> (String, Option<Vec<String>>) {
+    let mut format = "html".to_string();
+    let mut hosts: Option<Vec<String>> = None;
+    if let Some(q) = uri.query() {
+        for pair in q.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "format" {
+                    let lower = v.to_ascii_lowercase();
+                    if lower == "json" || lower == "html" {
+                        format = lower;
+                    }
+                } else if k == "hosts" && !v.is_empty() {
+                    let parsed: Vec<String> = v
+                        .split(',')
+                        .map(|s| s.replace("%2C", ",").replace("%2c", ","))
+                        .flat_map(|s| {
+                            s.split(',')
+                                .map(|p| p.trim().to_string())
+                                .collect::<Vec<_>>()
+                        })
+                        .filter(|s| !s.is_empty() && is_valid_hostname(s))
+                        .collect();
+                    if !parsed.is_empty() {
+                        hosts = Some(parsed);
+                    }
+                }
+            }
+        }
+    }
+    (format, hosts)
+}
+
+async fn handle_fleet_export(State(state): State<ReadState>, uri: Uri) -> Response {
+    let (format, host_filter) = parse_export_query(&uri);
+    let storage = state.storage.clone();
+    let stale_after = state.stale_after_secs;
+    let stamp = Utc::now().format("%Y%m%d-%H%M%S").to_string();
+    let scope = if host_filter.is_some() {
+        "selected"
+    } else {
+        "all"
+    };
+
+    let nodes = tokio::task::spawn_blocking(move || {
+        let mut all = storage.list_fleet_nodes().unwrap_or_default();
+        if let Some(ref allowed) = host_filter {
+            let set: std::collections::HashSet<&str> = allowed.iter().map(String::as_str).collect();
+            all.retain(|n| set.contains(n.hostname.as_str()));
+        }
+        all
+    })
+    .await
+    .unwrap_or_default();
+
+    if format == "json" {
+        let now = Utc::now().timestamp();
+        let online = nodes
+            .iter()
+            .filter(|n| now.saturating_sub(n.reported_at) <= stale_after)
+            .count();
+        let body = serde_json::to_string_pretty(&json!({
+            "generated_at": Utc::now().to_rfc3339(),
+            "hub_version": env!("CARGO_PKG_VERSION"),
+            "scope": scope,
+            "node_count": nodes.len(),
+            "online_count": online,
+            "summary": {
+                "critical_cves": nodes.iter().map(|n| n.critical_cves).sum::<usize>(),
+                "high_cves": nodes.iter().map(|n| n.high_cves).sum::<usize>(),
+                "kev_cves": nodes.iter().map(|n| n.kev_cves).sum::<usize>(),
+                "eol_issues": nodes.iter().map(|n| n.eol_issues).sum::<usize>(),
+            },
+            "nodes": nodes,
+        }))
+        .unwrap_or_else(|_| "{}".to_string());
+        let disposition =
+            format!("attachment; filename=\"sentinel-fleet-report-{scope}-{stamp}.json\"");
+        return (
+            [
+                (
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json; charset=utf-8"),
+                ),
+                (
+                    header::CONTENT_DISPOSITION,
+                    HeaderValue::from_str(&disposition)
+                        .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
+                ),
+            ],
+            body,
+        )
+            .into_response();
+    }
+
+    let html = tokio::task::spawn_blocking(move || render_fleet_export_html(&nodes, stale_after))
+        .await
+        .unwrap_or_default();
+    let disposition =
+        format!("attachment; filename=\"sentinel-fleet-report-{scope}-{stamp}.html\"");
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            ),
+            (
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_str(&disposition)
+                    .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
+            ),
+        ],
+        html,
+    )
+        .into_response()
+}
+
 async fn handle_fleet_report(State(state): State<ReadState>) -> Html<String> {
     let storage = state.storage.clone();
     let stale_after = state.stale_after_secs;
@@ -1445,6 +1563,39 @@ mod tests {
             cve_pos < eol_pos,
             "Security Findings & CVEs section must appear above OS & Runtime EOL"
         );
+
+        // 3b2. Full Fleet export (JSON & HTML, all and filtered hosts)
+        let export_json_resp = client
+            .get(format!(
+                "http://{addr}/api/v1/export?format=json&hosts=web-node-01"
+            ))
+            .bearer_auth("hub-read-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(export_json_resp.status(), StatusCode::OK);
+        assert!(export_json_resp
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("sentinel-fleet-report-selected-"));
+        let export_json: serde_json::Value = export_json_resp.json().await.unwrap();
+        assert_eq!(export_json["node_count"], 1);
+        assert_eq!(export_json["nodes"][0]["hostname"], "web-node-01");
+
+        let export_html_resp = client
+            .get(format!("http://{addr}/api/v1/export?format=html"))
+            .bearer_auth("hub-read-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(export_html_resp.status(), StatusCode::OK);
+        let export_html = export_html_resp.text().await.unwrap();
+        assert!(export_html.contains("Sentinel-Monitor Full Fleet Report"));
+        assert!(export_html.contains("CVE-2024-38474"));
+        assert!(export_html.contains("php 8.1 is EOL"));
 
         // 3c. Reject invalid hostname and out-of-window replay/future timestamps
         let mut future_report = report.clone();

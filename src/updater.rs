@@ -328,8 +328,8 @@ fn install_verified_archive(
             ));
         }
 
-        // Atomic swap inside same directory.
-        let staged_bin = exe_dir.join(format!(".sentinel-monitor.new.{pid}"));
+        // Atomic swap inside same directory using randomized staging name.
+        let staged_bin = exe_dir.join(format!(".sentinel-monitor.new.{pid}.{nonce}"));
         std::fs::rename(&extracted, &staged_bin)
             .map_err(|e| format!("stage rename failed: {e}"))?;
         if let Err(err) = std::fs::rename(&staged_bin, exe_path) {

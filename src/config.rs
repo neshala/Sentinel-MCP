@@ -426,7 +426,7 @@ impl Default for ServerConfig {
             sqlite_path: PathBuf::from("./sentinel.db"),
             retention_days: 7,
             top_processes_count: 10,
-            auto_update: true,
+            auto_update: false,
             auto_update_interval_hours: 6,
         }
     }

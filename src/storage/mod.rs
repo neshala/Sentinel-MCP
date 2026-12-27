@@ -1116,8 +1116,7 @@ impl Storage {
                     COALESCE(CAST(json_extract(payload_json, '$.critical_cves') AS INTEGER), 0),
                     COALESCE(CAST(json_extract(payload_json, '$.high_cves') AS INTEGER), 0),
                     COALESCE(CAST(json_extract(payload_json, '$.kev_cves') AS INTEGER), 0),
-                    COALESCE(CAST(json_extract(payload_json, '$.eol_issues') AS INTEGER), 0),
-                    COALESCE(CAST(json_extract(payload_json, '$.security_scan_completed') AS INTEGER), 1)
+                    COALESCE(CAST(json_extract(payload_json, '$.eol_issues') AS INTEGER), 0)
                 FROM fleet_nodes
                 ORDER BY hostname ASC
                 "#,

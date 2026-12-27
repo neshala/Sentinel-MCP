@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use chrono::Utc;
 
 use crate::models::{format_memory_pair, format_uptime, EolStatus, FleetNodeReport};
-use crate::report::{advisory_reference_url, escape_html};
+use crate::report::{advisory_reference_url, escape_html, SHARED_UI_JS};
 
 /// Minimal inline script placed immediately after `<meta name="color-scheme">` to apply any
 /// stored user theme override before first paint (zero FOUC, pinned by SHA-256 CSP).
@@ -20,94 +20,11 @@ const SHIELD_FAVICON_DATA_URI: &str = "data:image/svg+xml,%3Csvg xmlns='http://w
 pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
 (() => {
   const REFRESH_MS = 30000;
-  const THEME_KEY = 'color-scheme';
-  const metaScheme = document.querySelector('meta[name="color-scheme"]');
-  const themeToggleBtn = document.getElementById('theme-toggle-btn');
-
-  function getStoredTheme() {
-    try {
-      const v = window.localStorage.getItem(THEME_KEY);
-      return v === 'light' || v === 'dark' ? v : null;
-    } catch (_e) {
-      return null;
-    }
-  }
-
-  function isEffectiveDark() {
-    const stored = getStoredTheme();
-    if (stored === 'dark') return true;
-    if (stored === 'light') return false;
-    return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
-  }
-
-  function renderThemeIcon(dark) {
-    if (!themeToggleBtn) return;
-    themeToggleBtn.title = dark ? 'Switch to light theme' : 'Switch to dark theme';
-    themeToggleBtn.setAttribute('aria-label', dark ? 'Switch to light theme' : 'Switch to dark theme');
-    themeToggleBtn.setAttribute('aria-pressed', String(dark));
-    const ns = 'http://www.w3.org/2000/svg';
-    const svg = document.createElementNS(ns, 'svg');
-    svg.setAttribute('viewBox', '0 0 24 24');
-    svg.setAttribute('width', '15');
-    svg.setAttribute('height', '15');
-    svg.setAttribute('fill', 'none');
-    svg.setAttribute('stroke', 'currentColor');
-    svg.setAttribute('stroke-width', '2');
-    svg.setAttribute('stroke-linecap', 'round');
-    svg.setAttribute('stroke-linejoin', 'round');
-    svg.setAttribute('aria-hidden', 'true');
-    if (dark) {
-      const c = document.createElementNS(ns, 'circle');
-      c.setAttribute('cx', '12'); c.setAttribute('cy', '12'); c.setAttribute('r', '4');
-      svg.appendChild(c);
-      for (const [x1, y1, x2, y2] of [[12,2,12,4],[12,20,12,22],[4.93,4.93,6.34,6.34],[17.66,17.66,19.07,19.07],[2,12,4,12],[20,12,22,12],[6.34,17.66,4.93,19.07],[19.07,6.34,17.66,4.93]]) {
-        const l = document.createElementNS(ns, 'line');
-        l.setAttribute('x1', String(x1)); l.setAttribute('y1', String(y1));
-        l.setAttribute('x2', String(x2)); l.setAttribute('y2', String(y2));
-        svg.appendChild(l);
-      }
-    } else {
-      const p = document.createElementNS(ns, 'path');
-      p.setAttribute('d', 'M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z');
-      svg.appendChild(p);
-    }
-    themeToggleBtn.replaceChildren(svg);
-  }
-
-  function applyTheme(mode, persist) {
-    if (metaScheme) {
-      metaScheme.content = mode === 'light' || mode === 'dark' ? mode : 'light dark';
-    }
-    if (persist) {
-      try {
-        if (mode === 'light' || mode === 'dark') window.localStorage.setItem(THEME_KEY, mode);
-        else window.localStorage.removeItem(THEME_KEY);
-      } catch (_e) {}
-    }
-    renderThemeIcon(isEffectiveDark());
-  }
-
-  applyTheme(getStoredTheme(), false);
-  if (themeToggleBtn) {
-    themeToggleBtn.addEventListener('click', () => {
-      applyTheme(isEffectiveDark() ? 'light' : 'dark', true);
-    });
-  }
-  window.addEventListener('storage', (ev) => {
-    if (ev.key === THEME_KEY) applyTheme(getStoredTheme(), false);
-  });
-
   function localizeTimeElements() {
-    for (const el of document.querySelectorAll('time[data-iso]')) {
-      const iso = el.getAttribute('data-iso');
-      if (!iso) continue;
-      const d = new Date(iso);
-      if (Number.isNaN(d.getTime())) continue;
-      el.textContent = el.dataset.format === 'time' ? d.toLocaleTimeString() : d.toLocaleString();
-      el.title = iso;
+    if (typeof window.__sentinelLocalizeTime === 'function') {
+      window.__sentinelLocalizeTime();
     }
   }
-  localizeTimeElements();
 
   const input = document.getElementById('fleet-search');
   const tbody = document.querySelector('#fleet-table tbody');
@@ -116,11 +33,81 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
   const liveControls = document.getElementById('fleet-live-controls');
   const refreshBtn = document.getElementById('fleet-refresh-now');
   const toggleBtn = document.getElementById('fleet-autorefresh-toggle');
+  const exportHtmlBtn = document.getElementById('fleet-export-html');
+  const exportJsonBtn = document.getElementById('fleet-export-json');
+  const selectAllCb = document.getElementById('fleet-select-all');
   const tableRegion = document.getElementById('fleet-table-region');
   const loadingEl = document.getElementById('fleet-loading');
   const errorBanner = document.getElementById('fleet-error-banner');
   const errorText = document.getElementById('fleet-error-text');
   const errorRetryBtn = document.getElementById('fleet-error-retry');
+
+  const selectedHosts = new Set();
+
+  function updateExportButtons() {
+    const count = selectedHosts.size;
+    if (exportHtmlBtn) {
+      exportHtmlBtn.textContent = count > 0 ? `Export HTML (${count})` : 'Export HTML';
+      exportHtmlBtn.title = count > 0
+        ? `Download full HTML report for ${count} selected server(s)`
+        : 'Download full HTML report for all servers';
+    }
+    if (exportJsonBtn) {
+      exportJsonBtn.textContent = count > 0 ? `Export JSON (${count})` : 'Export JSON';
+      exportJsonBtn.title = count > 0
+        ? `Download full JSON report for ${count} selected server(s)`
+        : 'Download full JSON report for all servers';
+    }
+    if (selectAllCb) {
+      const visibleCbs = Array.from(document.querySelectorAll('#fleet-table tbody tr[data-hostname]:not([hidden]) .row-sel-cb'));
+      const checkedCount = visibleCbs.filter((cb) => cb.checked).length;
+      selectAllCb.checked = visibleCbs.length > 0 && checkedCount === visibleCbs.length;
+      selectAllCb.indeterminate = checkedCount > 0 && checkedCount < visibleCbs.length;
+    }
+  }
+
+  function triggerFleetExport(fmt) {
+    const hosts = Array.from(selectedHosts).sort();
+    const params = new URLSearchParams({ format: fmt });
+    if (hosts.length > 0) params.set('hosts', hosts.join(','));
+    const a = document.createElement('a');
+    a.href = `/api/v1/export?${params.toString()}`;
+    a.download = '';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+
+  if (exportHtmlBtn) exportHtmlBtn.addEventListener('click', () => triggerFleetExport('html'));
+  if (exportJsonBtn) exportJsonBtn.addEventListener('click', () => triggerFleetExport('json'));
+  if (selectAllCb) {
+    selectAllCb.addEventListener('change', () => {
+      const checked = selectAllCb.checked;
+      for (const tr of document.querySelectorAll('#fleet-table tbody tr[data-hostname]:not([hidden])')) {
+        const host = tr.dataset.hostname || '';
+        const cb = tr.querySelector('.row-sel-cb');
+        if (cb) cb.checked = checked;
+        if (host) {
+          if (checked) selectedHosts.add(host);
+          else selectedHosts.delete(host);
+        }
+      }
+      updateExportButtons();
+    });
+  }
+  if (tbody) {
+    tbody.addEventListener('change', (ev) => {
+      const cb = ev.target.closest('.row-sel-cb');
+      if (!cb) return;
+      const tr = cb.closest('tr[data-hostname]');
+      const host = tr ? (tr.dataset.hostname || '') : '';
+      if (host) {
+        if (cb.checked) selectedHosts.add(host);
+        else selectedHosts.delete(host);
+      }
+      updateExportButtons();
+    });
+  }
 
   let filterTimer = null;
   let pollTimer = null;
@@ -1091,7 +1078,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
         { section: 'server', key: 'tags', label: 'Tags (comma separated)', type: 'tags', def: 'prod' },
         { section: 'server', key: 'poll_interval_secs', label: 'Poll interval (s)', type: 'number', def: '30' },
         { section: 'server', key: 'retention_days', label: 'Retention (days)', type: 'number', def: '7' },
-        { section: 'server', key: 'auto_update', label: 'Enable automatic self-updates', type: 'bool', def: 'true' },
+        { section: 'server', key: 'auto_update', label: 'Enable automatic self-updates', type: 'bool', def: 'false' },
         { section: 'server', key: 'auto_update_interval_hours', label: 'Update check interval (h)', type: 'number', def: '6' },
       ],
     },
@@ -1148,7 +1135,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
         { section: 'fleet', key: 'hub_bind_address', label: 'Hub bind address (LAN IP:port)', type: 'text', def: '127.0.0.1:8790' },
         { section: 'fleet', key: 'stale_after_secs', label: 'Mark node stale after (s)', type: 'number', def: '300' },
         { section: 'server', key: 'sqlite_path', label: 'Hub SQLite DB path', type: 'text', def: '/tmp/sentinel-monitor-hub/fleet-hub.db' },
-        { section: 'server', key: 'auto_update', label: 'Enable automatic self-updates', type: 'bool', def: 'true' },
+        { section: 'server', key: 'auto_update', label: 'Enable automatic self-updates', type: 'bool', def: 'false' },
         { section: 'server', key: 'auto_update_interval_hours', label: 'Update check interval (h)', type: 'number', def: '6' },
       ],
     },
@@ -1170,6 +1157,26 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       ],
     },
   ];
+
+  function decodeTomlString(raw) {
+    const trimmed = String(raw || '').trim();
+    if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+      try {
+        return JSON.parse(trimmed);
+      } catch (_e) {
+        return trimmed.slice(1, -1);
+      }
+    }
+    if (trimmed.startsWith("'") && trimmed.endsWith("'")) {
+      return trimmed.slice(1, -1);
+    }
+    return trimmed;
+  }
+
+  function parseNonNegInt(raw, fallback) {
+    const n = Number(raw);
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
+  }
 
   function parseWebhooksFromToml(toml) {
     const lines = String(toml || '').split(/\r?\n/);
@@ -1198,15 +1205,17 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       if (!m) continue;
       const k = m[1];
       let v = m[2].trim();
-      if (!v.startsWith('"')) v = v.split('#')[0].trim();
-      if (v.startsWith('"') && v.endsWith('"')) v = v.slice(1, -1);
+      if (!v.startsWith('"') && !v.startsWith("'")) v = v.split('#')[0].trim();
+      v = decodeTomlString(v);
       if (inHeaders) {
         if (k.toLowerCase() === 'authorization') cur.auth_header = v;
         else cur.extra_headers.push([k, v]);
       } else if (k === 'enabled') {
         cur.enabled = v.toLowerCase() === 'true';
-      } else if (k === 'timeout_secs' || k === 'cooldown_minutes') {
-        cur[k] = Number(v) || 10;
+      } else if (k === 'timeout_secs') {
+        cur.timeout_secs = Math.max(1, parseNonNegInt(v, 10));
+      } else if (k === 'cooldown_minutes') {
+        cur.cooldown_minutes = parseNonNegInt(v, 15);
       } else if (k in cur) {
         cur[k] = v;
       }
@@ -1241,8 +1250,8 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
         kept.push(`method = ${JSON.stringify(wh.method.toUpperCase())}`);
       }
       kept.push(`min_severity = ${JSON.stringify(wh.min_severity || 'warning')}`);
-      kept.push(`timeout_secs = ${Math.max(1, Number(wh.timeout_secs) || 10)}`);
-      kept.push(`cooldown_minutes = ${Math.max(0, Number(wh.cooldown_minutes) || 15)}`);
+      kept.push(`timeout_secs = ${Math.max(1, parseNonNegInt(wh.timeout_secs, 10))}`);
+      kept.push(`cooldown_minutes = ${parseNonNegInt(wh.cooldown_minutes, 15)}`);
       if (wh.hmac_secret && wh.hmac_secret.trim()) {
         kept.push(`hmac_secret = ${JSON.stringify(wh.hmac_secret.trim())}`);
       }
@@ -1563,8 +1572,8 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
         url: (get('url')?.value || '').trim(),
         method: (get('method')?.value || 'POST').toUpperCase(),
         min_severity: get('min_severity')?.value || 'warning',
-        cooldown_minutes: Number(get('cooldown_minutes')?.value || 15),
-        timeout_secs: Number(get('timeout_secs')?.value || 10),
+        cooldown_minutes: parseNonNegInt(get('cooldown_minutes')?.value, 15),
+        timeout_secs: Math.max(1, parseNonNegInt(get('timeout_secs')?.value, 10)),
         hmac_secret: (get('hmac_secret')?.value || '').trim(),
         auth_header: normalizeAuthHeader(get('auth_header')?.value),
         extra_headers: extraHeaders,
@@ -1993,7 +2002,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     if (!controlMeta) return;
     if (ctrlColHeader) ctrlColHeader.hidden = false;
     if (emptyRow && emptyRow.firstElementChild) {
-      emptyRow.firstElementChild.setAttribute('colspan', '10');
+      emptyRow.firstElementChild.setAttribute('colspan', '11');
     }
     for (const tr of dataRows()) {
       const host = tr.dataset.hostname || '';
@@ -2084,6 +2093,16 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     tr.dataset.eol = String(eol);
     tr.dataset.checks = String(dbf + epf);
     tr.dataset.version = n.sentinel_version || '';
+
+    const tdSel = document.createElement('td');
+    tdSel.className = 'sel-col';
+    const selCb = document.createElement('input');
+    selCb.type = 'checkbox';
+    selCb.className = 'row-sel-cb';
+    selCb.checked = selectedHosts.has(host);
+    selCb.setAttribute('aria-label', `Select ${host}`);
+    tdSel.appendChild(selCb);
+    tr.appendChild(tdSel);
 
     const tdStatus = document.createElement('td');
     tdStatus.className = 'status-col';
@@ -2603,105 +2622,16 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       const expanded = btn.getAttribute('aria-expanded') === 'true';
       body.hidden = expanded;
       btn.setAttribute('aria-expanded', String(!expanded));
-      btn.textContent = expanded ? 'Expand' : 'Collapse';
+      btn.title = expanded ? 'Expand section' : 'Collapse section';
     });
   }
 })();
 "#;
 
 /// Inline client-side script embedded in per-host Fleet detail reports (`/report/node/{hostname}`),
-/// combining Light/Dark/System theme switching with instant CVE search and severity filtering.
+/// combining instant CVE search, severity filtering, expandable summaries, and section chevrons.
 pub(super) const NODE_REPORT_SCRIPT: &str = r#"
 (() => {
-  const THEME_KEY = 'color-scheme';
-  const metaScheme = document.querySelector('meta[name="color-scheme"]');
-  const themeToggleBtn = document.getElementById('theme-toggle-btn');
-
-  function getStoredTheme() {
-    try {
-      const v = window.localStorage.getItem(THEME_KEY);
-      return v === 'light' || v === 'dark' ? v : null;
-    } catch (_e) {
-      return null;
-    }
-  }
-
-  function isEffectiveDark() {
-    const stored = getStoredTheme();
-    if (stored === 'dark') return true;
-    if (stored === 'light') return false;
-    return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
-  }
-
-  function renderThemeIcon(dark) {
-    if (!themeToggleBtn) return;
-    themeToggleBtn.title = dark ? 'Switch to light theme' : 'Switch to dark theme';
-    themeToggleBtn.setAttribute('aria-label', dark ? 'Switch to light theme' : 'Switch to dark theme');
-    themeToggleBtn.setAttribute('aria-pressed', String(dark));
-    const ns = 'http://www.w3.org/2000/svg';
-    const svg = document.createElementNS(ns, 'svg');
-    svg.setAttribute('viewBox', '0 0 24 24');
-    svg.setAttribute('width', '15');
-    svg.setAttribute('height', '15');
-    svg.setAttribute('fill', 'none');
-    svg.setAttribute('stroke', 'currentColor');
-    svg.setAttribute('stroke-width', '2');
-    svg.setAttribute('stroke-linecap', 'round');
-    svg.setAttribute('stroke-linejoin', 'round');
-    svg.setAttribute('aria-hidden', 'true');
-    if (dark) {
-      const c = document.createElementNS(ns, 'circle');
-      c.setAttribute('cx', '12'); c.setAttribute('cy', '12'); c.setAttribute('r', '4');
-      svg.appendChild(c);
-      for (const [x1, y1, x2, y2] of [[12,2,12,4],[12,20,12,22],[4.93,4.93,6.34,6.34],[17.66,17.66,19.07,19.07],[2,12,4,12],[20,12,22,12],[6.34,17.66,4.93,19.07],[19.07,6.34,17.66,4.93]]) {
-        const l = document.createElementNS(ns, 'line');
-        l.setAttribute('x1', String(x1)); l.setAttribute('y1', String(y1));
-        l.setAttribute('x2', String(x2)); l.setAttribute('y2', String(y2));
-        svg.appendChild(l);
-      }
-    } else {
-      const p = document.createElementNS(ns, 'path');
-      p.setAttribute('d', 'M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z');
-      svg.appendChild(p);
-    }
-    themeToggleBtn.replaceChildren(svg);
-  }
-
-  function applyTheme(mode, persist) {
-    if (metaScheme) {
-      metaScheme.content = mode === 'light' || mode === 'dark' ? mode : 'light dark';
-    }
-    if (persist) {
-      try {
-        if (mode === 'light' || mode === 'dark') window.localStorage.setItem(THEME_KEY, mode);
-        else window.localStorage.removeItem(THEME_KEY);
-      } catch (_e) {}
-    }
-    renderThemeIcon(isEffectiveDark());
-  }
-
-  applyTheme(getStoredTheme(), false);
-  if (themeToggleBtn) {
-    themeToggleBtn.addEventListener('click', () => {
-      applyTheme(isEffectiveDark() ? 'light' : 'dark', true);
-    });
-  }
-  window.addEventListener('storage', (ev) => {
-    if (ev.key === THEME_KEY) applyTheme(getStoredTheme(), false);
-  });
-
-  function localizeTimeElements() {
-    for (const el of document.querySelectorAll('time[data-iso]')) {
-      const iso = el.getAttribute('data-iso');
-      if (!iso) continue;
-      const d = new Date(iso);
-      if (Number.isNaN(d.getTime())) continue;
-      el.textContent = el.dataset.format === 'time' ? d.toLocaleTimeString() : d.toLocaleString();
-      el.title = iso;
-    }
-  }
-  localizeTimeElements();
-
   const input = document.getElementById('cve-search');
   const buttons = Array.from(document.querySelectorAll('.filter-btn'));
   const rows = Array.from(document.querySelectorAll('#cve-table tbody tr[data-sev]'));
@@ -2773,7 +2703,7 @@ pub(super) const NODE_REPORT_SCRIPT: &str = r#"
       const expanded = btn.getAttribute('aria-expanded') === 'true';
       body.hidden = expanded;
       btn.setAttribute('aria-expanded', String(!expanded));
-      btn.textContent = expanded ? 'Expand' : 'Collapse';
+      btn.title = expanded ? 'Expand section' : 'Collapse section';
     });
   }
 })();
@@ -2947,6 +2877,8 @@ tbody tr:hover {{ background: var(--surface-alt); }}
 .cve-grid {{ display: inline-grid; grid-template-columns: 3.15rem 3.45rem 3.95rem; align-items: center; gap: 0.25rem; font-variant-numeric: tabular-nums; }}
 .cve-slot {{ display: inline-flex; align-items: center; }}
 .cve-zero {{ color: var(--muted); }}
+.sel-col {{ inline-size: 28px; text-align: center; padding-inline: 0.35rem; }}
+.sel-col input[type="checkbox"] {{ cursor: pointer; accent-color: var(--accent); margin: 0; vertical-align: middle; }}
 .row-ctrl-group {{ display: inline-flex; align-items: center; gap: 0.22rem; }}
 .row-ctrl-btn {{ padding: 0.2rem 0.42rem; border: 1px solid light-dark(#cbd5e1, #334155); border-radius: 6px; background: transparent; color: light-dark(#64748b, #8b98ab); font-size: 0.74rem; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }}
 .row-ctrl-icon {{ inline-size: 26px; block-size: 26px; padding: 0; }}
@@ -3118,6 +3050,8 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
     <p id="fleet-filter-status" class="filter-status" role="status" aria-live="polite" aria-atomic="true">{total}/{total} servers</p>
   </div>
   <div id="fleet-live-controls" class="refresh-controls" hidden>
+    <button id="fleet-export-html" class="ctrl-btn" type="button" title="Download full HTML report for all servers">Export HTML</button>
+    <button id="fleet-export-json" class="ctrl-btn" type="button" title="Download full JSON report for all servers">Export JSON</button>
     <button id="fleet-refresh-now" class="ctrl-btn" type="button">Refresh</button>
     <button id="fleet-autorefresh-toggle" class="auto-btn" type="button" aria-pressed="true"><span class="auto-dot" aria-hidden="true"></span><span class="auto-label">Auto 30s</span></button>
   </div>
@@ -3125,7 +3059,7 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 <div id="fleet-table-region" tabindex="0" aria-label="Fleet servers table" class="table-wrapper">
 <table id="fleet-table">
 <caption class="sr-only">Monitored fleet servers with status, metrics, CVEs, EOL issues, and controls</caption>
-<thead><tr><th scope="col" class="status-col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="status" title="Sort by status">St<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="ascending"><button type="button" class="sort-btn" data-sort-key="hostname">Hostname<span class="sort-ind" aria-hidden="true">↑</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="tags">Tags<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="cpu">CPU · RAM · Disk<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="uptime">Uptime<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="cve">CRIT / HIGH / KEV<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="eol">EOL<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="checks">DB/EP<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="version">Ver<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th id="ctrl-col-header" scope="col" class="ctrl-col" hidden>Actions</th></tr></thead>
+<thead><tr><th scope="col" class="sel-col"><input id="fleet-select-all" type="checkbox" aria-label="Select all servers" title="Select all servers for export"></th><th scope="col" class="status-col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="status" title="Sort by status">St<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="ascending"><button type="button" class="sort-btn" data-sort-key="hostname">Hostname<span class="sort-ind" aria-hidden="true">↑</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="tags">Tags<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="cpu">CPU · RAM · Disk<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="uptime">Uptime<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="cve">CRIT / HIGH / KEV<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="eol">EOL<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="checks">DB/EP<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="version">Ver<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th id="ctrl-col-header" scope="col" class="ctrl-col" hidden>Actions</th></tr></thead>
 <tbody>
 "##,
         favicon = SHIELD_FAVICON_DATA_URI,
@@ -3210,7 +3144,7 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
         let status_num = if stale { 0 } else { 1 };
         let _ = writeln!(
             html,
-            "<tr data-status=\"{status_num}\" data-hostname=\"{host_attr}\" data-tags=\"{tags_attr}\" data-cpu=\"{cpu:.2}\" data-uptime=\"{uptime_secs}\" data-cve=\"{cve_score}\" data-eol=\"{eol}\" data-checks=\"{checks_score}\" data-version=\"{ver_attr}\"><td class=\"status-col\"><span class=\"status-dot-only {st_cls}\" title=\"{st_lbl}\" aria-label=\"{st_lbl}\" role=\"img\"></span></td><td class=\"host-cell\"><div class=\"host-cell-inner\"><a class=\"host-link\" href=\"/report/node/{host_href}\"><code>{host}</code></a></div></td><td class=\"muted-cell\">{tags}</td><td>{cpu:.1}% &middot; {ram} &middot; {disk:.1}%</td><td class=\"muted-cell\">{uptime}</td>{cve_cell}{eol_cell}{checks_cell}<td class=\"muted-cell\"><code>{ver}</code></td><td class=\"ctrl-col\" hidden></td></tr>",
+            "<tr data-status=\"{status_num}\" data-hostname=\"{host_attr}\" data-tags=\"{tags_attr}\" data-cpu=\"{cpu:.2}\" data-uptime=\"{uptime_secs}\" data-cve=\"{cve_score}\" data-eol=\"{eol}\" data-checks=\"{checks_score}\" data-version=\"{ver_attr}\"><td class=\"sel-col\"><input type=\"checkbox\" class=\"row-sel-cb\" aria-label=\"Select {host_attr}\"></td><td class=\"status-col\"><span class=\"status-dot-only {st_cls}\" title=\"{st_lbl}\" aria-label=\"{st_lbl}\" role=\"img\"></span></td><td class=\"host-cell\"><div class=\"host-cell-inner\"><a class=\"host-link\" href=\"/report/node/{host_href}\"><code>{host}</code></a></div></td><td class=\"muted-cell\">{tags}</td><td>{cpu:.1}% &middot; {ram} &middot; {disk:.1}%</td><td class=\"muted-cell\">{uptime}</td>{cve_cell}{eol_cell}{checks_cell}<td class=\"muted-cell\"><code>{ver}</code></td><td class=\"ctrl-col\" hidden></td></tr>",
             status_num = status_num,
             host_attr = escaped_host,
             tags_attr = escape_html(&tags),
@@ -3236,7 +3170,7 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
     }
 
     html.push_str(
-        r##"<tr id="fleet-empty-row" hidden><td colspan="9" class="empty-cell">No servers match the active filter.</td></tr>
+        r##"<tr id="fleet-empty-row" hidden><td colspan="10" class="empty-cell">No servers match the active filter.</td></tr>
 </tbody></table></div></section></main></div>
 <dialog id="settings-dialog" class="settings-modal" aria-labelledby="settings-title">
   <div class="modal-head">
@@ -3289,6 +3223,8 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 <div id="fleet-alert-live" class="sr-only" aria-live="polite" aria-atomic="true"></div>
 <script>"##,
     );
+    html.push_str(SHARED_UI_JS);
+    html.push_str("</script>\n<script>");
     html.push_str(FLEET_OVERVIEW_SCRIPT);
     html.push_str("</script>\n</body></html>");
 
@@ -3406,10 +3342,12 @@ tbody tr:hover {{ background: var(--surface-alt); }}
 .nowrap {{ white-space: nowrap; }}
 .adv-link {{ color: var(--accent); text-decoration: none; font-weight: 600; }}
 .adv-link:hover {{ text-decoration: underline; }}
-.section-head {{ display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; margin: 1.2rem 0 0.55rem; }}
+.section-head {{ display: flex; justify-content: flex-start; align-items: center; gap: 0.3rem; margin: 1.2rem 0 0.55rem; }}
 .section-head h2 {{ margin: 0; }}
-.section-toggle-btn {{ padding: 0.2rem 0.58rem; border: 1px solid var(--control-border); border-radius: 6px; background: var(--surface); color: var(--muted); font-size: 0.76rem; font-weight: 600; cursor: pointer; }}
+.section-toggle-btn {{ inline-size: 24px; block-size: 24px; padding: 0; border: none; border-radius: 5px; background: transparent; color: var(--muted); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }}
 .section-toggle-btn:hover {{ color: var(--text); background: var(--surface-alt); }}
+.section-toggle-btn svg {{ transition: transform 0.15s ease; }}
+.section-toggle-btn[aria-expanded="false"] svg {{ transform: rotate(-90deg); }}
 .summary-toggle {{ margin-inline-start: 0.35rem; padding: 0; border: none; background: transparent; color: var(--accent); font-size: 0.78rem; font-weight: 500; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }}
 .summary-toggle:hover {{ opacity: 0.8; }}
 .toolbar {{ display: flex; flex-wrap: wrap; gap: 0.55rem; align-items: center; margin-bottom: 0.45rem; }}
@@ -3464,7 +3402,7 @@ a:focus-visible, button:focus-visible, input:focus-visible, .table-wrapper:focus
 <section aria-labelledby="cve-heading">
 <div class="section-head">
   <h2 id="cve-heading">Security Findings &amp; CVEs (<span id="cve-visible-count">{total_cves}</span> shown)</h2>
-  <button type="button" class="section-toggle-btn" aria-expanded="true" aria-controls="cve-section-body">Collapse</button>
+  <button type="button" class="section-toggle-btn" aria-expanded="true" aria-controls="cve-section-body" aria-label="Toggle Security Findings section" title="Collapse section"><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 6 8 10 12 6"/></svg></button>
 </div>
 <div id="cve-section-body">
 <div class="toolbar">
@@ -3602,7 +3540,7 @@ a:focus-visible, button:focus-visible, input:focus-visible, .table-wrapper:focus
         "<section aria-labelledby=\"eol-heading\">\
          <div class=\"section-head\">\
            <h2 id=\"eol-heading\">OS &amp; Runtime Lifecycle (EOL / Outdated)</h2>\
-           <button type=\"button\" class=\"section-toggle-btn\" aria-expanded=\"true\" aria-controls=\"eol-section-body\">Collapse</button>\
+           <button type=\"button\" class=\"section-toggle-btn\" aria-expanded=\"true\" aria-controls=\"eol-section-body\" aria-label=\"Toggle OS &amp; Runtime Lifecycle section\" title=\"Collapse section\"><svg viewBox=\"0 0 16 16\" width=\"14\" height=\"14\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><polyline points=\"4 6 8 10 12 6\"/></svg></button>\
          </div>\
          <div id=\"eol-section-body\">",
     );
@@ -3712,8 +3650,303 @@ a:focus-visible, button:focus-visible, input:focus-visible, .table-wrapper:focus
     }
 
     html.push_str("</main></div>\n<script>");
+    html.push_str(SHARED_UI_JS);
+    html.push_str("</script>\n<script>");
     html.push_str(NODE_REPORT_SCRIPT);
     html.push_str("</script>\n</body></html>");
 
+    html
+}
+
+/// Render a self-contained, offline-ready Full Fleet HTML export covering all or selected nodes,
+/// including fleet KPIs, overview table, and detailed per-host CVE, EOL, database, and endpoint sections.
+pub fn render_fleet_export_html(nodes: &[FleetNodeReport], stale_after_secs: i64) -> String {
+    let now = Utc::now().timestamp();
+    let online_count = nodes
+        .iter()
+        .filter(|n| now.saturating_sub(n.reported_at) <= stale_after_secs)
+        .count();
+    let total_critical: usize = nodes.iter().map(|n| n.critical_cves).sum();
+    let total_high: usize = nodes.iter().map(|n| n.high_cves).sum();
+    let total_kev: usize = nodes.iter().map(|n| n.kev_cves).sum();
+    let total_eol: usize = nodes.iter().map(|n| n.eol_issues).sum();
+    let generated_iso = Utc::now().to_rfc3339();
+
+    let mut html = String::with_capacity(48 * 1024);
+    let _ = write!(
+        html,
+        r##"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" type="image/svg+xml" href="{favicon}">
+<title>Sentinel-Monitor Full Fleet Report ({total} nodes)</title>
+<style>
+:root {{
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  color-scheme: light dark;
+  --bg: light-dark(#f8fafc, #0b0f17);
+  --surface: light-dark(#ffffff, #11161f);
+  --surface-alt: light-dark(#f1f5f9, #161d29);
+  --border: light-dark(#e2e8f0, #222b3a);
+  --control-border: light-dark(#64748b, #6b7280);
+  --text: light-dark(#0f172a, #e6edf3);
+  --muted: light-dark(#475569, #8b98ab);
+  --accent: light-dark(#0369a1, #38bdf8);
+  --ok-bg: light-dark(#ecfdf5, #052e1c); --ok-fg: light-dark(#047857, #34d399); --ok-bd: light-dark(#a7f3d0, #065f46);
+  --crit-bg: light-dark(#fef2f2, #311014); --crit-fg: light-dark(#b91c1c, #fca5a5); --crit-bd: light-dark(#fecaca, #7f1d1d);
+  --high-bg: light-dark(#fff7ed, #311a0b); --high-fg: light-dark(#c2410c, #fdba74); --high-bd: light-dark(#fed7aa, #7c2d12);
+  --warn-bg: light-dark(#fffbeb, #2e2108); --warn-fg: light-dark(#b45309, #fcd34d); --warn-bd: light-dark(#fde68a, #78350f);
+  --kev-bg: light-dark(#f5f3ff, #241338); --kev-fg: light-dark(#6d28d9, #d8b4fe); --kev-bd: light-dark(#ddd6fe, #581c87);
+}}
+* {{ box-sizing: border-box; }}
+body {{ margin: 0; background: var(--bg); color: var(--text); line-height: 1.45; }}
+.container {{ max-inline-size: 1380px; margin-inline: auto; padding: 1rem 1.25rem 2.5rem; }}
+header {{ border-bottom: 1px solid var(--border); padding-bottom: 0.75rem; margin-bottom: 1rem; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.75rem; }}
+.brand-row {{ display: flex; align-items: center; gap: 0.65rem; }}
+h1 {{ margin: 0; font-size: 1.25rem; }}
+h2 {{ margin: 1.4rem 0 0.5rem; font-size: 1.06rem; }}
+h3 {{ margin: 0.9rem 0 0.4rem; font-size: 0.92rem; color: var(--muted); }}
+.meta {{ color: var(--muted); font-size: 0.82rem; }}
+.kpi-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 0.65rem; margin-bottom: 1rem; }}
+.card {{ background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 0.65rem 0.9rem; }}
+.kpi-label {{ font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em; font-weight: 600; color: var(--muted); }}
+.kpi-value {{ font-size: 1.25rem; font-weight: 700; margin-top: 0.15rem; font-variant-numeric: tabular-nums; }}
+.table-wrapper {{ overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); margin-bottom: 0.85rem; }}
+table {{ width: 100%; border-collapse: separate; border-spacing: 0; font-size: 0.84rem; }}
+th, td {{ text-align: left; padding: 0.45rem 0.68rem; border-bottom: 1px solid var(--border); vertical-align: top; }}
+th {{ background: var(--surface-alt); font-weight: 600; font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); white-space: nowrap; }}
+tbody tr:last-child td {{ border-bottom: none; }}
+.badge {{ display: inline-block; padding: 0.1rem 0.46rem; border: 1px solid transparent; border-radius: 6px; font-size: 0.73rem; font-weight: 700; white-space: nowrap; }}
+.st-ok, .st-current {{ background: var(--ok-bg); color: var(--ok-fg); border-color: var(--ok-bd); }}
+.st-fail, .sev-critical, .st-eol {{ background: var(--crit-bg); color: var(--crit-fg); border-color: var(--crit-bd); }}
+.sev-high, .st-eol_soon {{ background: var(--high-bg); color: var(--high-fg); border-color: var(--high-bd); }}
+.sev-medium, .st-outdated {{ background: var(--warn-bg); color: var(--warn-fg); border-color: var(--warn-bd); }}
+.sev-low, .st-unknown {{ background: var(--surface-alt); color: var(--muted); border-color: var(--border); }}
+.st-kev {{ background: var(--kev-bg); color: var(--kev-fg); border-color: var(--kev-bd); }}
+.node-section {{ margin-top: 1.6rem; padding-top: 1rem; border-top: 2px solid var(--border); }}
+.node-link {{ color: var(--accent); text-decoration: none; font-weight: 600; }}
+.node-link:hover {{ text-decoration: underline; }}
+.nowrap {{ white-space: nowrap; }}
+@media print {{ .node-section {{ break-inside: avoid; }} }}
+</style>
+</head>
+<body>
+<div class="container">
+<header>
+  <div class="brand-row">
+    {shield_svg}
+    <div>
+      <h1>Sentinel-Monitor Full Fleet Report</h1>
+      <div class="meta">Generated <time data-iso="{generated_iso}">{generated_iso}</time> &middot; Hub v{version} &middot; {online}/{total} online</div>
+    </div>
+  </div>
+</header>
+<main>
+<div class="kpi-grid">
+  <div class="card"><div class="kpi-label">Exported Nodes</div><div class="kpi-value">{online} / {total}</div></div>
+  <div class="card"><div class="kpi-label">Critical CVEs</div><div class="kpi-value">{total_critical}</div></div>
+  <div class="card"><div class="kpi-label">High CVEs</div><div class="kpi-value">{total_high}</div></div>
+  <div class="card"><div class="kpi-label">CISA KEV</div><div class="kpi-value">{total_kev}</div></div>
+  <div class="card"><div class="kpi-label">EOL / Outdated</div><div class="kpi-value">{total_eol}</div></div>
+</div>
+<h2>Fleet Summary</h2>
+<div class="table-wrapper">
+<table>
+<thead><tr><th>Status</th><th>Hostname</th><th>Tags</th><th>CPU</th><th>RAM</th><th>Disk</th><th>Uptime</th><th>CRIT / HIGH / KEV</th><th>EOL</th><th>DB / EP Failed</th><th>Version</th></tr></thead>
+<tbody>
+"##,
+        favicon = SHIELD_FAVICON_DATA_URI,
+        shield_svg = SHIELD_LOGO_SVG,
+        generated_iso = escape_html(&generated_iso),
+        version = escape_html(env!("CARGO_PKG_VERSION")),
+        online = online_count,
+        total = nodes.len(),
+        total_critical = total_critical,
+        total_high = total_high,
+        total_kev = total_kev,
+        total_eol = total_eol,
+    );
+
+    for (idx, n) in nodes.iter().enumerate() {
+        let stale = now.saturating_sub(n.reported_at) > stale_after_secs;
+        let (st_cls, st_lbl) = if stale {
+            ("st-fail", "STALE")
+        } else {
+            ("st-ok", "ONLINE")
+        };
+        let tags = if n.tags.is_empty() {
+            "-".to_string()
+        } else {
+            n.tags.join(", ")
+        };
+        let _ = writeln!(
+            html,
+            "<tr><td><span class=\"badge {st_cls}\">{st_lbl}</span></td><td><a class=\"node-link\" href=\"#node-{idx}\"><code>{host}</code></a></td><td>{tags}</td><td class=\"nowrap\">{cpu:.1}%</td><td class=\"nowrap\">{ram}</td><td class=\"nowrap\">{disk:.1}%</td><td class=\"nowrap\">{uptime}</td><td class=\"nowrap\">C:{crit} / H:{high} / KEV:{kev}</td><td>{eol}</td><td>{dbf}/{epf}</td><td><code>{ver}</code></td></tr>",
+            host = escape_html(&n.hostname),
+            tags = escape_html(&tags),
+            cpu = n.cpu_usage_percent,
+            ram = escape_html(&format_memory_pair(n.ram_used_bytes, n.ram_total_bytes)),
+            disk = n.disk_max_used_percent,
+            uptime = escape_html(&format_uptime(n.uptime_secs)),
+            crit = n.critical_cves,
+            high = n.high_cves,
+            kev = n.kev_cves,
+            eol = n.eol_issues,
+            dbf = n.databases_unhealthy,
+            epf = n.endpoints_unhealthy,
+            ver = escape_html(&n.sentinel_version),
+        );
+    }
+    html.push_str("</tbody></table></div>");
+
+    for (idx, n) in nodes.iter().enumerate() {
+        let stale = now.saturating_sub(n.reported_at) > stale_after_secs;
+        let (st_cls, st_lbl) = if stale {
+            ("st-fail", "STALE")
+        } else {
+            ("st-ok", "ONLINE")
+        };
+        let reported_iso = chrono::DateTime::from_timestamp(n.reported_at, 0)
+            .map(|dt| dt.to_rfc3339())
+            .unwrap_or_else(|| n.reported_at.to_string());
+        let _ = write!(
+            html,
+            "<section id=\"node-{idx}\" class=\"node-section\"><h2><code>{host}</code> <span class=\"badge {st_cls}\">{st_lbl}</span></h2>\
+             <p class=\"meta\">Version {ver} &middot; Uptime {uptime} &middot; CPU {cpu:.1}% &middot; RAM {ram} &middot; Disk {disk:.1}% &middot; Reported <time data-iso=\"{rep}\">{rep}</time></p>",
+            host = escape_html(&n.hostname),
+            ver = escape_html(&n.sentinel_version),
+            uptime = escape_html(&format_uptime(n.uptime_secs)),
+            cpu = n.cpu_usage_percent,
+            ram = escape_html(&format_memory_pair(n.ram_used_bytes, n.ram_total_bytes)),
+            disk = n.disk_max_used_percent,
+            rep = escape_html(&reported_iso),
+        );
+
+        let _ = write!(
+            html,
+            "<h3>Security Findings &amp; CVEs ({})</h3>",
+            n.top_cves.len()
+        );
+        if n.top_cves.is_empty() {
+            html.push_str("<p class=\"meta\">No CVE findings reported.</p>");
+        } else {
+            html.push_str(
+                "<div class=\"table-wrapper\"><table><thead><tr><th>Severity</th><th>Advisory / CVE</th><th>Package</th><th>Version</th><th>Ecosystem</th><th>Summary</th></tr></thead><tbody>",
+            );
+            for f in &n.top_cves {
+                let sev_upper = f.severity.to_ascii_uppercase();
+                let sev_cls = match sev_upper.as_str() {
+                    "CRITICAL" => "sev-critical",
+                    "HIGH" => "sev-high",
+                    "MEDIUM" => "sev-medium",
+                    "LOW" => "sev-low",
+                    _ => "st-unknown",
+                };
+                let kev_badge = if f.in_kev {
+                    " <span class=\"badge st-kev\">KEV</span>"
+                } else {
+                    ""
+                };
+                let _ = writeln!(
+                    html,
+                    "<tr><td class=\"nowrap\"><span class=\"badge {sev_cls}\">{sev}</span>{kev_badge}</td><td class=\"nowrap\"><code>{id}</code></td><td><strong>{pkg}</strong></td><td class=\"nowrap\"><code>{ver}</code></td><td class=\"nowrap\">{eco}</td><td>{sum}</td></tr>",
+                    sev = escape_html(&sev_upper),
+                    id = escape_html(&f.cve_id),
+                    pkg = escape_html(&f.package_name),
+                    ver = escape_html(&f.package_version),
+                    eco = escape_html(&f.ecosystem),
+                    sum = escape_html(&f.summary),
+                );
+            }
+            html.push_str("</tbody></table></div>");
+        }
+
+        if !n.eol_findings.is_empty() {
+            let _ = write!(
+                html,
+                "<h3>OS &amp; Runtime Lifecycle ({})</h3>\
+                 <div class=\"table-wrapper\"><table><thead><tr><th>Status</th><th>Product</th><th>Installed</th><th>Latest in Cycle</th><th>Latest Overall</th><th>EOL Date</th><th>Summary</th></tr></thead><tbody>",
+                n.eol_findings.len()
+            );
+            for eol in &n.eol_findings {
+                let st_cls = match eol.status {
+                    EolStatus::Eol => "st-eol",
+                    EolStatus::EolSoon => "st-eol_soon",
+                    EolStatus::Outdated => "st-outdated",
+                    EolStatus::Current => "st-current",
+                    EolStatus::Unknown => "st-unknown",
+                };
+                let _ = writeln!(
+                    html,
+                    "<tr><td><span class=\"badge {st_cls}\">{st_lbl}</span></td><td><strong>{prod}</strong></td><td><code>{inst}</code></td><td><code>{latest}</code></td><td><code>{overall}</code></td><td class=\"nowrap\">{eol_date}</td><td>{summary}</td></tr>",
+                    st_lbl = escape_html(eol.status.as_str()),
+                    prod = escape_html(&eol.product),
+                    inst = escape_html(&eol.installed_version),
+                    latest = escape_html(eol.latest_in_cycle.as_deref().unwrap_or("-")),
+                    overall = escape_html(eol.latest_overall.as_deref().unwrap_or("-")),
+                    eol_date = escape_html(eol.eol_date.as_deref().unwrap_or("-")),
+                    summary = escape_html(&eol.summary),
+                );
+            }
+            html.push_str("</tbody></table></div>");
+        }
+
+        if !n.databases.is_empty() {
+            html.push_str(
+                "<h3>Databases</h3><div class=\"table-wrapper\"><table><thead><tr><th>Status</th><th>Name</th><th>Engine / Version</th><th>Latency</th><th>Details</th></tr></thead><tbody>",
+            );
+            for db in &n.databases {
+                let (cls, lbl) = if db.healthy {
+                    ("st-ok", "OK")
+                } else {
+                    ("st-fail", "FAIL")
+                };
+                let _ = writeln!(
+                    html,
+                    "<tr><td><span class=\"badge {cls}\">{lbl}</span></td><td><strong>{name}</strong></td><td>{eng} / {ver}</td><td>{lat}ms</td><td>{err}</td></tr>",
+                    name = escape_html(&db.name),
+                    eng = escape_html(&db.engine),
+                    ver = escape_html(db.server_version.as_deref().unwrap_or("-")),
+                    lat = db.latency_ms,
+                    err = escape_html(db.error_message.as_deref().unwrap_or("healthy")),
+                );
+            }
+            html.push_str("</tbody></table></div>");
+        }
+
+        if !n.endpoints.is_empty() {
+            html.push_str(
+                "<h3>Endpoints</h3><div class=\"table-wrapper\"><table><thead><tr><th>Status</th><th>Name</th><th>URL</th><th>HTTP</th><th>Latency</th><th>Details</th></tr></thead><tbody>",
+            );
+            for ep in &n.endpoints {
+                let (cls, lbl) = if ep.healthy {
+                    ("st-ok", "OK")
+                } else {
+                    ("st-fail", "FAIL")
+                };
+                let _ = writeln!(
+                    html,
+                    "<tr><td><span class=\"badge {cls}\">{lbl}</span></td><td><strong>{name}</strong></td><td><code>{url}</code></td><td>{code}</td><td>{lat}ms</td><td>{err}</td></tr>",
+                    name = escape_html(&ep.name),
+                    url = escape_html(&ep.url),
+                    code = ep
+                        .status_code
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "-".to_string()),
+                    lat = ep.latency_ms,
+                    err = escape_html(ep.error_message.as_deref().unwrap_or("healthy")),
+                );
+            }
+            html.push_str("</tbody></table></div>");
+        }
+        html.push_str("</section>");
+    }
+
+    html.push_str("</main></div>\n<script>");
+    html.push_str(SHARED_UI_JS);
+    html.push_str("</script>\n</body></html>");
     html
 }

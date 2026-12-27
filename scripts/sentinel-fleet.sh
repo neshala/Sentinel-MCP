@@ -216,10 +216,12 @@ import datetime
 import hashlib
 import hmac
 import http.server
+import ipaddress
 import json
 import os
 import re
 import secrets
+import socket
 import socketserver
 import subprocess
 import urllib.error
@@ -241,7 +243,7 @@ SSH_CONFIG = os.environ.get("SENTINEL_SSH_CONFIG", "").strip()
 if SSH_CONFIG:
     SSH_BASE.extend(["-F", SSH_CONFIG])
 
-ALLOWED_EXACT = {"/", "/report", "/api/v1/nodes", "/api/v1/alerts", "/api/v1/history", "/healthz"}
+ALLOWED_EXACT = {"/", "/report", "/api/v1/nodes", "/api/v1/alerts", "/api/v1/history", "/api/v1/export", "/healthz"}
 ALLOWED_PREFIXES = ("/report/node/", "/api/v1/nodes/")
 ALLOWED_ACTIONS = {"all-start", "all-stop", "restart", "start", "stop", "hub-status", "onboard", "upgrade"}
 HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -274,6 +276,7 @@ for _eh in EXTRA_HOSTS:
     ALLOWED_ORIGINS.add(f"http://{_eh}:{PORT}")
 PASSTHROUGH_HEADERS = (
     "Content-Security-Policy",
+    "Content-Disposition",
     "X-Content-Type-Options",
     "X-Frame-Options",
     "Referrer-Policy",
@@ -571,12 +574,44 @@ class LoopbackProxy(http.server.BaseHTTPRequestHandler):
         auth_header = str(req_data.get("auth_header", "")).strip()
         host = str(req_data.get("host", "")).strip()
 
+        if len(url) > 2048 or any(c in url for c in ("\r", "\n", "\x00")):
+            self._send_json(400, {"ok": False, "error": "Invalid webhook URL"})
+            return
+        if len(auth_header) > 2048 or any(c in auth_header for c in ("\r", "\n", "\x00")):
+            self._send_json(400, {"ok": False, "error": "Invalid Authorization header value"})
+            return
+        if len(hmac_secret) > 512 or any(c in hmac_secret for c in ("\r", "\n", "\x00")):
+            self._send_json(400, {"ok": False, "error": "Invalid HMAC secret"})
+            return
+
         parsed = urllib.parse.urlsplit(url)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
             self._send_json(400, {"ok": False, "error": "Webhook URL must start with http:// or https://"})
             return
         if method not in {"POST", "PUT", "PATCH"}:
             self._send_json(400, {"ok": False, "error": f"Unsupported HTTP method '{method}'"})
+            return
+
+        # Block link-local, loopback, unspecified, and cloud-metadata IP ranges against SSRF.
+        try:
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            addrs = socket.getaddrinfo(parsed.hostname, port, type=socket.SOCK_STREAM)
+            if not addrs:
+                self._send_json(400, {"ok": False, "error": "Webhook hostname could not be resolved"})
+                return
+            for _, _, _, _, sockaddr in addrs:
+                ip = ipaddress.ip_address(sockaddr[0])
+                if ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+                    self._send_json(400, {"ok": False, "error": "Blocked destination IP (loopback/link-local/metadata)"})
+                    return
+                if ip.version == 6 and ip in ipaddress.ip_network("fc00::/7"):
+                    self._send_json(400, {"ok": False, "error": "Blocked destination IP (IPv6 ULA)"})
+                    return
+        except socket.gaierror:
+            self._send_json(200, {"ok": False, "error": "DNS resolution failed for webhook host"})
+            return
+        except Exception:
+            self._send_json(400, {"ok": False, "error": "Invalid webhook destination host"})
             return
 
         payload = {
@@ -609,8 +644,12 @@ class LoopbackProxy(http.server.BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True, "status": resp.status})
         except urllib.error.HTTPError as err:
             self._send_json(200, {"ok": False, "status": err.code, "error": f"HTTP {err.code}: {err.reason}"})
-        except Exception as err:
-            self._send_json(200, {"ok": False, "error": str(err)})
+        except urllib.error.URLError:
+            self._send_json(200, {"ok": False, "error": "Network error contacting webhook endpoint"})
+        except TimeoutError:
+            self._send_json(200, {"ok": False, "error": "Webhook request timed out after 10s"})
+        except Exception:
+            self._send_json(200, {"ok": False, "error": "Webhook delivery failed"})
 
     def do_POST(self):
         path = self.path.split("?", 1)[0]
@@ -731,7 +770,7 @@ cmd_tunnel() {
     echo "  Fleet JSON API:  http://127.0.0.1:${LOCAL_PORT}/api/v1/nodes"
     echo "  Fleet MCP URL:   http://127.0.0.1:${LOCAL_PORT}/mcp"
     echo "Press Ctrl+C to close tunnel."
-    exec ssh -N -L "127.0.0.1:${LOCAL_PORT}:${HUB_BIND}" "$HUB_SSH"
+    exec ssh "${SSH_OPTS[@]}" -N -L "127.0.0.1:${LOCAL_PORT}:${HUB_BIND}" "$HUB_SSH"
 }
 
 cmd_hub_action() {
@@ -750,15 +789,18 @@ cmd_hub_action() {
 }
 
 resolve_release_tag() {
+    local tag=""
     if [ -n "${SENTINEL_VERSION:-}" ]; then
-        echo "$SENTINEL_VERSION"
-        return
+        tag="$SENTINEL_VERSION"
+    else
+        tag="$(curl -fsSL "https://api.github.com/repos/neshala/sentinel-monitor/releases/latest" \
+            | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+            | head -n 1)"
     fi
-    local tag
-    tag="$(curl -fsSL "https://api.github.com/repos/neshala/sentinel-monitor/releases/latest" \
-        | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
-        | head -n 1)"
     [ -n "$tag" ] || die "Could not determine latest release tag from GitHub API (set SENTINEL_VERSION=vX.Y.Z)."
+    if [[ ! "$tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ ]]; then
+        die "Refusing invalid release tag format: '$tag'"
+    fi
     echo "$tag"
 }
 
@@ -775,7 +817,7 @@ remote_agent_action() {
             has_sd=1
         fi
         stop_bg() {
-            pids=\$(ps -u \"\$USER\" -o pid=,args= | awk '/\/sentinel-monitor / && / run(\$| )/ && !/awk/ {print \$1}')
+            pids=\$(ps -u \"\$USER\" -o pid=,args= | awk '/sentinel-monitor/ && / run(\$| )/ && !/awk/ {print \$1}')
             if [ -n \"\$pids\" ]; then
                 kill \$pids >/dev/null 2>&1 || true
             fi

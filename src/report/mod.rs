@@ -11,19 +11,23 @@ use crate::models::{
 
 const REPORT_SHIELD_SVG: &str = r##"<svg class="brand-shield" viewBox="0 0 64 64" width="32" height="32" fill="none" aria-hidden="true"><defs><linearGradient id="sm-r-grad" x1="10" y1="8" x2="54" y2="56" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#f97316"/><stop offset="52%" stop-color="#94a3b8"/><stop offset="100%" stop-color="#38bdf8"/></linearGradient><clipPath id="sm-r-inner"><path d="M32 12L14 19v13c0 11.4 7.7 20.5 18 23.6 10.3-3.1 18-12.2 18-23.6V19L32 12z"/></clipPath></defs><path d="M32 4L9 13v18c0 14.8 9.9 26.6 23 30.5C45.1 57.6 55 45.8 55 31V13L32 4z" fill="#0d131d" stroke="url(#sm-r-grad)" stroke-width="2.6" stroke-linejoin="round"/><path d="M32 9.5L13.5 16.8v14.2c0 11.8 7.9 21.3 18.5 24.5 10.6-3.2 18.5-12.7 18.5-24.5V16.8L32 9.5z" fill="#0b111b" stroke="url(#sm-r-grad)" stroke-width="1.6" stroke-linejoin="round"/><g clip-path="url(#sm-r-inner)"><path d="M32 33L52 13v39H14l18-19z" fill="#38bdf8" fill-opacity="0.14"/><circle cx="32" cy="33" r="8" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="1.5"/><circle cx="32" cy="33" r="14.5" stroke="#38bdf8" stroke-opacity="0.38" stroke-width="1.4"/><circle cx="32" cy="33" r="21" stroke="#38bdf8" stroke-opacity="0.24" stroke-width="1.3"/><line x1="32" y1="33" x2="47" y2="18" stroke="#f97316" stroke-width="2.4" stroke-linecap="round"/><path d="M18.5 23.5l5.5 4.2-5.5 4.2" stroke="#f97316" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/><line x1="25.5" y1="32.5" x2="31" y2="32.5" stroke="#f97316" stroke-width="2.4" stroke-linecap="round"/></g></svg>"##;
 
-/// Inline client-side script embedded in standalone and per-node HTML reports for theme switching,
-/// CVE filtering, and expandable summaries.
-pub const REPORT_INLINE_SCRIPT: &str = r#"
+/// Shared inline UI helpers (theme toggle icon + local timezone formatting) reused across
+/// standalone reports, Fleet Overview, Fleet Node Detail, and Fleet Full Export HTML documents.
+pub const SHARED_UI_JS: &str = r#"
 (() => {
   const THEME_KEY = 'color-scheme';
   const metaScheme = document.querySelector('meta[name="color-scheme"]');
   const themeToggleBtn = document.getElementById('theme-toggle-btn');
+
   function getStoredTheme() {
     try {
       const v = window.localStorage.getItem(THEME_KEY);
       return v === 'light' || v === 'dark' ? v : null;
-    } catch (_e) { return null; }
+    } catch (_e) {
+      return null;
+    }
   }
+
   function isEffectiveDark() {
     const stored = getStoredTheme();
     if (stored === 'dark') return true;
@@ -32,11 +36,12 @@ pub const REPORT_INLINE_SCRIPT: &str = r#"
     if (metaScheme && metaScheme.content === 'light') return false;
     return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
   }
+
   function renderThemeIcon(dark) {
     if (!themeToggleBtn) return;
-    themeToggleBtn.title = dark ? 'Switch to light theme' : 'Switch to dark theme';
-    themeToggleBtn.setAttribute('aria-label', dark ? 'Switch to light theme' : 'Switch to dark theme');
-    themeToggleBtn.setAttribute('aria-pressed', String(dark));
+    const label = dark ? 'Switch to light theme' : 'Switch to dark theme';
+    themeToggleBtn.title = label;
+    themeToggleBtn.setAttribute('aria-label', label);
     const ns = 'http://www.w3.org/2000/svg';
     const svg = document.createElementNS(ns, 'svg');
     svg.setAttribute('viewBox', '0 0 24 24');
@@ -65,6 +70,7 @@ pub const REPORT_INLINE_SCRIPT: &str = r#"
     }
     themeToggleBtn.replaceChildren(svg);
   }
+
   function applyTheme(mode, persist) {
     if (metaScheme && (persist || mode === 'light' || mode === 'dark')) {
       metaScheme.content = mode === 'light' || mode === 'dark' ? mode : 'light dark';
@@ -77,20 +83,37 @@ pub const REPORT_INLINE_SCRIPT: &str = r#"
     }
     renderThemeIcon(isEffectiveDark());
   }
+
   applyTheme(getStoredTheme(), false);
   if (themeToggleBtn) {
-    themeToggleBtn.addEventListener('click', () => applyTheme(isEffectiveDark() ? 'light' : 'dark', true));
+    themeToggleBtn.addEventListener('click', () => {
+      applyTheme(isEffectiveDark() ? 'light' : 'dark', true);
+    });
   }
-  for (const el of document.querySelectorAll('time[data-iso]')) {
-    const iso = el.getAttribute('data-iso');
-    if (!iso) continue;
-    const d = new Date(iso);
-    if (!Number.isNaN(d.getTime())) {
-      el.textContent = d.toLocaleString();
+  window.addEventListener('storage', (ev) => {
+    if (ev.key === THEME_KEY) applyTheme(getStoredTheme(), false);
+  });
+
+  function localizeTimeElements(root) {
+    const scope = root || document;
+    for (const el of scope.querySelectorAll('time[data-iso]')) {
+      const iso = el.getAttribute('data-iso');
+      if (!iso) continue;
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) continue;
+      el.textContent = el.dataset.format === 'time' ? d.toLocaleTimeString() : d.toLocaleString();
       el.title = iso;
     }
   }
+  window.__sentinelLocalizeTime = localizeTimeElements;
+  localizeTimeElements();
+})();
+"#;
 
+/// Inline client-side script embedded in standalone HTML reports for CVE filtering and expandable
+/// summaries (paired with `SHARED_UI_JS`).
+pub const REPORT_INLINE_SCRIPT: &str = r#"
+(() => {
   const cveTable = document.getElementById('cve-table');
   if (cveTable) {
     cveTable.addEventListener('click', (ev) => {
@@ -1014,8 +1037,10 @@ code {{
     }
     html.push_str("</section>");
 
-    // Minimal vanilla JS for instant CVE table search + severity filtering with debounced ARIA status updates
+    // Minimal vanilla JS for theme switching, localized timestamps, and instant CVE search/filtering
     html.push_str("</main>\n</div>\n<script>");
+    html.push_str(SHARED_UI_JS);
+    html.push_str("</script>\n<script>");
     html.push_str(REPORT_INLINE_SCRIPT);
     html.push_str("</script>\n</body>\n</html>\n");
 

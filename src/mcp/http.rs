@@ -156,7 +156,8 @@ pub fn build_http_router(
 
     let auth_state = AuthState::new(&bearer_token);
     let csp = HeaderValue::from_str(&format!(
-        "default-src 'none'; style-src 'unsafe-inline'; script-src {}; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        "default-src 'none'; style-src 'unsafe-inline'; script-src {} {}; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        report::csp_sha256_source(report::SHARED_UI_JS),
         report::csp_sha256_source(report::REPORT_INLINE_SCRIPT)
     ))
     .expect("valid CSP header value");

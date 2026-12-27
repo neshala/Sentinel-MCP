@@ -439,7 +439,7 @@ async fn cmd_run(path: &Path) -> Result<()> {
 
     let ct = CancellationToken::new();
 
-    // 0. Optional non-root self-auto-updater (enabled by default; opt-out via server.auto_update = false)
+    // 0. Optional non-root self-auto-updater (disabled by default; opt-in via server.auto_update = true)
     let _updater_task = sentinel_monitor::updater::spawn_auto_updater(
         cfg.server.auto_update,
         cfg.server.auto_update_interval_hours,
