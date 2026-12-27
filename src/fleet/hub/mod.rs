@@ -626,6 +626,7 @@ async fn handle_ingest(
                 let _ = storage.insert_fleet_events(&events);
             }
             let _ = storage.record_fleet_history_if_due(now, stale_after);
+            let _ = storage.record_fleet_node_history_if_due(&report, now);
         }
         Ok::<bool, crate::storage::StorageError>(admitted)
     })
@@ -797,30 +798,33 @@ async fn handle_list_nodes(State(state): State<ReadState>) -> Json<serde_json::V
     }))
 }
 
-fn parse_hours_query(uri: &Uri) -> i64 {
-    uri.query()
-        .and_then(|q| {
-            q.split('&').find_map(|pair| {
-                let (k, v) = pair.split_once('=')?;
+fn parse_history_query(uri: &Uri) -> (i64, Option<String>) {
+    let mut hours = 24_i64;
+    let mut hosts = None;
+    if let Some(q) = uri.query() {
+        for pair in q.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
                 if k == "hours" {
-                    v.parse::<i64>().ok()
-                } else {
-                    None
+                    if let Ok(parsed) = v.parse::<i64>() {
+                        hours = parsed;
+                    }
+                } else if k == "hosts" && !v.is_empty() {
+                    hosts = Some(v.to_string());
                 }
-            })
-        })
-        .unwrap_or(24)
-        .clamp(1, 168)
+            }
+        }
+    }
+    (hours.clamp(1, 168), hosts)
 }
 
 async fn handle_list_history(State(state): State<ReadState>, uri: Uri) -> Json<serde_json::Value> {
-    let hours = parse_hours_query(&uri);
+    let (hours, hosts_param) = parse_history_query(&uri);
     let now = Utc::now().timestamp();
     let since_ts = now.saturating_sub(hours * 3600);
     let storage = state.storage.clone();
     let stale_after = state.stale_after_secs;
 
-    let points = tokio::task::spawn_blocking(move || {
+    let (points, series) = tokio::task::spawn_blocking(move || {
         let mut pts = storage
             .list_fleet_history(since_ts, 240)
             .unwrap_or_default();
@@ -830,7 +834,44 @@ async fn handle_list_history(State(state): State<ReadState>, uri: Uri) -> Json<s
                 .list_fleet_history(since_ts, 240)
                 .unwrap_or_default();
         }
-        pts
+
+        let want_series = hosts_param
+            .as_deref()
+            .is_some_and(|h| !h.is_empty() && h != "avg");
+        let build_filter = || -> Option<Vec<String>> {
+            match hosts_param.as_deref() {
+                Some("all") | None => None,
+                Some(raw) => Some(
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && is_valid_hostname(s))
+                        .map(ToString::to_string)
+                        .collect(),
+                ),
+            }
+        };
+
+        let mut series_map = if want_series {
+            let filter = build_filter();
+            storage
+                .list_fleet_node_history(since_ts, filter.as_deref(), 160)
+                .unwrap_or_default()
+        } else {
+            std::collections::BTreeMap::new()
+        };
+
+        if want_series && series_map.is_empty() {
+            if let Ok(nodes) = storage.list_fleet_nodes() {
+                for n in &nodes {
+                    let _ = storage.record_fleet_node_history_if_due(n, now);
+                }
+                let filter = build_filter();
+                series_map = storage
+                    .list_fleet_node_history(since_ts, filter.as_deref(), 160)
+                    .unwrap_or_default();
+            }
+        }
+        (pts, series_map)
     })
     .await
     .unwrap_or_default();
@@ -838,6 +879,7 @@ async fn handle_list_history(State(state): State<ReadState>, uri: Uri) -> Json<s
     Json(json!({
         "hours": hours,
         "points": points,
+        "series": series,
     }))
 }
 

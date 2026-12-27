@@ -150,4 +150,18 @@ CREATE TABLE IF NOT EXISTS fleet_history (
     total_critical INTEGER NOT NULL,
     total_kev INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS fleet_node_history (
+    hostname TEXT NOT NULL,
+    ts INTEGER NOT NULL,
+    cpu REAL NOT NULL,
+    ram REAL NOT NULL,
+    disk REAL NOT NULL,
+    critical_cves INTEGER NOT NULL,
+    kev_cves INTEGER NOT NULL,
+    PRIMARY KEY (hostname, ts)
+);
+
+CREATE INDEX IF NOT EXISTS idx_fleet_node_history_ts
+    ON fleet_node_history (ts);
 "#;

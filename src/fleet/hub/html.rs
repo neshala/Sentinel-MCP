@@ -83,13 +83,18 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
 
   // Historical line chart state
   let historyPoints = [];
+  let historySeries = {};
   let historyHours = 24;
   let historyMetric = 'avg_cpu';
+  let historyScope = 'avg'; // 'avg' | 'all' | '<hostname>'
+  let hiddenHosts = new Set();
   const chartSvg = document.getElementById('fleet-history-svg');
   const chartHeadline = document.getElementById('chart-headline');
   const chartSub = document.getElementById('chart-sub');
   const chartTooltip = document.getElementById('chart-tooltip');
   const chartWrap = document.getElementById('fleet-chart-wrap');
+  const chartLegend = document.getElementById('chart-legend');
+  const chartScopeSelect = document.getElementById('chart-scope-select');
   const chartMetricBtns = Array.from(document.querySelectorAll('.chart-metric-btn'));
   const chartRangeBtns = Array.from(document.querySelectorAll('.chart-range-btn'));
   const sortButtons = Array.from(document.querySelectorAll('.sort-btn'));
@@ -240,14 +245,56 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     });
   }
 
-  // --- Minimalist 100%-width historical SVG line chart ---
+  // --- Minimalist 100%-width historical SVG line chart (Fleet Avg, Single Host, or Multi-Host) ---
   const METRIC_META = {
-    avg_cpu: { label: 'Avg CPU', unit: '%', color: '#38bdf8', decimals: 1, minMax: 10 },
-    avg_ram: { label: 'Avg RAM', unit: '%', color: '#22c55e', decimals: 1, minMax: 10 },
-    max_disk: { label: 'Max Disk', unit: '%', color: '#f59e0b', decimals: 1, minMax: 10 },
-    total_critical: { label: 'Critical CVEs', unit: '', color: '#ef4444', decimals: 0, minMax: 5 },
-    total_kev: { label: 'CISA KEV', unit: '', color: '#a855f7', decimals: 0, minMax: 5 },
+    avg_cpu: { label: 'CPU', avgLabel: 'Avg CPU', nodeKey: 'cpu', unit: '%', color: '#38bdf8', decimals: 1, minMax: 10 },
+    avg_ram: { label: 'RAM', avgLabel: 'Avg RAM', nodeKey: 'ram', unit: '%', color: '#22c55e', decimals: 1, minMax: 10 },
+    max_disk: { label: 'Disk', avgLabel: 'Max Disk', nodeKey: 'disk', unit: '%', color: '#f59e0b', decimals: 1, minMax: 10 },
+    total_critical: { label: 'Critical CVEs', avgLabel: 'Critical CVEs', nodeKey: 'critical_cves', unit: '', color: '#ef4444', decimals: 0, minMax: 5 },
+    total_kev: { label: 'CISA KEV', avgLabel: 'CISA KEV', nodeKey: 'kev_cves', unit: '', color: '#a855f7', decimals: 0, minMax: 5 },
   };
+
+  const SERIES_PALETTE = [
+    '#38bdf8', '#22c55e', '#f59e0b', '#a855f7', '#ef4444', '#14b8a6',
+    '#f97316', '#ec4899', '#6366f1', '#84cc16', '#06b6d4', '#eab308',
+  ];
+
+  function hostColor(idx) {
+    return SERIES_PALETTE[idx % SERIES_PALETTE.length];
+  }
+
+  function shortHost(h) {
+    return String(h || '').split('.')[0] || h;
+  }
+
+  function syncChartScopeOptions() {
+    if (!chartScopeSelect) return;
+    const hosts = Array.from(new Set(
+      dataRows().map((r) => r.dataset.hostname || '').filter(Boolean)
+    )).sort();
+    const prev = historyScope;
+    const frag = document.createDocumentFragment();
+    const optAvg = document.createElement('option');
+    optAvg.value = 'avg';
+    optAvg.textContent = 'Fleet Avg';
+    const optAll = document.createElement('option');
+    optAll.value = 'all';
+    optAll.textContent = `All Servers (${hosts.length})`;
+    frag.append(optAvg, optAll);
+    for (const h of hosts) {
+      const opt = document.createElement('option');
+      opt.value = h;
+      opt.textContent = shortHost(h);
+      frag.appendChild(opt);
+    }
+    chartScopeSelect.replaceChildren(frag);
+    if (prev === 'avg' || prev === 'all' || hosts.includes(prev)) {
+      chartScopeSelect.value = prev;
+    } else {
+      historyScope = 'avg';
+      chartScopeSelect.value = 'avg';
+    }
+  }
 
   function formatMetricVal(val, meta) {
     const num = Number(val || 0);
@@ -263,10 +310,61 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   }
 
+  function setChartTooltip(text) {
+    if (!chartTooltip) return;
+    if (text) {
+      chartTooltip.textContent = text;
+      chartTooltip.classList.add('active');
+    } else {
+      chartTooltip.textContent = '';
+      chartTooltip.classList.remove('active');
+    }
+  }
+
+  function renderChartLegend(hostNames) {
+    if (!chartLegend) return;
+    if (historyScope !== 'all' || hostNames.length === 0) {
+      chartLegend.hidden = true;
+      chartLegend.replaceChildren();
+      return;
+    }
+    chartLegend.hidden = false;
+    const frag = document.createDocumentFragment();
+    hostNames.forEach((h, idx) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      const isOff = hiddenHosts.has(h);
+      btn.className = isOff ? 'legend-chip legend-off' : 'legend-chip';
+      btn.setAttribute('aria-pressed', String(!isOff));
+      btn.title = isOff ? `Show ${h}` : `Hide ${h} (click to toggle)`;
+      const sw = document.createElement('span');
+      sw.className = 'legend-dot';
+      sw.style.background = hostColor(idx);
+      btn.append(sw, document.createTextNode(shortHost(h)));
+      btn.addEventListener('click', () => {
+        if (hiddenHosts.has(h)) hiddenHosts.delete(h);
+        else hiddenHosts.add(h);
+        renderHistoryChart();
+      });
+      frag.appendChild(btn);
+    });
+    if (hiddenHosts.size > 0) {
+      const resetBtn = document.createElement('button');
+      resetBtn.type = 'button';
+      resetBtn.className = 'legend-chip';
+      resetBtn.textContent = 'Show all';
+      resetBtn.addEventListener('click', () => {
+        hiddenHosts.clear();
+        renderHistoryChart();
+      });
+      frag.appendChild(resetBtn);
+    }
+    chartLegend.replaceChildren(frag);
+  }
+
   function renderHistoryChart() {
     if (!chartSvg) return;
     const meta = METRIC_META[historyMetric] || METRIC_META.avg_cpu;
-    const pts = Array.isArray(historyPoints) ? historyPoints : [];
     const ns = 'http://www.w3.org/2000/svg';
     const W = 1000;
     const H = 112;
@@ -278,184 +376,324 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     const plotH = H - padT - padB;
 
     chartSvg.replaceChildren();
+    setChartTooltip('');
 
-    if (pts.length === 0) {
-      if (chartHeadline) chartHeadline.textContent = `${meta.label}: -`;
-      if (chartSub) chartSub.textContent = 'Waiting for fleet telemetry...';
+    const drawGrid = (yMin, ySpan) => {
+      for (const frac of [0, 0.5, 1]) {
+        const y = padT + plotH * (1 - frac);
+        const line = document.createElementNS(ns, 'line');
+        line.setAttribute('x1', String(padL));
+        line.setAttribute('x2', String(W - padR));
+        line.setAttribute('y1', y.toFixed(1));
+        line.setAttribute('y2', y.toFixed(1));
+        line.setAttribute('stroke', 'currentColor');
+        line.setAttribute('stroke-opacity', frac === 0 ? '0.18' : '0.09');
+        line.setAttribute('stroke-dasharray', frac === 0 ? '' : '3 4');
+        chartSvg.appendChild(line);
+
+        const lbl = document.createElementNS(ns, 'text');
+        lbl.setAttribute('x', String(padL - 6));
+        lbl.setAttribute('y', (y + 3.5).toFixed(1));
+        lbl.setAttribute('text-anchor', 'end');
+        lbl.setAttribute('fill', 'currentColor');
+        lbl.setAttribute('fill-opacity', '0.55');
+        lbl.setAttribute('font-size', '10');
+        lbl.textContent = formatMetricVal(yMin + ySpan * frac, meta);
+        chartSvg.appendChild(lbl);
+      }
+    };
+
+    const drawXLabels = (minTs, maxTs) => {
+      const firstLbl = document.createElementNS(ns, 'text');
+      firstLbl.setAttribute('x', String(padL));
+      firstLbl.setAttribute('y', String(H - 3));
+      firstLbl.setAttribute('fill', 'currentColor');
+      firstLbl.setAttribute('fill-opacity', '0.5');
+      firstLbl.setAttribute('font-size', '10');
+      firstLbl.textContent = formatTsShort(minTs);
+      chartSvg.appendChild(firstLbl);
+
+      if (maxTs > minTs) {
+        const lastLbl = document.createElementNS(ns, 'text');
+        lastLbl.setAttribute('x', String(W - padR));
+        lastLbl.setAttribute('y', String(H - 3));
+        lastLbl.setAttribute('text-anchor', 'end');
+        lastLbl.setAttribute('fill', 'currentColor');
+        lastLbl.setAttribute('fill-opacity', '0.5');
+        lastLbl.setAttribute('font-size', '10');
+        lastLbl.textContent = formatTsShort(maxTs);
+        chartSvg.appendChild(lastLbl);
+      }
+    };
+
+    if (historyScope === 'avg') {
+      renderChartLegend([]);
+      const pts = Array.isArray(historyPoints) ? historyPoints : [];
+      if (pts.length === 0) {
+        if (chartHeadline) chartHeadline.textContent = `${meta.avgLabel}: -`;
+        if (chartSub) chartSub.textContent = 'Waiting for fleet telemetry...';
+        return;
+      }
+
+      const vals = pts.map((p) => Number(p[historyMetric] || 0));
+      const latest = vals[vals.length - 1];
+      const minRaw = Math.min(...vals);
+      const maxRaw = Math.max(...vals);
+      const yMax = Math.max(meta.minMax, maxRaw * 1.15);
+      const yMin = meta.unit === '%' ? 0 : Math.max(0, Math.floor(minRaw * 0.85));
+      const ySpan = Math.max(0.001, yMax - yMin);
+
+      if (chartHeadline) chartHeadline.textContent = `${meta.avgLabel}: ${formatMetricVal(latest, meta)}`;
+      if (chartSub) {
+        chartSub.textContent = pts.length > 1
+          ? `min ${formatMetricVal(minRaw, meta)} · max ${formatMetricVal(maxRaw, meta)} · ${pts.length} pts`
+          : 'Collecting 1m samples...';
+      }
+
+      const defs = document.createElementNS(ns, 'defs');
+      const grad = document.createElementNS(ns, 'linearGradient');
+      grad.setAttribute('id', 'fleet-chart-fill');
+      grad.setAttribute('x1', '0');
+      grad.setAttribute('y1', '0');
+      grad.setAttribute('x2', '0');
+      grad.setAttribute('y2', '1');
+      const s1 = document.createElementNS(ns, 'stop');
+      s1.setAttribute('offset', '0%');
+      s1.setAttribute('stop-color', meta.color);
+      s1.setAttribute('stop-opacity', '0.24');
+      const s2 = document.createElementNS(ns, 'stop');
+      s2.setAttribute('offset', '100%');
+      s2.setAttribute('stop-color', meta.color);
+      s2.setAttribute('stop-opacity', '0.01');
+      grad.append(s1, s2);
+      defs.appendChild(grad);
+      chartSvg.appendChild(defs);
+
+      drawGrid(yMin, ySpan);
+
+      const coords = pts.map((p, i) => {
+        const x = pts.length === 1 ? padL + plotW / 2 : padL + (i / (pts.length - 1)) * plotW;
+        const y = padT + plotH * (1 - (Number(p[historyMetric] || 0) - yMin) / ySpan);
+        return { x, y, p };
+      });
+
+      if (coords.length > 1) {
+        const linePath = coords.map((c, i) => `${i === 0 ? 'M' : 'L'}${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' ');
+        const areaPath = `${linePath} L${coords[coords.length - 1].x.toFixed(1)},${(padT + plotH).toFixed(1)} L${coords[0].x.toFixed(1)},${(padT + plotH).toFixed(1)} Z`;
+        const area = document.createElementNS(ns, 'path');
+        area.setAttribute('d', areaPath);
+        area.setAttribute('fill', 'url(#fleet-chart-fill)');
+        chartSvg.appendChild(area);
+
+        const stroke = document.createElementNS(ns, 'path');
+        stroke.setAttribute('d', linePath);
+        stroke.setAttribute('fill', 'none');
+        stroke.setAttribute('stroke', meta.color);
+        stroke.setAttribute('stroke-width', '2');
+        stroke.setAttribute('stroke-linejoin', 'round');
+        stroke.setAttribute('stroke-linecap', 'round');
+        chartSvg.appendChild(stroke);
+      }
+
+      const lastC = coords[coords.length - 1];
+      const dot = document.createElementNS(ns, 'circle');
+      dot.setAttribute('cx', lastC.x.toFixed(1));
+      dot.setAttribute('cy', lastC.y.toFixed(1));
+      dot.setAttribute('r', '3.5');
+      dot.setAttribute('fill', meta.color);
+      chartSvg.appendChild(dot);
+
+      drawXLabels(pts[0].ts, pts[pts.length - 1].ts);
+
+      const hoverLine = document.createElementNS(ns, 'line');
+      hoverLine.setAttribute('y1', String(padT));
+      hoverLine.setAttribute('y2', String(padT + plotH));
+      hoverLine.setAttribute('stroke', meta.color);
+      hoverLine.setAttribute('stroke-opacity', '0.45');
+      hoverLine.setAttribute('stroke-dasharray', '2 3');
+      hoverLine.setAttribute('visibility', 'hidden');
+
+      const hoverDot = document.createElementNS(ns, 'circle');
+      hoverDot.setAttribute('r', '4');
+      hoverDot.setAttribute('fill', meta.color);
+      hoverDot.setAttribute('visibility', 'hidden');
+      chartSvg.append(hoverLine, hoverDot);
+
+      chartSvg.onmousemove = (ev) => {
+        const rect = chartSvg.getBoundingClientRect();
+        if (!rect.width) return;
+        const svgX = ((ev.clientX - rect.left) / rect.width) * W;
+        let best = coords[0];
+        let bestDist = Infinity;
+        for (const c of coords) {
+          const d = Math.abs(c.x - svgX);
+          if (d < bestDist) { bestDist = d; best = c; }
+        }
+        hoverLine.setAttribute('x1', best.x.toFixed(1));
+        hoverLine.setAttribute('x2', best.x.toFixed(1));
+        hoverLine.setAttribute('visibility', 'visible');
+        hoverDot.setAttribute('cx', best.x.toFixed(1));
+        hoverDot.setAttribute('cy', best.y.toFixed(1));
+        hoverDot.setAttribute('visibility', 'visible');
+        const valStr = formatMetricVal(best.p[historyMetric], meta);
+        setChartTooltip(`${formatTsShort(best.p.ts)} · ${meta.avgLabel}: ${valStr} (${best.p.nodes_online}/${best.p.nodes_total} online)`);
+      };
+      chartSvg.onmouseleave = () => {
+        hoverLine.setAttribute('visibility', 'hidden');
+        hoverDot.setAttribute('visibility', 'hidden');
+        setChartTooltip('');
+      };
       return;
     }
 
-    const vals = pts.map((p) => Number(p[historyMetric] || 0));
-    const latest = vals[vals.length - 1];
-    const minRaw = Math.min(...vals);
-    const maxRaw = Math.max(...vals);
-    const yMax = Math.max(meta.minMax, maxRaw * 1.15);
-    const yMin = meta.unit === '%' ? 0 : Math.max(0, Math.floor(minRaw * 0.85));
+    // Per-host or All-servers comparison mode
+    const allHostNames = Object.keys(historySeries || {}).sort();
+    renderChartLegend(allHostNames);
+
+    const activeHosts = historyScope === 'all'
+      ? allHostNames.filter((h) => !hiddenHosts.has(h))
+      : allHostNames.filter((h) => h === historyScope);
+
+    const seriesList = activeHosts
+      .map((h) => ({ host: h, color: hostColor(allHostNames.indexOf(h)), pts: historySeries[h] || [] }))
+      .filter((s) => s.pts.length > 0);
+
+    if (seriesList.length === 0) {
+      if (chartHeadline) {
+        chartHeadline.textContent = historyScope === 'all'
+          ? `${meta.label} (All Servers)`
+          : `${shortHost(historyScope)} · ${meta.label}: -`;
+      }
+      if (chartSub) chartSub.textContent = 'Collecting per-server 1m samples...';
+      return;
+    }
+
+    let minTs = Infinity;
+    let maxTs = -Infinity;
+    let minVal = Infinity;
+    let maxVal = -Infinity;
+    for (const s of seriesList) {
+      for (const p of s.pts) {
+        if (p.ts < minTs) minTs = p.ts;
+        if (p.ts > maxTs) maxTs = p.ts;
+        const v = Number(p[meta.nodeKey] || 0);
+        if (v < minVal) minVal = v;
+        if (v > maxVal) maxVal = v;
+      }
+    }
+    const yMax = Math.max(meta.minMax, maxVal * 1.15);
+    const yMin = meta.unit === '%' ? 0 : Math.max(0, Math.floor(minVal * 0.85));
     const ySpan = Math.max(0.001, yMax - yMin);
+    const tsSpan = Math.max(1, maxTs - minTs);
 
-    if (chartHeadline) {
-      chartHeadline.textContent = `${meta.label}: ${formatMetricVal(latest, meta)}`;
-    }
-    if (chartSub) {
-      const rangeStr = pts.length > 1
-        ? `min ${formatMetricVal(minRaw, meta)} · max ${formatMetricVal(maxRaw, meta)} · ${pts.length} pts`
-        : 'Collecting 1m samples...';
-      chartSub.textContent = rangeStr;
-    }
-
-    const defs = document.createElementNS(ns, 'defs');
-    const grad = document.createElementNS(ns, 'linearGradient');
-    grad.setAttribute('id', 'fleet-chart-fill');
-    grad.setAttribute('x1', '0');
-    grad.setAttribute('y1', '0');
-    grad.setAttribute('x2', '0');
-    grad.setAttribute('y2', '1');
-    const s1 = document.createElementNS(ns, 'stop');
-    s1.setAttribute('offset', '0%');
-    s1.setAttribute('stop-color', meta.color);
-    s1.setAttribute('stop-opacity', '0.24');
-    const s2 = document.createElementNS(ns, 'stop');
-    s2.setAttribute('offset', '100%');
-    s2.setAttribute('stop-color', meta.color);
-    s2.setAttribute('stop-opacity', '0.01');
-    grad.append(s1, s2);
-    defs.appendChild(grad);
-    chartSvg.appendChild(defs);
-
-    // Subtle horizontal gridlines + Y labels (top, mid, bottom)
-    for (const frac of [0, 0.5, 1]) {
-      const y = padT + plotH * (1 - frac);
-      const line = document.createElementNS(ns, 'line');
-      line.setAttribute('x1', String(padL));
-      line.setAttribute('x2', String(W - padR));
-      line.setAttribute('y1', y.toFixed(1));
-      line.setAttribute('y2', y.toFixed(1));
-      line.setAttribute('stroke', 'currentColor');
-      line.setAttribute('stroke-opacity', frac === 0 ? '0.18' : '0.09');
-      line.setAttribute('stroke-dasharray', frac === 0 ? '' : '3 4');
-      chartSvg.appendChild(line);
-
-      const lbl = document.createElementNS(ns, 'text');
-      lbl.setAttribute('x', String(padL - 6));
-      lbl.setAttribute('y', (y + 3.5).toFixed(1));
-      lbl.setAttribute('text-anchor', 'end');
-      lbl.setAttribute('fill', 'currentColor');
-      lbl.setAttribute('fill-opacity', '0.55');
-      lbl.setAttribute('font-size', '10');
-      lbl.textContent = formatMetricVal(yMin + ySpan * frac, meta);
-      chartSvg.appendChild(lbl);
+    if (seriesList.length === 1) {
+      const only = seriesList[0];
+      const latestVal = Number(only.pts[only.pts.length - 1][meta.nodeKey] || 0);
+      if (chartHeadline) chartHeadline.textContent = `${shortHost(only.host)} · ${meta.label}: ${formatMetricVal(latestVal, meta)}`;
+      if (chartSub) {
+        chartSub.textContent = only.pts.length > 1
+          ? `min ${formatMetricVal(minVal, meta)} · max ${formatMetricVal(maxVal, meta)} · ${only.pts.length} pts`
+          : 'Collecting 1m samples...';
+      }
+    } else {
+      if (chartHeadline) chartHeadline.textContent = `${meta.label} · ${seriesList.length} servers`;
+      if (chartSub) chartSub.textContent = `range ${formatMetricVal(minVal, meta)} - ${formatMetricVal(maxVal, meta)} (click legend to toggle)`;
     }
 
-    const coords = pts.map((p, i) => {
-      const x = pts.length === 1
-        ? padL + plotW / 2
-        : padL + (i / (pts.length - 1)) * plotW;
-      const y = padT + plotH * (1 - (Number(p[historyMetric] || 0) - yMin) / ySpan);
-      return { x, y, p };
+    drawGrid(yMin, ySpan);
+
+    const renderedSeries = seriesList.map((s) => {
+      const coords = s.pts.map((p) => {
+        const x = maxTs === minTs ? padL + plotW / 2 : padL + ((p.ts - minTs) / tsSpan) * plotW;
+        const val = Number(p[meta.nodeKey] || 0);
+        const y = padT + plotH * (1 - (val - yMin) / ySpan);
+        return { x, y, ts: p.ts, val };
+      });
+      if (coords.length > 1) {
+        const linePath = coords.map((c, i) => `${i === 0 ? 'M' : 'L'}${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' ');
+        const stroke = document.createElementNS(ns, 'path');
+        stroke.setAttribute('d', linePath);
+        stroke.setAttribute('fill', 'none');
+        stroke.setAttribute('stroke', s.color);
+        stroke.setAttribute('stroke-width', seriesList.length === 1 ? '2.2' : '1.6');
+        stroke.setAttribute('stroke-opacity', seriesList.length === 1 ? '1' : '0.88');
+        stroke.setAttribute('stroke-linejoin', 'round');
+        stroke.setAttribute('stroke-linecap', 'round');
+        chartSvg.appendChild(stroke);
+      }
+      const lastC = coords[coords.length - 1];
+      const dot = document.createElementNS(ns, 'circle');
+      dot.setAttribute('cx', lastC.x.toFixed(1));
+      dot.setAttribute('cy', lastC.y.toFixed(1));
+      dot.setAttribute('r', seriesList.length === 1 ? '3.5' : '2.6');
+      dot.setAttribute('fill', s.color);
+      chartSvg.appendChild(dot);
+      return { host: s.host, color: s.color, coords };
     });
 
-    if (coords.length > 1) {
-      const linePath = coords.map((c, i) => `${i === 0 ? 'M' : 'L'}${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' ');
-      const areaPath = `${linePath} L${coords[coords.length - 1].x.toFixed(1)},${(padT + plotH).toFixed(1)} L${coords[0].x.toFixed(1)},${(padT + plotH).toFixed(1)} Z`;
+    drawXLabels(minTs, maxTs);
 
-      const area = document.createElementNS(ns, 'path');
-      area.setAttribute('d', areaPath);
-      area.setAttribute('fill', 'url(#fleet-chart-fill)');
-      chartSvg.appendChild(area);
-
-      const stroke = document.createElementNS(ns, 'path');
-      stroke.setAttribute('d', linePath);
-      stroke.setAttribute('fill', 'none');
-      stroke.setAttribute('stroke', meta.color);
-      stroke.setAttribute('stroke-width', '2');
-      stroke.setAttribute('stroke-linejoin', 'round');
-      stroke.setAttribute('stroke-linecap', 'round');
-      chartSvg.appendChild(stroke);
-    }
-
-    // Latest point dot
-    const lastC = coords[coords.length - 1];
-    const dot = document.createElementNS(ns, 'circle');
-    dot.setAttribute('cx', lastC.x.toFixed(1));
-    dot.setAttribute('cy', lastC.y.toFixed(1));
-    dot.setAttribute('r', '3.5');
-    dot.setAttribute('fill', meta.color);
-    chartSvg.appendChild(dot);
-
-    // X-axis start / end labels
-    const firstLbl = document.createElementNS(ns, 'text');
-    firstLbl.setAttribute('x', String(padL));
-    firstLbl.setAttribute('y', String(H - 3));
-    firstLbl.setAttribute('fill', 'currentColor');
-    firstLbl.setAttribute('fill-opacity', '0.5');
-    firstLbl.setAttribute('font-size', '10');
-    firstLbl.textContent = formatTsShort(pts[0].ts);
-    chartSvg.appendChild(firstLbl);
-
-    if (pts.length > 1) {
-      const lastLbl = document.createElementNS(ns, 'text');
-      lastLbl.setAttribute('x', String(W - padR));
-      lastLbl.setAttribute('y', String(H - 3));
-      lastLbl.setAttribute('text-anchor', 'end');
-      lastLbl.setAttribute('fill', 'currentColor');
-      lastLbl.setAttribute('fill-opacity', '0.5');
-      lastLbl.setAttribute('font-size', '10');
-      lastLbl.textContent = formatTsShort(pts[pts.length - 1].ts);
-      chartSvg.appendChild(lastLbl);
-    }
-
-    // Hover crosshair + dot
     const hoverLine = document.createElementNS(ns, 'line');
     hoverLine.setAttribute('y1', String(padT));
     hoverLine.setAttribute('y2', String(padT + plotH));
-    hoverLine.setAttribute('stroke', meta.color);
-    hoverLine.setAttribute('stroke-opacity', '0.45');
+    hoverLine.setAttribute('stroke', 'currentColor');
+    hoverLine.setAttribute('stroke-opacity', '0.35');
     hoverLine.setAttribute('stroke-dasharray', '2 3');
     hoverLine.setAttribute('visibility', 'hidden');
-
-    const hoverDot = document.createElementNS(ns, 'circle');
-    hoverDot.setAttribute('r', '4');
-    hoverDot.setAttribute('fill', meta.color);
-    hoverDot.setAttribute('visibility', 'hidden');
-    chartSvg.append(hoverLine, hoverDot);
+    chartSvg.appendChild(hoverLine);
 
     chartSvg.onmousemove = (ev) => {
       const rect = chartSvg.getBoundingClientRect();
       if (!rect.width) return;
       const svgX = ((ev.clientX - rect.left) / rect.width) * W;
-      let best = coords[0];
-      let bestDist = Infinity;
-      for (const c of coords) {
-        const d = Math.abs(c.x - svgX);
-        if (d < bestDist) { bestDist = d; best = c; }
-      }
-      hoverLine.setAttribute('x1', best.x.toFixed(1));
-      hoverLine.setAttribute('x2', best.x.toFixed(1));
+      const targetTs = maxTs === minTs ? minTs : minTs + ((svgX - padL) / plotW) * tsSpan;
+      hoverLine.setAttribute('x1', Math.max(padL, Math.min(W - padR, svgX)).toFixed(1));
+      hoverLine.setAttribute('x2', Math.max(padL, Math.min(W - padR, svgX)).toFixed(1));
       hoverLine.setAttribute('visibility', 'visible');
-      hoverDot.setAttribute('cx', best.x.toFixed(1));
-      hoverDot.setAttribute('cy', best.y.toFixed(1));
-      hoverDot.setAttribute('visibility', 'visible');
-      if (chartTooltip && chartWrap) {
-        const valStr = formatMetricVal(best.p[historyMetric], meta);
-        chartTooltip.textContent = `${formatTsShort(best.p.ts)} · ${meta.label}: ${valStr} (${best.p.nodes_online}/${best.p.nodes_total} online)`;
-        chartTooltip.hidden = false;
+
+      const hits = [];
+      for (const s of renderedSeries) {
+        let best = s.coords[0];
+        let bestD = Infinity;
+        for (const c of s.coords) {
+          const d = Math.abs(c.ts - targetTs);
+          if (d < bestD) { bestD = d; best = c; }
+        }
+        hits.push({ host: shortHost(s.host), val: best.val, ts: best.ts });
       }
+      hits.sort((a, b) => b.val - a.val);
+      const tsStr = formatTsShort(hits[0].ts);
+      const topSummary = hits.slice(0, 5).map((h) => `${h.host}: ${formatMetricVal(h.val, meta)}`).join(' · ');
+      const suffix = hits.length > 5 ? ` (+${hits.length - 5} more)` : '';
+      setChartTooltip(`${tsStr} · ${topSummary}${suffix}`);
     };
     chartSvg.onmouseleave = () => {
       hoverLine.setAttribute('visibility', 'hidden');
-      hoverDot.setAttribute('visibility', 'hidden');
-      if (chartTooltip) chartTooltip.hidden = true;
+      setChartTooltip('');
     };
   }
 
   async function fetchHistory() {
     try {
-      const resp = await fetch(`/api/v1/history?hours=${historyHours}`, { cache: 'no-store' });
+      const hostsQs = historyScope === 'avg' ? '' : `&hosts=${encodeURIComponent(historyScope)}`;
+      const resp = await fetch(`/api/v1/history?hours=${historyHours}${hostsQs}`, { cache: 'no-store' });
       if (!resp.ok) return;
       const data = await resp.json();
       historyPoints = Array.isArray(data.points) ? data.points : [];
+      if (data.series && typeof data.series === 'object') {
+        historySeries = data.series;
+      }
       renderHistoryChart();
     } catch (_e) {}
+  }
+
+  if (chartScopeSelect) {
+    syncChartScopeOptions();
+    chartScopeSelect.addEventListener('change', () => {
+      historyScope = chartScopeSelect.value || 'avg';
+      hiddenHosts.clear();
+      void fetchHistory();
+    });
   }
 
   for (const btn of chartMetricBtns) {
@@ -1646,6 +1884,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       }
       if (emptyRow) frag.appendChild(emptyRow);
       tbody.replaceChildren(frag);
+      syncChartScopeOptions();
       applySort();
       applyFilter(true);
     } catch (err) {
@@ -1931,7 +2170,14 @@ h1 {{ margin: 0; font-size: 1.18rem; font-weight: 700; letter-spacing: -0.015em;
 .seg-btn[aria-pressed="true"] {{ background: var(--accent-solid-bg); color: var(--accent-solid-fg); }}
 .chart-svg-wrap {{ position: relative; inline-size: 100%; }}
 #fleet-history-svg {{ display: block; inline-size: 100%; block-size: 112px; color: var(--text); }}
-.chart-tooltip {{ font-size: 0.74rem; color: var(--muted); text-align: right; min-block-size: 1.05rem; margin-top: 0.1rem; font-variant-numeric: tabular-nums; }}
+.chart-select {{ padding: 0.22rem 0.5rem; border: 1px solid var(--border); border-radius: 7px; background: var(--bg); color: var(--text); font-size: 0.75rem; font-weight: 600; cursor: pointer; }}
+.chart-tooltip {{ font-size: 0.74rem; color: var(--muted); text-align: right; block-size: 1.25rem; line-height: 1.25rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; opacity: 0; transition: opacity 0.12s ease; pointer-events: none; }}
+.chart-tooltip.active {{ opacity: 1; }}
+.chart-legend {{ display: flex; flex-wrap: wrap; gap: 0.3rem; margin-top: 0.25rem; padding-top: 0.35rem; border-top: 1px solid var(--border); }}
+.legend-chip {{ display: inline-flex; align-items: center; gap: 0.3rem; padding: 0.14rem 0.48rem; border: 1px solid var(--border); border-radius: 999px; background: var(--bg); color: var(--text); font-size: 0.72rem; font-weight: 600; cursor: pointer; }}
+.legend-chip:hover {{ border-color: var(--control-border); }}
+.legend-off {{ opacity: 0.38; text-decoration: line-through; }}
+.legend-dot {{ inline-size: 7px; block-size: 7px; border-radius: 50%; flex-shrink: 0; }}
 table {{ width: 100%; border-collapse: separate; border-spacing: 0; font-size: 0.855rem; font-variant-numeric: tabular-nums; }}
 th, td {{ text-align: left; padding: 0.44rem 0.52rem; border-bottom: 1px solid var(--border); white-space: nowrap; vertical-align: middle; }}
 th {{ background: var(--surface-alt); font-weight: 600; font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }}
@@ -2086,6 +2332,11 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
       <span id="chart-sub" class="chart-sub">Loading history...</span>
     </div>
     <div class="chart-controls">
+      <label class="sr-only" for="chart-scope-select">Chart server scope</label>
+      <select id="chart-scope-select" class="chart-select" title="Choose Fleet Avg, All Servers, or a single server">
+        <option value="avg">Fleet Avg</option>
+        <option value="all">All Servers</option>
+      </select>
       <div class="seg-group" role="group" aria-label="Chart metric">
         <button type="button" class="seg-btn chart-metric-btn" data-metric="avg_cpu" aria-pressed="true">CPU %</button>
         <button type="button" class="seg-btn chart-metric-btn" data-metric="avg_ram" aria-pressed="false">RAM %</button>
@@ -2103,7 +2354,8 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
   </div>
   <div id="fleet-chart-wrap" class="chart-svg-wrap">
     <svg id="fleet-history-svg" viewBox="0 0 1000 112" preserveAspectRatio="none" role="img" aria-label="Historical fleet telemetry chart"></svg>
-    <div id="chart-tooltip" class="chart-tooltip" hidden></div>
+    <div id="chart-tooltip" class="chart-tooltip" aria-live="off"></div>
+    <div id="chart-legend" class="chart-legend" hidden></div>
   </div>
 </section>
 <div class="toolbar">

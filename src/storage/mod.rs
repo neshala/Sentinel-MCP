@@ -1170,6 +1170,123 @@ impl Storage {
         Ok(())
     }
 
+    /// Record a per-node historical telemetry point at most once per 60 seconds per host,
+    /// pruning entries older than 7 days.
+    pub fn record_fleet_node_history_if_due(
+        &self,
+        report: &FleetNodeReport,
+        now: i64,
+    ) -> Result<(), StorageError> {
+        let conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let last_ts: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(ts), 0) FROM fleet_node_history WHERE hostname = ?1",
+                params![report.hostname],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if now.saturating_sub(last_ts) < 60 {
+            return Ok(());
+        }
+
+        conn.execute(
+            r#"
+            INSERT OR REPLACE INTO fleet_node_history
+                (hostname, ts, cpu, ram, disk, critical_cves, kev_cves)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "#,
+            params![
+                report.hostname,
+                now,
+                report.cpu_usage_percent as f64,
+                report.ram_usage_percent(),
+                report.disk_max_used_percent,
+                report.critical_cves as i64,
+                report.kev_cves as i64,
+            ],
+        )?;
+
+        let prune_cutoff = now.saturating_sub(7 * 86_400);
+        conn.execute(
+            "DELETE FROM fleet_node_history WHERE ts < ?1",
+            params![prune_cutoff],
+        )?;
+        Ok(())
+    }
+
+    /// Query per-node historical points since `since_ts`, grouped by hostname and downsampled
+    /// to at most `max_points_per_host` points per server.
+    pub fn list_fleet_node_history(
+        &self,
+        since_ts: i64,
+        hosts_filter: Option<&[String]>,
+        max_points_per_host: usize,
+    ) -> Result<std::collections::BTreeMap<String, Vec<FleetNodeHistoryPoint>>, StorageError> {
+        use std::collections::{BTreeMap, HashSet};
+
+        let filter_set: Option<HashSet<&str>> =
+            hosts_filter.map(|list| list.iter().map(String::as_str).collect());
+
+        let mut grouped: BTreeMap<String, Vec<FleetNodeHistoryPoint>> =
+            self.with_reader(|conn| {
+                let mut stmt = conn.prepare_cached(
+                    r#"
+                SELECT hostname, ts, cpu, ram, disk, critical_cves, kev_cves
+                FROM fleet_node_history
+                WHERE ts >= ?1
+                ORDER BY hostname ASC, ts ASC
+                "#,
+                )?;
+                let rows = stmt.query_map(params![since_ts], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        FleetNodeHistoryPoint {
+                            ts: r.get(1)?,
+                            cpu: r.get::<_, f64>(2)? as f32,
+                            ram: r.get::<_, f64>(3)? as f32,
+                            disk: r.get::<_, f64>(4)? as f32,
+                            critical_cves: r.get::<_, i64>(5)?.max(0) as usize,
+                            kev_cves: r.get::<_, i64>(6)?.max(0) as usize,
+                        },
+                    ))
+                })?;
+
+                let mut map: BTreeMap<String, Vec<FleetNodeHistoryPoint>> = BTreeMap::new();
+                for row in rows {
+                    let (host, pt) = row?;
+                    if let Some(ref set) = filter_set {
+                        if !set.contains(host.as_str()) {
+                            continue;
+                        }
+                    }
+                    map.entry(host).or_default().push(pt);
+                }
+                Ok(map)
+            })?;
+
+        if max_points_per_host > 1 {
+            for pts in grouped.values_mut() {
+                if pts.len() > max_points_per_host {
+                    let step = (pts.len() as f64) / (max_points_per_host as f64);
+                    let mut sampled = Vec::with_capacity(max_points_per_host);
+                    for i in 0..max_points_per_host {
+                        let idx = ((i as f64) * step).floor() as usize;
+                        sampled.push(pts[idx.min(pts.len() - 1)].clone());
+                    }
+                    if let Some(last) = pts.last() {
+                        if sampled.last().map(|p| p.ts) != Some(last.ts) {
+                            if let Some(slot) = sampled.last_mut() {
+                                *slot = last.clone();
+                            }
+                        }
+                    }
+                    *pts = sampled;
+                }
+            }
+        }
+        Ok(grouped)
+    }
+
     /// Query historical fleet aggregate points since `since_ts` (ascending by timestamp).
     pub fn list_fleet_history(
         &self,
@@ -1235,6 +1352,17 @@ pub struct FleetHistoryPoint {
     pub max_disk: f32,
     pub total_critical: usize,
     pub total_kev: usize,
+}
+
+/// One historical per-node telemetry point stored in SQLite.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct FleetNodeHistoryPoint {
+    pub ts: i64,
+    pub cpu: f32,
+    pub ram: f32,
+    pub disk: f32,
+    pub critical_cves: usize,
+    pub kev_cves: usize,
 }
 
 /// Recursive CTE loose index scan over `idx_endpoint_checks_name_id_desc`.
