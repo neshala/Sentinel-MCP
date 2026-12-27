@@ -291,6 +291,10 @@ pub struct FleetNodeReport {
     pub endpoints: Vec<EndpointCheckResult>,
     #[serde(default)]
     pub databases: Vec<DatabaseCheckResult>,
+    /// When true, `top_cves` and `eol_findings` were omitted from this heartbeat because they
+    /// are unchanged since the previous push; the Hub preserves the previously stored lists.
+    #[serde(default)]
+    pub security_unchanged: bool,
 }
 
 /// Lightweight fleet node counter summary fetched without deserializing full CVE/EOL JSON payloads.

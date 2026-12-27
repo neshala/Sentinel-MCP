@@ -136,6 +136,8 @@ struct IngestState {
     storage: Storage,
     hmac_secret: Option<Arc<String>>,
     stale_after_secs: i64,
+    last_agg_ts: Arc<std::sync::atomic::AtomicI64>,
+    last_node_ts: Arc<Mutex<HashMap<String, i64>>>,
 }
 
 #[derive(Clone)]
@@ -219,7 +221,9 @@ impl FleetMcpServer {
         Parameters(params): Parameters<ListFleetNodesParams>,
     ) -> CallToolResult {
         let storage = self.storage.clone();
-        let nodes = match tokio::task::spawn_blocking(move || storage.list_fleet_nodes()).await {
+        let nodes = match tokio::task::spawn_blocking(move || storage.list_fleet_node_overviews())
+            .await
+        {
             Ok(Ok(list)) => list,
             Ok(Err(err)) => {
                 return CallToolResult::error(vec![ContentBlock::text(err.to_string())])
@@ -306,7 +310,9 @@ impl FleetMcpServer {
         Parameters(params): Parameters<SearchFleetCvesParams>,
     ) -> CallToolResult {
         let storage = self.storage.clone();
-        let nodes = match tokio::task::spawn_blocking(move || storage.list_fleet_nodes()).await {
+        let nodes = match tokio::task::spawn_blocking(move || storage.list_fleet_node_overviews())
+            .await
+        {
             Ok(Ok(list)) => list,
             Ok(Err(err)) => {
                 return CallToolResult::error(vec![ContentBlock::text(err.to_string())])
@@ -332,7 +338,11 @@ impl FleetMcpServer {
             .filter(|s| !s.is_empty());
 
         let mut matches = Vec::new();
-        for node in nodes {
+        const MAX_SEARCH_RESULTS: usize = 500;
+        'outer: for node in nodes {
+            if node.top_cves.is_empty() {
+                continue;
+            }
             if let Some(t) = tag_filter {
                 if !node.tags.iter().any(|nt| nt.eq_ignore_ascii_case(t)) {
                     continue;
@@ -363,6 +373,9 @@ impl FleetMcpServer {
                     "ecosystem": cve.ecosystem,
                     "summary": cve.summary,
                 }));
+                if matches.len() >= MAX_SEARCH_RESULTS {
+                    break 'outer;
+                }
             }
         }
 
@@ -380,7 +393,9 @@ impl FleetMcpServer {
         Parameters(params): Parameters<FleetEolParams>,
     ) -> CallToolResult {
         let storage = self.storage.clone();
-        let nodes = match tokio::task::spawn_blocking(move || storage.list_fleet_nodes()).await {
+        let nodes = match tokio::task::spawn_blocking(move || storage.list_fleet_node_overviews())
+            .await
+        {
             Ok(Ok(list)) => list,
             Ok(Err(err)) => {
                 return CallToolResult::error(vec![ContentBlock::text(err.to_string())])
@@ -478,6 +493,8 @@ pub fn build_hub_router(
         storage,
         hmac_secret: hmac_secret.filter(|s| !s.trim().is_empty()).map(Arc::new),
         stale_after_secs,
+        last_agg_ts: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+        last_node_ts: Arc::new(Mutex::new(HashMap::new())),
     };
 
     let ingest_routes = Router::new()
@@ -580,70 +597,97 @@ async fn handle_ingest(
     headers: HeaderMap,
     body: Bytes,
 ) -> StatusCode {
-    if let Some(ref secret) = state.hmac_secret {
-        let expected = compute_hmac_signature(secret, &body);
-        let provided = headers
-            .get("x-sentinel-signature-256")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        // Compare HMAC signatures in constant time via HMAC-SHA256 digest verification.
-        let verifier = HubAuthState::new(&expected);
-        if !verifier.verify(provided) {
-            warn!("fleet ingest rejected due to invalid X-Sentinel-Signature-256");
-            return StatusCode::UNAUTHORIZED;
-        }
-    }
-
-    let Ok(report) = serde_json::from_slice::<FleetNodeReport>(&body) else {
-        return StatusCode::BAD_REQUEST;
-    };
-    if !is_valid_hostname(&report.hostname) {
-        warn!("fleet ingest rejected due to invalid hostname");
-        return StatusCode::BAD_REQUEST;
-    }
-
+    let provided_sig = headers
+        .get("x-sentinel-signature-256")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let hmac_secret = state.hmac_secret.clone();
     let now = Utc::now().timestamp();
-    if report.reported_at > now + MAX_INGEST_FUTURE_SKEW_SECS
-        || report.reported_at < now - MAX_INGEST_PAST_AGE_SECS
-    {
-        warn!(
-            hostname = %report.hostname,
-            reported_at = report.reported_at,
-            now = now,
-            "fleet ingest rejected due to out-of-window reported_at timestamp"
-        );
-        return StatusCode::BAD_REQUEST;
-    }
-
-    let hostname = report.hostname.clone();
     let storage = state.storage.clone();
     let stale_after = state.stale_after_secs;
+    let last_agg_ts = state.last_agg_ts.clone();
+    let last_node_ts = state.last_node_ts.clone();
+
+    // Offload HMAC verification, JSON deserialization, and SQLite write to blocking pool
+    // so large fleet payloads never stall Tokio async worker threads.
     match tokio::task::spawn_blocking(move || {
-        let (admitted, prev) = storage.upsert_fleet_node_returning_prev(&report)?;
-        if admitted {
-            let events = detect_fleet_events(prev.as_ref(), &report, now);
-            if !events.is_empty() {
-                let _ = storage.insert_fleet_events(&events);
+        if let Some(ref secret) = hmac_secret {
+            let expected = compute_hmac_signature(secret, &body);
+            let verifier = HubAuthState::new(&expected);
+            if !verifier.verify(&provided_sig) {
+                warn!("fleet ingest rejected due to invalid X-Sentinel-Signature-256");
+                return StatusCode::UNAUTHORIZED;
             }
-            let _ = storage.record_fleet_history_if_due(now, stale_after);
-            let _ = storage.record_fleet_node_history_if_due(&report, now);
         }
-        Ok::<bool, crate::storage::StorageError>(admitted)
+
+        let Ok(report) = serde_json::from_slice::<FleetNodeReport>(&body) else {
+            return StatusCode::BAD_REQUEST;
+        };
+        if !is_valid_hostname(&report.hostname) {
+            warn!("fleet ingest rejected due to invalid hostname");
+            return StatusCode::BAD_REQUEST;
+        }
+        if report.reported_at > now + MAX_INGEST_FUTURE_SKEW_SECS
+            || report.reported_at < now - MAX_INGEST_PAST_AGE_SECS
+        {
+            warn!(
+                hostname = %report.hostname,
+                reported_at = report.reported_at,
+                now = now,
+                "fleet ingest rejected due to out-of-window reported_at timestamp"
+            );
+            return StatusCode::BAD_REQUEST;
+        }
+
+        let record_node_hist = if let Ok(mut map) = last_node_ts.lock() {
+            let last = map.get(&report.hostname).copied().unwrap_or(0);
+            if now.saturating_sub(last) >= 60 {
+                map.insert(report.hostname.clone(), now);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let hostname = report.hostname.clone();
+        match storage.upsert_fleet_node_with_history(&report, Some(now), record_node_hist) {
+            Ok((true, prev)) => {
+                let events = detect_fleet_events(prev.as_ref(), &report, now);
+                if !events.is_empty() {
+                    let _ = storage.insert_fleet_events(&events);
+                }
+                let prev_agg = last_agg_ts.load(std::sync::atomic::Ordering::Relaxed);
+                if now.saturating_sub(prev_agg) >= 60
+                    && last_agg_ts
+                        .compare_exchange(
+                            prev_agg,
+                            now,
+                            std::sync::atomic::Ordering::Relaxed,
+                            std::sync::atomic::Ordering::Relaxed,
+                        )
+                        .is_ok()
+                {
+                    let _ = storage.record_fleet_history_if_due(now, stale_after);
+                }
+                info!(hostname = %hostname, "ingested fleet node report");
+                StatusCode::ACCEPTED
+            }
+            Ok((false, _)) => {
+                warn!(hostname = %hostname, "fleet hub reached maximum tracked node capacity");
+                StatusCode::INSUFFICIENT_STORAGE
+            }
+            Err(err) => {
+                warn!(hostname = %hostname, error = %err, "failed to store fleet node report");
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        }
     })
     .await
     {
-        Ok(Ok(true)) => {
-            info!(hostname = %hostname, "ingested fleet node report");
-            StatusCode::ACCEPTED
-        }
-        Ok(Ok(false)) => {
-            warn!(hostname = %hostname, "fleet hub reached maximum tracked node capacity");
-            StatusCode::INSUFFICIENT_STORAGE
-        }
-        Ok(Err(err)) => {
-            warn!(hostname = %hostname, error = %err, "failed to store fleet node report");
-            StatusCode::INTERNAL_SERVER_ERROR
-        }
+        Ok(status) => status,
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
@@ -749,8 +793,14 @@ async fn handle_fleet_node_report(
     }
     let storage = state.storage.clone();
     let stale_after = state.stale_after_secs;
-    match tokio::task::spawn_blocking(move || storage.get_fleet_node(&hostname)).await {
-        Ok(Ok(Some(node))) => Html(render_fleet_node_html(&node, stale_after)).into_response(),
+    match tokio::task::spawn_blocking(move || {
+        storage
+            .get_fleet_node(&hostname)
+            .map(|opt| opt.map(|node| render_fleet_node_html(&node, stale_after)))
+    })
+    .await
+    {
+        Ok(Ok(Some(html))) => Html(html).into_response(),
         Ok(Ok(None)) => StatusCode::NOT_FOUND.into_response(),
         _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
@@ -758,7 +808,7 @@ async fn handle_fleet_node_report(
 
 async fn handle_list_nodes(State(state): State<ReadState>) -> Json<serde_json::Value> {
     let storage = state.storage.clone();
-    let nodes = tokio::task::spawn_blocking(move || storage.list_fleet_nodes())
+    let nodes = tokio::task::spawn_blocking(move || storage.list_fleet_node_overviews())
         .await
         .ok()
         .and_then(Result::ok)
@@ -851,8 +901,8 @@ async fn handle_list_history(State(state): State<ReadState>, uri: Uri) -> Json<s
             }
         };
 
+        let filter = if want_series { build_filter() } else { None };
         let mut series_map = if want_series {
-            let filter = build_filter();
             storage
                 .list_fleet_node_history(since_ts, filter.as_deref(), 160)
                 .unwrap_or_default()
@@ -860,14 +910,15 @@ async fn handle_list_history(State(state): State<ReadState>, uri: Uri) -> Json<s
             std::collections::BTreeMap::new()
         };
 
-        if want_series && series_map.is_empty() {
-            if let Ok(nodes) = storage.list_fleet_nodes() {
+        // Only seed node history when requesting `hosts=all` on a brand-new Hub with zero rows;
+        // never fall back to full-fleet deserialization when a specific hostname filter is empty.
+        if want_series && filter.is_none() && series_map.is_empty() {
+            if let Ok(nodes) = storage.list_fleet_node_overviews() {
                 for n in &nodes {
                     let _ = storage.record_fleet_node_history_if_due(n, now);
                 }
-                let filter = build_filter();
                 series_map = storage
-                    .list_fleet_node_history(since_ts, filter.as_deref(), 160)
+                    .list_fleet_node_history(since_ts, None, 160)
                     .unwrap_or_default();
             }
         }
@@ -885,12 +936,14 @@ async fn handle_list_history(State(state): State<ReadState>, uri: Uri) -> Json<s
 
 async fn handle_fleet_report(State(state): State<ReadState>) -> Html<String> {
     let storage = state.storage.clone();
-    let nodes = tokio::task::spawn_blocking(move || storage.list_fleet_nodes())
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default();
-    Html(render_fleet_html(&nodes, state.stale_after_secs))
+    let stale_after = state.stale_after_secs;
+    let html = tokio::task::spawn_blocking(move || {
+        let nodes = storage.list_fleet_node_overviews().unwrap_or_default();
+        render_fleet_html(&nodes, stale_after)
+    })
+    .await
+    .unwrap_or_default();
+    Html(html)
 }
 
 async fn hub_auth_middleware(
@@ -1017,6 +1070,7 @@ mod tests {
             }],
             endpoints: vec![],
             databases: vec![],
+            security_unchanged: false,
         };
 
         // 1. Push with wrong HMAC secret -> rejected 401

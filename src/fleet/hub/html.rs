@@ -112,16 +112,17 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
   const ctrlColHeader = document.getElementById('ctrl-col-header');
   const hubSettingsBtn = document.getElementById('ctrl-hub-settings');
 
-  // Settings / GUI / Raw TOML / MCP Dialog elements
+  // Settings / Config (Raw <-> GUI toggle) + MCP Dialog elements
   const settingsDialog = document.getElementById('settings-dialog');
   const settingsTitle = document.getElementById('settings-title');
   const settingsSub = document.getElementById('settings-sub');
   const settingsCloseBtn = document.getElementById('settings-close');
-  const settingsTabGui = document.getElementById('settings-tab-gui');
-  const settingsTabRaw = document.getElementById('settings-tab-raw');
+  const settingsTabConfig = document.getElementById('settings-tab-config');
   const settingsTabMcp = document.getElementById('settings-tab-mcp');
-  const settingsPaneGui = document.getElementById('settings-pane-gui');
+  const settingsModeToggle = document.getElementById('settings-mode-toggle');
+  const settingsPaneConfig = document.getElementById('settings-pane-config');
   const settingsPaneRaw = document.getElementById('settings-pane-raw');
+  const settingsPaneGui = document.getElementById('settings-pane-gui');
   const settingsPaneMcp = document.getElementById('settings-pane-mcp');
   const settingsGuiForm = document.getElementById('settings-gui-form');
   const settingsEditor = document.getElementById('settings-editor');
@@ -136,9 +137,12 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
   const mcpRevealBtn = document.getElementById('mcp-reveal-btn');
 
   let activeSettingsTarget = { host: '', kind: 'agent' };
-  let activeSettingsTab = 'gui';
+  let activeSettingsTab = 'config'; // 'config' | 'mcp'
+  let configEditorMode = 'raw'; // 'raw' | 'gui'
   let activeMcpData = null;
   let mcpRevealToken = false;
+  let lastScopeHostsKey = '';
+  let lastControlTrigger = null;
 
   function setLoading(active) {
     if (loadingEl) loadingEl.hidden = !active;
@@ -166,7 +170,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       : `${shown}/${total} servers`;
   }
 
-  function applyFilter(immediate) {
+  function applyFilter(immediate, announceLive = true) {
     if (!input) return;
     const q = input.value.trim().toLowerCase();
     const rows = dataRows();
@@ -177,6 +181,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       if (visible) shown++;
     }
     if (emptyRow) emptyRow.hidden = shown !== 0;
+    if (!announceLive) return;
     if (filterTimer) clearTimeout(filterTimer);
     if (immediate) {
       announce(shown, rows.length);
@@ -272,6 +277,11 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     const hosts = Array.from(new Set(
       dataRows().map((r) => r.dataset.hostname || '').filter(Boolean)
     )).sort();
+    const key = hosts.join('\n');
+    if (key === lastScopeHostsKey && chartScopeSelect.options.length > 0) {
+      return;
+    }
+    lastScopeHostsKey = key;
     const prev = historyScope;
     const frag = document.createDocumentFragment();
     const optAvg = document.createElement('option');
@@ -519,16 +529,10 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       hoverDot.setAttribute('visibility', 'hidden');
       chartSvg.append(hoverLine, hoverDot);
 
-      chartSvg.onmousemove = (ev) => {
-        const rect = chartSvg.getBoundingClientRect();
-        if (!rect.width) return;
-        const svgX = ((ev.clientX - rect.left) / rect.width) * W;
-        let best = coords[0];
-        let bestDist = Infinity;
-        for (const c of coords) {
-          const d = Math.abs(c.x - svgX);
-          if (d < bestDist) { bestDist = d; best = c; }
-        }
+      let kbIdx = coords.length - 1;
+      const highlightIdx = (idx) => {
+        const best = coords[Math.max(0, Math.min(coords.length - 1, idx))];
+        if (!best) return;
         hoverLine.setAttribute('x1', best.x.toFixed(1));
         hoverLine.setAttribute('x2', best.x.toFixed(1));
         hoverLine.setAttribute('visibility', 'visible');
@@ -537,6 +541,36 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
         hoverDot.setAttribute('visibility', 'visible');
         const valStr = formatMetricVal(best.p[historyMetric], meta);
         setChartTooltip(`${formatTsShort(best.p.ts)} · ${meta.avgLabel}: ${valStr} (${best.p.nodes_online}/${best.p.nodes_total} online)`);
+      };
+      chartSvg.onmousemove = (ev) => {
+        const rect = chartSvg.getBoundingClientRect();
+        if (!rect.width) return;
+        const svgX = ((ev.clientX - rect.left) / rect.width) * W;
+        let bestIdx = 0;
+        let bestDist = Infinity;
+        for (let i = 0; i < coords.length; i++) {
+          const d = Math.abs(coords[i].x - svgX);
+          if (d < bestDist) { bestDist = d; bestIdx = i; }
+        }
+        kbIdx = bestIdx;
+        highlightIdx(bestIdx);
+      };
+      chartSvg.onkeydown = (ev) => {
+        if (ev.key === 'ArrowLeft') {
+          ev.preventDefault();
+          kbIdx = Math.max(0, kbIdx - 1);
+          highlightIdx(kbIdx);
+        } else if (ev.key === 'ArrowRight') {
+          ev.preventDefault();
+          kbIdx = Math.min(coords.length - 1, kbIdx + 1);
+          highlightIdx(kbIdx);
+        }
+      };
+      chartSvg.onfocus = () => highlightIdx(kbIdx);
+      chartSvg.onblur = () => {
+        hoverLine.setAttribute('visibility', 'hidden');
+        hoverDot.setAttribute('visibility', 'hidden');
+        setChartTooltip('');
       };
       chartSvg.onmouseleave = () => {
         hoverLine.setAttribute('visibility', 'hidden');
@@ -827,12 +861,23 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       if (!window.confirm(`Stop sentinel-monitor agent on "${host}"?`)) return;
     } else if (action === 'onboard') {
       const target = (host || '').trim();
+      const errEl = document.getElementById('ctrl-onboard-error');
       if (!target) {
-        if (ctrlOnboardInput) ctrlOnboardInput.focus();
+        if (ctrlOnboardInput) {
+          ctrlOnboardInput.setAttribute('aria-invalid', 'true');
+          ctrlOnboardInput.focus();
+        }
+        if (errEl) {
+          errEl.textContent = 'Enter an SSH host alias (e.g. web-02) before onboarding.';
+          errEl.hidden = false;
+        }
         return;
       }
+      if (ctrlOnboardInput) ctrlOnboardInput.removeAttribute('aria-invalid');
+      if (errEl) { errEl.textContent = ''; errEl.hidden = true; }
       host = target;
     }
+    lastControlTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
     setControlsDisabled(true);
     if (ctrlOutputWrap && ctrlOutputCmd && ctrlOutputPre) {
@@ -1084,10 +1129,14 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
               eye.type = 'button';
               eye.className = 'ctrl-btn';
               eye.textContent = 'Show';
+              eye.setAttribute('aria-pressed', 'false');
+              eye.setAttribute('aria-label', `Show ${f.label}`);
               eye.addEventListener('click', () => {
                 const isPwd = inp.type === 'password';
                 inp.type = isPwd ? 'text' : 'password';
                 eye.textContent = isPwd ? 'Hide' : 'Show';
+                eye.setAttribute('aria-pressed', String(isPwd));
+                eye.setAttribute('aria-label', `${isPwd ? 'Hide' : 'Show'} ${f.label}`);
               });
               row.append(inp, eye);
               wrap.appendChild(row);
@@ -1146,28 +1195,53 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     }
   }
 
-  function switchSettingsTab(tab) {
-    if (activeSettingsTab === 'gui' && tab !== 'gui') {
+  function setConfigEditorMode(mode) {
+    if (configEditorMode === 'gui' && mode === 'raw') {
       applyGuiFormToToml();
-    } else if (activeSettingsTab === 'raw' && tab === 'gui' && settingsEditor) {
+    } else if (configEditorMode === 'raw' && mode === 'gui' && settingsEditor) {
       buildGuiFormFromToml(settingsEditor.value, activeSettingsTarget.kind);
     }
+    configEditorMode = mode;
+    if (settingsPaneRaw) settingsPaneRaw.hidden = mode !== 'raw';
+    if (settingsPaneGui) settingsPaneGui.hidden = mode !== 'gui';
+    if (settingsModeToggle) {
+      const isGui = mode === 'gui';
+      settingsModeToggle.textContent = isGui ? 'Raw TOML' : 'GUI';
+      settingsModeToggle.setAttribute('aria-pressed', String(isGui));
+      settingsModeToggle.title = isGui ? 'Switch to Raw TOML editor' : 'Switch to GUI form editor';
+    }
+  }
+
+  function switchSettingsTab(tab, moveFocus = false) {
+    if (activeSettingsTab === 'config' && configEditorMode === 'gui' && tab !== 'config') {
+      applyGuiFormToToml();
+    }
     activeSettingsTab = tab;
-    if (settingsTabGui) settingsTabGui.setAttribute('aria-selected', String(tab === 'gui'));
-    if (settingsTabRaw) settingsTabRaw.setAttribute('aria-selected', String(tab === 'raw'));
-    if (settingsTabMcp) settingsTabMcp.setAttribute('aria-selected', String(tab === 'mcp'));
-    if (settingsPaneGui) settingsPaneGui.hidden = tab !== 'gui';
-    if (settingsPaneRaw) settingsPaneRaw.hidden = tab !== 'raw';
-    if (settingsPaneMcp) settingsPaneMcp.hidden = tab !== 'mcp';
-    if (settingsFooter) settingsFooter.hidden = tab === 'mcp';
+    const isCfg = tab === 'config';
+    if (settingsTabConfig) {
+      settingsTabConfig.setAttribute('aria-selected', String(isCfg));
+      settingsTabConfig.tabIndex = isCfg ? 0 : -1;
+      if (moveFocus && isCfg) settingsTabConfig.focus();
+    }
+    if (settingsTabMcp) {
+      settingsTabMcp.setAttribute('aria-selected', String(!isCfg));
+      settingsTabMcp.tabIndex = !isCfg ? 0 : -1;
+      if (moveFocus && !isCfg) settingsTabMcp.focus();
+    }
+    if (settingsPaneConfig) settingsPaneConfig.hidden = !isCfg;
+    if (settingsPaneMcp) settingsPaneMcp.hidden = isCfg;
+    if (settingsModeToggle) settingsModeToggle.hidden = !isCfg;
+    if (settingsFooter) settingsFooter.hidden = !isCfg;
   }
 
   async function loadHostSettings(host, kind) {
     if (!controlMeta || !settingsDialog) return;
     activeSettingsTarget = { host, kind };
-    activeSettingsTab = 'gui';
+    activeSettingsTab = 'config';
+    configEditorMode = 'raw';
     mcpRevealToken = false;
-    switchSettingsTab('gui');
+    setConfigEditorMode('raw');
+    switchSettingsTab('config');
 
     if (settingsTitle) {
       settingsTitle.textContent = kind === 'hub' ? `Hub Settings (${host})` : `Server Settings (${host})`;
@@ -1219,7 +1293,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
 
   async function saveHostSettings() {
     if (!controlMeta || !settingsEditor || !settingsSaveBtn) return;
-    if (activeSettingsTab === 'gui') {
+    if (activeSettingsTab === 'config' && configEditorMode === 'gui') {
       applyGuiFormToToml();
     }
     settingsSaveBtn.disabled = true;
@@ -1253,9 +1327,28 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     }
   }
 
-  if (settingsTabGui) settingsTabGui.addEventListener('click', () => switchSettingsTab('gui'));
-  if (settingsTabRaw) settingsTabRaw.addEventListener('click', () => switchSettingsTab('raw'));
+  if (settingsTabConfig) settingsTabConfig.addEventListener('click', () => switchSettingsTab('config'));
   if (settingsTabMcp) settingsTabMcp.addEventListener('click', () => switchSettingsTab('mcp'));
+  if (settingsModeToggle) {
+    settingsModeToggle.addEventListener('click', () => {
+      setConfigEditorMode(configEditorMode === 'raw' ? 'gui' : 'raw');
+    });
+  }
+  const settingsTabList = document.querySelector('.modal-tabs[role="tablist"]');
+  if (settingsTabList) {
+    settingsTabList.addEventListener('keydown', (ev) => {
+      if (ev.key === 'ArrowRight' || ev.key === 'ArrowLeft') {
+        ev.preventDefault();
+        switchSettingsTab(activeSettingsTab === 'config' ? 'mcp' : 'config', true);
+      } else if (ev.key === 'Home') {
+        ev.preventDefault();
+        switchSettingsTab('config', true);
+      } else if (ev.key === 'End') {
+        ev.preventDefault();
+        switchSettingsTab('mcp', true);
+      }
+    });
+  }
   if (settingsSaveBtn) settingsSaveBtn.addEventListener('click', () => { void saveHostSettings(); });
   if (settingsReloadBtn) {
     settingsReloadBtn.addEventListener('click', () => {
@@ -1469,6 +1562,20 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     ctrlClearBtn.addEventListener('click', () => {
       ctrlOutputWrap.hidden = true;
       ctrlOutputPre.textContent = '';
+      if (lastControlTrigger && document.contains(lastControlTrigger)) {
+        lastControlTrigger.focus();
+      } else if (ctrlHostSelect) {
+        ctrlHostSelect.focus();
+      }
+    });
+  }
+  if (ctrlOnboardInput) {
+    ctrlOnboardInput.addEventListener('input', () => {
+      if (ctrlOnboardInput.value.trim()) {
+        ctrlOnboardInput.removeAttribute('aria-invalid');
+        const errEl = document.getElementById('ctrl-onboard-error');
+        if (errEl) { errEl.textContent = ''; errEl.hidden = true; }
+      }
     });
   }
 
@@ -1731,16 +1838,17 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     const urgentActive = activeIssues.filter((i) => Boolean(i.urgent));
     const badgeCount = unreadEvents.length + urgentActive.length;
 
+    const alertsSr = document.getElementById('fleet-alerts-sr');
     if (alertsBadge && alertsBtn) {
       if (badgeCount > 0) {
         alertsBadge.textContent = badgeCount > 99 ? '99+' : String(badgeCount);
         alertsBadge.hidden = false;
-        alertsBtn.setAttribute('aria-label', `Fleet alerts (${badgeCount} unread)`);
+        if (alertsSr) alertsSr.textContent = ` (${badgeCount} unread)`;
         document.title = `(${badgeCount}) ${BASE_TITLE}`;
       } else {
         alertsBadge.hidden = true;
         alertsBadge.textContent = '0';
-        alertsBtn.setAttribute('aria-label', 'Fleet alerts (no unread alerts)');
+        if (alertsSr) alertsSr.textContent = ' (no unread)';
         document.title = BASE_TITLE;
       }
     }
@@ -1811,11 +1919,30 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       }
     });
     document.addEventListener('keydown', (ev) => {
-      if (ev.key === 'Escape' && !alertsPanel.hidden) {
-        alertsPanel.hidden = true;
-        alertsBtn.setAttribute('aria-expanded', 'false');
-        alertsBtn.focus();
+      if (ev.key === 'Escape') {
+        if (!alertsPanel.hidden) {
+          alertsPanel.hidden = true;
+          alertsBtn.setAttribute('aria-expanded', 'false');
+          alertsBtn.focus();
+        }
+        if (toastRegion) {
+          for (const t of Array.from(toastRegion.querySelectorAll('.toast-card'))) {
+            if (typeof t.hidePopover === 'function') {
+              try { t.hidePopover(); } catch (_e) {}
+            }
+            t.remove();
+          }
+        }
       }
+    });
+    alertsPanel.addEventListener('focusout', () => {
+      window.setTimeout(() => {
+        const active = document.activeElement;
+        if (!alertsPanel.hidden && active && !alertsPanel.contains(active) && active !== alertsBtn) {
+          alertsPanel.hidden = true;
+          alertsBtn.setAttribute('aria-expanded', 'false');
+        }
+      }, 0);
     });
   }
 
@@ -1878,6 +2005,21 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       const kpiEol = document.getElementById('kpi-eol');
       if (kpiEol) kpiEol.textContent = String(totalEol);
 
+      // Preserve keyboard focus inside table across 30s auto-refresh.
+      let savedFocus = null;
+      const activeEl = document.activeElement;
+      if (activeEl && tbody.contains(activeEl)) {
+        const row = activeEl.closest('tr[data-hostname]');
+        if (row) {
+          savedFocus = {
+            host: row.dataset.hostname || '',
+            ariaLabel: activeEl.getAttribute('aria-label') || '',
+            isHostLink: activeEl.classList.contains('host-link'),
+            isHubPill: activeEl.classList.contains('hub-pill'),
+          };
+        }
+      }
+
       const frag = document.createDocumentFragment();
       for (const n of nodes) {
         frag.appendChild(renderNodeRow(n));
@@ -1886,7 +2028,22 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       tbody.replaceChildren(frag);
       syncChartScopeOptions();
       applySort();
-      applyFilter(true);
+      applyFilter(Boolean(_manual), Boolean(_manual));
+
+      if (savedFocus && savedFocus.host) {
+        const targetRow = dataRows().find((r) => r.dataset.hostname === savedFocus.host);
+        if (targetRow) {
+          let toFocus = null;
+          if (savedFocus.isHostLink) toFocus = targetRow.querySelector('a.host-link');
+          else if (savedFocus.isHubPill) toFocus = targetRow.querySelector('button.hub-pill');
+          else if (savedFocus.ariaLabel) {
+            toFocus = Array.from(targetRow.querySelectorAll('button')).find(
+              (b) => b.getAttribute('aria-label') === savedFocus.ariaLabel && !b.disabled
+            );
+          }
+          if (toFocus) toFocus.focus({ preventScroll: true });
+        }
+      }
     } catch (err) {
       const ts = new Date().toLocaleTimeString();
       const reason = err && err.name === 'TimeoutError'
@@ -1945,6 +2102,22 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
   void fetchAlerts();
   void fetchHistory();
   scheduleNext();
+  const cveTable = document.getElementById('cve-table');
+  if (cveTable) {
+    cveTable.addEventListener('click', (ev) => {
+      const btn = ev.target.closest('.summary-toggle');
+      if (!btn) return;
+      const cell = btn.closest('.summary-cell');
+      if (!cell) return;
+      const shortEl = cell.querySelector('.summary-short');
+      const fullEl = cell.querySelector('.summary-full');
+      const expanded = btn.getAttribute('aria-expanded') === 'true';
+      if (shortEl) shortEl.hidden = !expanded;
+      if (fullEl) fullEl.hidden = expanded;
+      btn.setAttribute('aria-expanded', String(!expanded));
+      btn.textContent = expanded ? 'Show all' : 'Show less';
+    });
+  }
 })();
 "#;
 
@@ -2039,6 +2212,22 @@ pub(super) const NODE_REPORT_SCRIPT: &str = r#"
       applyFilter(true);
     });
   }
+  const cveTable = document.getElementById('cve-table');
+  if (cveTable) {
+    cveTable.addEventListener('click', (ev) => {
+      const btn = ev.target.closest('.summary-toggle');
+      if (!btn) return;
+      const cell = btn.closest('.summary-cell');
+      if (!cell) return;
+      const shortEl = cell.querySelector('.summary-short');
+      const fullEl = cell.querySelector('.summary-full');
+      const expanded = btn.getAttribute('aria-expanded') === 'true';
+      if (shortEl) shortEl.hidden = !expanded;
+      if (fullEl) fullEl.hidden = expanded;
+      btn.setAttribute('aria-expanded', String(!expanded));
+      btn.textContent = expanded ? 'Show all' : 'Show less';
+    });
+  }
 })();
 "#;
 
@@ -2074,7 +2263,7 @@ pub fn render_fleet_html(nodes: &[FleetNodeReport], stale_after_secs: i64) -> St
   --surface: light-dark(#ffffff, #11161f);
   --surface-alt: light-dark(#f1f5f9, #171e2b);
   --border: light-dark(#e2e8f0, #222b3a);
-  --control-border: light-dark(#94a3b8, #475569);
+  --control-border: light-dark(#64748b, #6b7280);
   --text: light-dark(#0f172a, #e6edf3);
   --muted: light-dark(#475569, #8b98ab);
   --accent: light-dark(#0369a1, #38bdf8);
@@ -2101,6 +2290,8 @@ body {{ margin: 0; background: var(--bg); color: var(--text); line-height: 1.42;
 .container {{ max-inline-size: 1440px; margin-inline: auto; padding: 0.75rem 1.2rem 1.5rem; }}
 header {{ border-bottom: 1px solid var(--border); padding-bottom: 0.6rem; margin-bottom: 0.7rem; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.65rem; }}
 .brand-row {{ display: flex; align-items: center; gap: 0.65rem; }}
+.brand-link {{ display: inline-flex; align-items: center; gap: 0.65rem; color: inherit; text-decoration: none; border-radius: 8px; }}
+.brand-link:hover h1 {{ color: var(--accent); }}
 .brand-shield {{ flex-shrink: 0; display: block; }}
 h1 {{ margin: 0; font-size: 1.18rem; font-weight: 700; letter-spacing: -0.015em; line-height: 1.2; }}
 .meta {{ color: var(--muted); font-size: 0.8rem; }}
@@ -2117,11 +2308,12 @@ h1 {{ margin: 0; font-size: 1.18rem; font-weight: 700; letter-spacing: -0.015em;
 .kpi-kev {{ color: var(--kev-fg); }}
 .kpi-warn {{ color: var(--warn-fg); }}
 .header-right {{ display: flex; flex-wrap: wrap; align-items: center; gap: 0.55rem; position: relative; }}
-.theme-switch {{ display: inline-flex; border: 1px solid var(--border); border-radius: 7px; overflow: hidden; background: var(--surface); }}
-.theme-btn {{ border: none; border-inline-end: 1px solid var(--border); background: transparent; color: var(--muted); padding: 0.3rem 0.62rem; font-size: 0.77rem; font-weight: 600; cursor: pointer; }}
-.theme-btn:last-child {{ border-inline-end: none; }}
+.theme-switch {{ display: inline-flex; border: 1px solid var(--control-border); border-radius: 7px; background: var(--surface); }}
+.theme-btn {{ border: none; border-inline-end: 1px solid var(--control-border); background: transparent; color: var(--muted); padding: 0.3rem 0.62rem; font-size: 0.77rem; font-weight: 600; cursor: pointer; }}
+.theme-btn:first-child {{ border-start-start-radius: 6px; border-end-start-radius: 6px; }}
+.theme-btn:last-child {{ border-inline-end: none; border-start-end-radius: 6px; border-end-end-radius: 6px; }}
 .theme-btn[aria-pressed="true"] {{ background: var(--accent-solid-bg); color: var(--accent-solid-fg); }}
-.alerts-btn {{ position: relative; display: inline-flex; align-items: center; gap: 0.35rem; padding: 0.32rem 0.72rem; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); color: var(--text); font-size: 0.8rem; font-weight: 600; cursor: pointer; }}
+.alerts-btn {{ position: relative; display: inline-flex; align-items: center; gap: 0.35rem; padding: 0.32rem 0.72rem; border: 1px solid var(--control-border); border-radius: 7px; background: var(--surface); color: var(--text); font-size: 0.8rem; font-weight: 600; cursor: pointer; }}
 .alerts-btn:hover {{ background: var(--surface-alt); }}
 .alerts-badge {{ position: absolute; inset-block-start: -0.4rem; inset-inline-end: -0.4rem; min-inline-size: 1.22rem; block-size: 1.22rem; padding: 0 0.28rem; border-radius: 999px; background: #dc2626; color: #ffffff; font-size: 0.69rem; font-weight: 800; display: inline-flex; align-items: center; justify-content: center; border: 2px solid var(--bg); line-height: 1; }}
 .alerts-panel {{ position: absolute; inset-block-start: calc(100% + 0.45rem); inset-inline-end: 0; inline-size: min(420px, 92vw); max-block-size: 70vh; overflow: auto; z-index: 60; background: var(--surface); border: 1px solid var(--control-border); border-radius: 10px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28); padding: 0.8rem 0.9rem; }}
@@ -2137,13 +2329,14 @@ h1 {{ margin: 0; font-size: 1.18rem; font-weight: 700; letter-spacing: -0.015em;
 .controls-panel {{ background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 0.46rem 0.75rem; margin-bottom: 0.65rem; }}
 .controls-bar {{ display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem; }}
 .ctrl-sep {{ inline-size: 1px; block-size: 1.35rem; background: var(--border); margin: 0 0.2rem; }}
-.ctrl-select, .ctrl-input {{ padding: 0.32rem 0.6rem; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--text); font-size: 0.8rem; }}
+.ctrl-select, .ctrl-input {{ padding: 0.32rem 0.6rem; border: 1px solid var(--control-border); border-radius: 6px; background: var(--bg); color: var(--text); font-size: 0.8rem; }}
 .ctrl-input {{ inline-size: 150px; }}
-.ctrl-btn {{ padding: 0.32rem 0.68rem; border: 1px solid var(--border); border-radius: 6px; background: transparent; color: var(--text); font-size: 0.8rem; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 0.35rem; }}
-.ctrl-btn:hover:not(:disabled) {{ background: var(--surface-alt); border-color: var(--control-border); }}
+.ctrl-error {{ color: var(--crit-fg); font-size: 0.78rem; font-weight: 600; margin-top: 0.35rem; }}
+.ctrl-btn {{ padding: 0.32rem 0.68rem; border: 1px solid var(--control-border); border-radius: 6px; background: transparent; color: var(--text); font-size: 0.8rem; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 0.35rem; }}
+.ctrl-btn:hover:not(:disabled) {{ background: var(--surface-alt); border-color: var(--text); }}
 .ctrl-btn-danger:hover:not(:disabled) {{ color: var(--crit-fg); border-color: var(--crit-bd); background: var(--crit-bg); }}
 .ctrl-btn:disabled {{ opacity: 0.5; cursor: wait; }}
-.auto-btn {{ padding: 0.32rem 0.7rem; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--muted); font-size: 0.79rem; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 0.38rem; }}
+.auto-btn {{ padding: 0.32rem 0.7rem; border: 1px solid var(--control-border); border-radius: 999px; background: var(--surface); color: var(--muted); font-size: 0.79rem; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 0.38rem; }}
 .auto-btn:hover {{ border-color: var(--control-border); color: var(--text); }}
 .auto-dot {{ inline-size: 7px; block-size: 7px; border-radius: 50%; background: var(--control-border); }}
 .auto-btn[aria-pressed="true"] {{ background: var(--ok-bg); color: var(--ok-fg); border-color: var(--ok-bd); }}
@@ -2154,27 +2347,28 @@ h1 {{ margin: 0; font-size: 1.18rem; font-weight: 700; letter-spacing: -0.015em;
 .error-banner {{ display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.5rem 0.8rem; margin-bottom: 0.65rem; border-radius: 8px; border: 1px solid var(--crit-bd); background: var(--crit-bg); color: var(--crit-fg); font-size: 0.82rem; font-weight: 600; }}
 .toolbar {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.6rem; margin-bottom: 0.5rem; }}
 .search-wrap {{ display: flex; align-items: center; gap: 0.65rem; flex: 1 1 280px; }}
-.search-wrap input {{ inline-size: min(340px, 100%); padding: 0.38rem 0.7rem; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); color: var(--text); font-size: 0.84rem; }}
+.search-wrap input {{ inline-size: min(340px, 100%); padding: 0.38rem 0.7rem; border: 1px solid var(--control-border); border-radius: 7px; background: var(--surface); color: var(--text); font-size: 0.84rem; }}
 .refresh-controls {{ display: flex; align-items: center; gap: 0.45rem; }}
 .filter-status {{ margin: 0; font-size: 0.8rem; color: var(--muted); white-space: nowrap; }}
-.table-wrapper {{ overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); content-visibility: auto; contain-intrinsic-size: auto 460px; }}
+.table-wrapper {{ overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); content-visibility: auto; contain-intrinsic-size: auto 460px; scroll-padding-top: 2.5rem; }}
 .chart-card {{ background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 0.6rem 0.85rem 0.45rem; margin-bottom: 0.65rem; }}
 .chart-head {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.5rem; margin-bottom: 0.35rem; }}
 .chart-title-group {{ display: flex; align-items: baseline; gap: 0.55rem; flex-wrap: wrap; }}
 .chart-headline {{ font-size: 0.86rem; font-weight: 700; font-variant-numeric: tabular-nums; }}
 .chart-sub {{ font-size: 0.76rem; color: var(--muted); }}
 .chart-controls {{ display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem; }}
-.seg-group {{ display: inline-flex; border: 1px solid var(--border); border-radius: 7px; overflow: hidden; background: var(--bg); }}
-.seg-btn {{ border: none; border-inline-end: 1px solid var(--border); background: transparent; color: var(--muted); padding: 0.22rem 0.52rem; font-size: 0.74rem; font-weight: 600; cursor: pointer; }}
-.seg-btn:last-child {{ border-inline-end: none; }}
+.seg-group {{ display: inline-flex; border: 1px solid var(--control-border); border-radius: 7px; background: var(--bg); }}
+.seg-btn {{ border: none; border-inline-end: 1px solid var(--control-border); background: transparent; color: var(--muted); padding: 0.22rem 0.52rem; font-size: 0.74rem; font-weight: 600; cursor: pointer; }}
+.seg-btn:first-child {{ border-start-start-radius: 6px; border-end-start-radius: 6px; }}
+.seg-btn:last-child {{ border-inline-end: none; border-start-end-radius: 6px; border-end-end-radius: 6px; }}
 .seg-btn[aria-pressed="true"] {{ background: var(--accent-solid-bg); color: var(--accent-solid-fg); }}
 .chart-svg-wrap {{ position: relative; inline-size: 100%; }}
-#fleet-history-svg {{ display: block; inline-size: 100%; block-size: 112px; color: var(--text); }}
-.chart-select {{ padding: 0.22rem 0.5rem; border: 1px solid var(--border); border-radius: 7px; background: var(--bg); color: var(--text); font-size: 0.75rem; font-weight: 600; cursor: pointer; }}
+#fleet-history-svg {{ display: block; inline-size: 100%; block-size: 112px; color: var(--text); border-radius: 6px; }}
+.chart-select {{ padding: 0.22rem 0.5rem; border: 1px solid var(--control-border); border-radius: 7px; background: var(--bg); color: var(--text); font-size: 0.75rem; font-weight: 600; cursor: pointer; }}
 .chart-tooltip {{ font-size: 0.74rem; color: var(--muted); text-align: right; block-size: 1.25rem; line-height: 1.25rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; opacity: 0; transition: opacity 0.12s ease; pointer-events: none; }}
 .chart-tooltip.active {{ opacity: 1; }}
 .chart-legend {{ display: flex; flex-wrap: wrap; gap: 0.3rem; margin-top: 0.25rem; padding-top: 0.35rem; border-top: 1px solid var(--border); }}
-.legend-chip {{ display: inline-flex; align-items: center; gap: 0.3rem; padding: 0.14rem 0.48rem; border: 1px solid var(--border); border-radius: 999px; background: var(--bg); color: var(--text); font-size: 0.72rem; font-weight: 600; cursor: pointer; }}
+.legend-chip {{ display: inline-flex; align-items: center; gap: 0.3rem; padding: 0.14rem 0.48rem; border: 1px solid var(--control-border); border-radius: 999px; background: var(--bg); color: var(--text); font-size: 0.72rem; font-weight: 600; cursor: pointer; }}
 .legend-chip:hover {{ border-color: var(--control-border); }}
 .legend-off {{ opacity: 0.38; text-decoration: line-through; }}
 .legend-dot {{ inline-size: 7px; block-size: 7px; border-radius: 50%; flex-shrink: 0; }}
@@ -2189,9 +2383,9 @@ th[aria-sort="ascending"] .sort-ind, th[aria-sort="descending"] .sort-ind {{ opa
 tbody tr:last-child td {{ border-bottom: none; }}
 tbody tr:hover {{ background: var(--surface-alt); }}
 .muted-cell {{ color: var(--muted); }}
-.status-dot-only {{ display: inline-block; inline-size: 10px; block-size: 10px; border-radius: 50%; vertical-align: middle; }}
-.status-dot-only.status-online {{ background: #22c55e; box-shadow: 0 0 0 3px light-dark(rgba(34, 197, 94, 0.18), rgba(34, 197, 94, 0.22)); }}
-.status-dot-only.status-stale {{ background: #ef4444; box-shadow: 0 0 0 3px light-dark(rgba(239, 68, 68, 0.18), rgba(239, 68, 68, 0.24)); }}
+.status-dot-only {{ display: inline-block; inline-size: 10px; block-size: 10px; vertical-align: middle; }}
+.status-dot-only.status-online {{ border-radius: 50%; background: #22c55e; box-shadow: 0 0 0 3px light-dark(rgba(34, 197, 94, 0.18), rgba(34, 197, 94, 0.22)); }}
+.status-dot-only.status-stale {{ border-radius: 2px; transform: rotate(45deg); background: #ef4444; box-shadow: 0 0 0 2px light-dark(rgba(239, 68, 68, 0.2), rgba(239, 68, 68, 0.26)); }}
 .host-cell-inner {{ display: inline-flex; align-items: center; gap: 0.4rem; }}
 .host-link {{ color: var(--text); text-decoration: none; font-weight: 600; }}
 .host-link:hover {{ color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }}
@@ -2217,9 +2411,11 @@ dialog.settings-modal {{ inline-size: min(780px, 94vw); max-block-size: 88vh; bo
 dialog.settings-modal::backdrop {{ background: rgba(0, 0, 0, 0.55); }}
 .modal-head {{ display: flex; justify-content: space-between; align-items: flex-start; gap: 0.75rem; padding: 0.85rem 1.05rem; border-bottom: 1px solid var(--border); }}
 .modal-head h2 {{ margin: 0; font-size: 1.04rem; }}
-.modal-tabs {{ display: flex; gap: 0.35rem; padding: 0.5rem 1.05rem 0; border-bottom: 1px solid var(--border); }}
+.modal-tabs-bar {{ display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; padding: 0.45rem 1.05rem 0; border-bottom: 1px solid var(--border); }}
+.modal-tabs {{ display: flex; gap: 0.35rem; }}
 .modal-tab {{ padding: 0.45rem 0.8rem; border: none; border-bottom: 2px solid transparent; background: transparent; color: var(--muted); font-size: 0.83rem; font-weight: 600; cursor: pointer; }}
 .modal-tab[aria-selected="true"] {{ color: var(--text); border-bottom-color: var(--accent); }}
+.modal-mode-btn {{ margin-bottom: 0.35rem; padding: 0.24rem 0.62rem; font-size: 0.76rem; }}
 .modal-body {{ padding: 0.9rem 1.05rem; display: flex; flex-direction: column; gap: 0.7rem; max-block-size: 58vh; overflow-y: auto; }}
 .gui-group {{ border: 1px solid var(--border); border-radius: 9px; padding: 0.65rem 0.85rem 0.75rem; margin: 0; background: var(--bg); }}
 .gui-group legend {{ font-size: 0.74rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); padding: 0 0.35rem; }}
@@ -2227,7 +2423,7 @@ dialog.settings-modal::backdrop {{ background: rgba(0, 0, 0, 0.55); }}
 .gui-field {{ display: flex; flex-direction: column; gap: 0.22rem; font-size: 0.8rem; }}
 .gui-field-check {{ flex-direction: row; align-items: center; gap: 0.45rem; padding-top: 0.35rem; font-weight: 600; }}
 .gui-label {{ font-size: 0.76rem; color: var(--muted); font-weight: 600; }}
-.gui-input {{ inline-size: 100%; padding: 0.36rem 0.6rem; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--text); font-size: 0.82rem; }}
+.gui-input {{ inline-size: 100%; padding: 0.36rem 0.6rem; border: 1px solid var(--control-border); border-radius: 6px; background: var(--surface); color: var(--text); font-size: 0.82rem; }}
 .gui-secret-row {{ display: flex; gap: 0.35rem; align-items: center; }}
 .settings-textarea {{ inline-size: 100%; min-block-size: 320px; padding: 0.65rem; border: 1px solid var(--control-border); border-radius: 8px; background: var(--bg); color: var(--text); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.79rem; line-height: 1.45; resize: vertical; }}
 .modal-footer {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.6rem; padding: 0.75rem 1.05rem; border-top: 1px solid var(--border); background: var(--surface); }}
@@ -2244,7 +2440,7 @@ dialog.settings-modal::backdrop {{ background: rgba(0, 0, 0, 0.55); }}
 .sr-only {{ position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }}
 .skip-link {{ position: absolute; inset-block-start: -100px; inset-inline-start: 1rem; z-index: 100; padding: 0.45rem 0.8rem; border-radius: 7px; background: #0f172a; color: #ffffff; font-weight: 700; text-decoration: none; }}
 .skip-link:focus-visible {{ inset-block-start: 0.6rem; }}
-a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, .table-wrapper:focus-visible, #main-content:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
+a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, pre:focus-visible, svg:focus-visible, .table-wrapper:focus-visible, #main-content:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
 @media (prefers-reduced-motion: reduce) {{ .spinner {{ animation: none; }} * {{ transition: none !important; }} }}
 </style>
 </head>
@@ -2253,18 +2449,20 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 <div class="container">
 <header>
   <div class="brand-row">
-    {shield_svg}
-    <div>
-      <h1>Sentinel-Monitor Fleet</h1>
-      <div class="header-meta">
-        <span id="header-online" class="meta">{online}/{total} online</span>
-        <span class="meta">·</span>
-        <span class="meta">Updated <span id="fleet-generated-at">{updated_time}</span></span>
-        <span class="meta">·</span>
-        <span class="meta">Hub v{version}</span>
-        <span id="fleet-loading" class="loading-pill" hidden><span class="spinner" aria-hidden="true"></span><span>Refreshing...</span></span>
+    <a class="brand-link" href="/report" title="Return to Sentinel-Monitor Fleet overview">
+      {shield_svg}
+      <div>
+        <h1>Sentinel-Monitor Fleet</h1>
+        <div class="header-meta">
+          <span id="header-online" class="meta">{online}/{total} online</span>
+          <span class="meta">·</span>
+          <span class="meta">Updated <span id="fleet-generated-at">{updated_time}</span></span>
+          <span class="meta">·</span>
+          <span class="meta">Hub v{version}</span>
+          <span id="fleet-loading" class="loading-pill" hidden><span class="spinner" aria-hidden="true"></span><span>Refreshing...</span></span>
+        </div>
       </div>
-    </div>
+    </a>
   </div>
   <div class="header-right">
     <div class="theme-switch" role="group" aria-label="Color theme">
@@ -2272,9 +2470,10 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
       <button type="button" class="theme-btn" data-theme="light" aria-pressed="false">Light</button>
       <button type="button" class="theme-btn" data-theme="dark" aria-pressed="false">Dark</button>
     </div>
-    <button id="fleet-alerts-btn" class="alerts-btn" type="button" aria-expanded="false" aria-controls="fleet-alerts-panel" aria-label="Fleet alerts" hidden>
+    <button id="fleet-alerts-btn" class="alerts-btn" type="button" aria-expanded="false" aria-controls="fleet-alerts-panel" hidden>
       <span>Alerts</span>
-      <span id="fleet-alerts-badge" class="alerts-badge" hidden>0</span>
+      <span id="fleet-alerts-sr" class="sr-only"></span>
+      <span id="fleet-alerts-badge" class="alerts-badge" aria-hidden="true" hidden>0</span>
     </button>
     <div id="fleet-alerts-panel" class="alerts-panel" role="region" aria-label="Fleet alert notifications" hidden>
       <div class="alerts-panel-head">
@@ -2314,18 +2513,20 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
     <button type="button" class="ctrl-btn ctrl-btn-danger" data-ctrl-action="stop" data-ctrl-scope="selected">Stop</button>
     <span class="ctrl-sep" aria-hidden="true"></span>
     <label class="sr-only" for="ctrl-onboard-host">New server SSH alias</label>
-    <input id="ctrl-onboard-host" class="ctrl-input" type="text" placeholder="+ SSH host alias">
+    <input id="ctrl-onboard-host" class="ctrl-input" type="text" placeholder="+ SSH host alias" aria-describedby="ctrl-onboard-error">
     <button type="button" class="ctrl-btn" data-ctrl-action="onboard" data-ctrl-scope="onboard">Onboard</button>
   </div>
+  <div id="ctrl-onboard-error" class="ctrl-error" role="alert" hidden></div>
   <div id="ctrl-output-wrap" class="ctrl-output-wrap" hidden>
     <div class="ctrl-output-head">
-      <strong id="ctrl-output-cmd">Command output</strong>
+      <strong id="ctrl-output-cmd" role="status" aria-live="polite">Command output</strong>
       <button id="ctrl-output-clear" type="button" class="row-ctrl-btn">Clear</button>
     </div>
-    <pre id="ctrl-output-pre" class="ctrl-output-pre"></pre>
+    <pre id="ctrl-output-pre" class="ctrl-output-pre" tabindex="0" role="region" aria-label="Command output"></pre>
   </div>
 </section>
-<section class="chart-card" aria-label="Historical fleet metrics">
+<section class="chart-card" aria-labelledby="chart-section-heading">
+  <h2 id="chart-section-heading" class="sr-only">Historical fleet metrics</h2>
   <div class="chart-head">
     <div class="chart-title-group">
       <span id="chart-headline" class="chart-headline">Avg CPU: -</span>
@@ -2353,11 +2554,13 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
     </div>
   </div>
   <div id="fleet-chart-wrap" class="chart-svg-wrap">
-    <svg id="fleet-history-svg" viewBox="0 0 1000 112" preserveAspectRatio="none" role="img" aria-label="Historical fleet telemetry chart"></svg>
+    <svg id="fleet-history-svg" tabindex="0" viewBox="0 0 1000 112" preserveAspectRatio="none" role="img" aria-label="Historical fleet telemetry chart (use Left and Right arrow keys to inspect samples)"></svg>
     <div id="chart-tooltip" class="chart-tooltip" aria-live="off"></div>
     <div id="chart-legend" class="chart-legend" hidden></div>
   </div>
 </section>
+<section aria-labelledby="fleet-nodes-heading">
+<h2 id="fleet-nodes-heading" class="sr-only">Fleet servers</h2>
 <div class="toolbar">
   <div class="search-wrap">
     <label class="sr-only" for="fleet-search">Filter servers</label>
@@ -2369,8 +2572,9 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
     <button id="fleet-autorefresh-toggle" class="auto-btn" type="button" aria-pressed="true"><span class="auto-dot" aria-hidden="true"></span><span class="auto-label">Auto 30s</span></button>
   </div>
 </div>
-<div id="fleet-table-region" tabindex="0" role="region" aria-label="Fleet servers table" class="table-wrapper">
+<div id="fleet-table-region" tabindex="0" aria-label="Fleet servers table" class="table-wrapper">
 <table id="fleet-table">
+<caption class="sr-only">Monitored fleet servers with status, metrics, CVEs, EOL issues, and controls</caption>
 <thead><tr><th scope="col" class="status-col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="status" title="Sort by status">St<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="ascending"><button type="button" class="sort-btn" data-sort-key="hostname">Hostname<span class="sort-ind" aria-hidden="true">↑</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="tags">Tags<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="cpu">CPU · RAM · Disk<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="uptime">Uptime<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="cve">CRIT / HIGH / KEV<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="eol">EOL<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="checks">DB/EP<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="version">Ver<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th id="ctrl-col-header" scope="col" class="ctrl-col" hidden>Actions</th></tr></thead>
 <tbody>
 "##,
@@ -2472,7 +2676,7 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 
     html.push_str(
         r##"<tr id="fleet-empty-row" hidden><td colspan="9" class="empty-cell">No servers match the active filter.</td></tr>
-</tbody></table></div></main></div>
+</tbody></table></div></section></main></div>
 <dialog id="settings-dialog" class="settings-modal" aria-labelledby="settings-title">
   <div class="modal-head">
     <div>
@@ -2481,23 +2685,27 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
     </div>
     <button id="settings-close" type="button" class="ctrl-btn" aria-label="Close settings">Close</button>
   </div>
-  <div class="modal-tabs" role="tablist">
-    <button id="settings-tab-gui" type="button" class="modal-tab" role="tab" aria-selected="true">GUI Settings</button>
-    <button id="settings-tab-raw" type="button" class="modal-tab" role="tab" aria-selected="false">Raw TOML</button>
-    <button id="settings-tab-mcp" type="button" class="modal-tab" role="tab" aria-selected="false">MCP Client Setup</button>
+  <div class="modal-tabs-bar">
+    <div class="modal-tabs" role="tablist" aria-label="Settings sections">
+      <button id="settings-tab-config" type="button" class="modal-tab" role="tab" aria-selected="true" aria-controls="settings-pane-config" tabindex="0">Configuration</button>
+      <button id="settings-tab-mcp" type="button" class="modal-tab" role="tab" aria-selected="false" aria-controls="settings-pane-mcp" tabindex="-1">MCP Client Setup</button>
+    </div>
+    <button id="settings-mode-toggle" type="button" class="ctrl-btn modal-mode-btn" aria-pressed="false" title="Switch to GUI form editor">GUI</button>
   </div>
-  <div id="settings-pane-gui" class="modal-body" role="tabpanel">
-    <div id="settings-gui-form"></div>
+  <div id="settings-pane-config" class="modal-body" role="tabpanel" aria-labelledby="settings-tab-config">
+    <div id="settings-pane-raw">
+      <label class="sr-only" for="settings-editor">TOML configuration</label>
+      <textarea id="settings-editor" class="settings-textarea" spellcheck="false"></textarea>
+    </div>
+    <div id="settings-pane-gui" hidden>
+      <div id="settings-gui-form"></div>
+    </div>
   </div>
-  <div id="settings-pane-raw" class="modal-body" role="tabpanel" hidden>
-    <label class="sr-only" for="settings-editor">TOML configuration</label>
-    <textarea id="settings-editor" class="settings-textarea" spellcheck="false"></textarea>
-  </div>
-  <div id="settings-pane-mcp" class="modal-body" role="tabpanel" hidden>
+  <div id="settings-pane-mcp" class="modal-body" role="tabpanel" aria-labelledby="settings-tab-mcp" hidden>
     <div class="meta">1. Open local SSH tunnel (from your Mac/workstation):</div>
-    <pre id="mcp-tunnel-pre" class="mcp-pre"></pre>
+    <pre id="mcp-tunnel-pre" class="mcp-pre" tabindex="0"></pre>
     <div class="meta">2. Add this Streamable HTTP MCP server to Gemini / Antigravity / Cursor / Claude:</div>
-    <pre id="mcp-snippet-pre" class="mcp-pre"></pre>
+    <pre id="mcp-snippet-pre" class="mcp-pre" tabindex="0"></pre>
     <div class="modal-actions">
       <button id="mcp-reveal-btn" type="button" class="ctrl-btn">Reveal token</button>
       <button id="mcp-copy-btn" type="button" class="ctrl-btn">Copy JSON</button>
@@ -2561,7 +2769,7 @@ pub fn render_fleet_node_html(node: &FleetNodeReport, stale_after_secs: i64) -> 
   --surface: light-dark(#ffffff, #11161f);
   --surface-alt: light-dark(#f1f5f9, #171e2b);
   --border: light-dark(#e2e8f0, #222b3a);
-  --control-border: light-dark(#94a3b8, #475569);
+  --control-border: light-dark(#64748b, #6b7280);
   --text: light-dark(#0f172a, #e6edf3);
   --muted: light-dark(#475569, #8b98ab);
   --accent: light-dark(#0369a1, #38bdf8);
@@ -2591,18 +2799,21 @@ body {{ margin: 0; background: var(--bg); color: var(--text); line-height: 1.45;
 .container {{ max-inline-size: 1440px; margin-inline: auto; padding: 0.75rem 1.2rem 2rem; }}
 header {{ border-bottom: 1px solid var(--border); padding-bottom: 0.65rem; margin-bottom: 0.85rem; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.75rem; }}
 .brand-row {{ display: flex; align-items: center; gap: 0.65rem; }}
+.brand-link {{ display: inline-flex; align-items: center; gap: 0.65rem; color: inherit; text-decoration: none; border-radius: 8px; }}
+.brand-link:hover h1 {{ color: var(--accent); }}
 h1 {{ margin: 0; font-size: 1.22rem; display: flex; flex-wrap: wrap; align-items: center; gap: 0.55rem; }}
 h2 {{ margin: 1.2rem 0 0.55rem; font-size: 1.05rem; }}
 .meta {{ color: var(--muted); font-size: 0.8rem; margin-top: 0.12rem; }}
-.back-link {{ display: inline-block; padding: 0.3rem 0.68rem; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); color: var(--text); text-decoration: none; font-size: 0.8rem; font-weight: 600; }}
-.back-link:hover {{ background: var(--surface-alt); border-color: var(--control-border); }}
-.theme-switch {{ display: inline-flex; border: 1px solid var(--border); border-radius: 7px; overflow: hidden; background: var(--surface); }}
-.theme-btn {{ border: none; border-inline-end: 1px solid var(--border); background: transparent; color: var(--muted); padding: 0.3rem 0.62rem; font-size: 0.77rem; font-weight: 600; cursor: pointer; }}
-.theme-btn:last-child {{ border-inline-end: none; }}
+.back-link {{ display: inline-block; padding: 0.3rem 0.68rem; border: 1px solid var(--control-border); border-radius: 7px; background: var(--surface); color: var(--text); text-decoration: none; font-size: 0.8rem; font-weight: 600; }}
+.back-link:hover {{ background: var(--surface-alt); border-color: var(--text); }}
+.theme-switch {{ display: inline-flex; border: 1px solid var(--control-border); border-radius: 7px; background: var(--surface); }}
+.theme-btn {{ border: none; border-inline-end: 1px solid var(--control-border); background: transparent; color: var(--muted); padding: 0.3rem 0.62rem; font-size: 0.77rem; font-weight: 600; cursor: pointer; }}
+.theme-btn:first-child {{ border-start-start-radius: 6px; border-end-start-radius: 6px; }}
+.theme-btn:last-child {{ border-inline-end: none; border-start-end-radius: 6px; border-end-end-radius: 6px; }}
 .theme-btn[aria-pressed="true"] {{ background: var(--accent-solid-bg); color: var(--accent-solid-fg); }}
 .jump-nav {{ display: flex; flex-wrap: wrap; gap: 0.4rem; margin-bottom: 0.75rem; }}
-.jump-nav a {{ padding: 0.24rem 0.65rem; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--muted); font-size: 0.78rem; font-weight: 600; text-decoration: none; }}
-.jump-nav a:hover {{ color: var(--text); border-color: var(--control-border); }}
+.jump-nav a {{ padding: 0.24rem 0.65rem; border: 1px solid var(--control-border); border-radius: 999px; background: var(--surface); color: var(--text); font-size: 0.78rem; font-weight: 600; text-decoration: none; }}
+.jump-nav a:hover {{ background: var(--surface-alt); }}
 .kpi-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 0.6rem; margin-bottom: 0.9rem; }}
 .card {{ background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 0.6rem 0.85rem; }}
 .kpi-label {{ font-size: 0.71rem; text-transform: uppercase; letter-spacing: 0.04em; font-weight: 600; color: var(--muted); }}
@@ -2623,7 +2834,7 @@ h2 {{ margin: 1.2rem 0 0.55rem; font-size: 1.05rem; }}
 .st-kev {{ background: var(--kev-bg); color: var(--kev-fg); border-color: var(--kev-bd); }}
 .st-ai {{ background: var(--surface-alt); color: var(--accent); border-color: var(--border); }}
 .st-unknown {{ background: var(--surface-alt); color: var(--muted); border-color: var(--border); }}
-.table-wrapper {{ overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }}
+.table-wrapper {{ overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); scroll-padding-top: 2.5rem; }}
 table {{ width: 100%; border-collapse: separate; border-spacing: 0; font-size: 0.86rem; }}
 th, td {{ text-align: left; padding: 0.48rem 0.72rem; border-bottom: 1px solid var(--border); vertical-align: top; }}
 th {{ background: var(--surface-alt); font-weight: 600; font-size: 0.73rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); white-space: nowrap; }}
@@ -2632,11 +2843,13 @@ tbody tr:hover {{ background: var(--surface-alt); }}
 .nowrap {{ white-space: nowrap; }}
 .adv-link {{ color: var(--accent); text-decoration: none; font-weight: 600; }}
 .adv-link:hover {{ text-decoration: underline; }}
+.summary-toggle {{ margin-inline-start: 0.4rem; padding: 0.08rem 0.42rem; border: 1px solid var(--control-border); border-radius: 5px; background: var(--surface-alt); color: var(--accent); font-size: 0.73rem; font-weight: 600; cursor: pointer; }}
+.summary-toggle:hover {{ background: var(--bg); }}
 .toolbar {{ display: flex; flex-wrap: wrap; gap: 0.55rem; align-items: center; margin-bottom: 0.45rem; }}
 .search-group {{ flex: 1 1 240px; max-inline-size: 380px; }}
-.search-group input {{ inline-size: 100%; padding: 0.38rem 0.7rem; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); color: var(--text); font-size: 0.84rem; }}
+.search-group input {{ inline-size: 100%; padding: 0.38rem 0.7rem; border: 1px solid var(--control-border); border-radius: 7px; background: var(--surface); color: var(--text); font-size: 0.84rem; }}
 .filter-group {{ display: flex; flex-wrap: wrap; gap: 0.35rem; }}
-.filter-btn {{ padding: 0.32rem 0.65rem; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--muted); font-size: 0.79rem; font-weight: 600; cursor: pointer; }}
+.filter-btn {{ padding: 0.32rem 0.65rem; border: 1px solid var(--control-border); border-radius: 6px; background: var(--surface); color: var(--text); font-size: 0.79rem; font-weight: 600; cursor: pointer; }}
 .filter-btn:hover {{ color: var(--text); border-color: var(--control-border); }}
 .filter-btn[aria-pressed="true"] {{ background: var(--accent-solid-bg); color: var(--accent-solid-fg); border-color: var(--accent-solid-bg); }}
 .filter-status {{ margin: 0 0 0.45rem; font-size: 0.8rem; color: var(--muted); }}
@@ -2652,11 +2865,13 @@ a:focus-visible, button:focus-visible, input:focus-visible, .table-wrapper:focus
 <div class="container">
 <header>
   <div class="brand-row">
-    {shield_svg}
-    <div>
-      <h1><code>{host}</code> <span class="status-dot-wrap {st_cls}"><span class="status-dot" aria-hidden="true"></span>{st_lbl}</span></h1>
-      <div class="meta">Reported {reported_iso} · Tags: {tags} · v{ver}</div>
-    </div>
+    <a class="brand-link" href="/report" title="Return to Sentinel-Monitor Fleet overview">
+      {shield_svg}
+      <div>
+        <h1><code>{host}</code> <span class="status-dot-wrap {st_cls}"><span class="status-dot" aria-hidden="true"></span>{st_lbl}</span></h1>
+        <div class="meta">Reported {reported_iso} · Tags: {tags} · v{ver}</div>
+      </div>
+    </a>
   </div>
   <div style="display:flex;align-items:center;gap:0.55rem;flex-wrap:wrap;">
     <a class="back-link" href="/report">&larr; Fleet</a>
@@ -2699,8 +2914,9 @@ a:focus-visible, button:focus-visible, input:focus-visible, .table-wrapper:focus
   </div>
 </div>
 <p id="cve-filter-status" class="filter-status" role="status" aria-live="polite" aria-atomic="true">Showing {total_cves} of {total_cves} findings.</p>
-<div tabindex="0" role="region" aria-labelledby="cve-heading" class="table-wrapper">
+<div tabindex="0" aria-label="Security findings table" class="table-wrapper">
 <table id="cve-table">
+<caption class="sr-only">Security findings and CVEs for {host}</caption>
 <thead><tr><th scope="col">Severity</th><th scope="col">Advisory / CVE</th><th scope="col">Package</th><th scope="col">Version</th><th scope="col">Ecosystem</th><th scope="col">Summary</th></tr></thead>
 <tbody>
 "##,
@@ -2778,9 +2994,19 @@ a:focus-visible, button:focus-visible, input:focus-visible, .table-wrapper:focus
             ),
             None => format!("<code>{escaped_id}</code>"),
         };
+        let summary_cell = if f.summary.chars().count() > 160 {
+            let short: String = f.summary.chars().take(155).collect();
+            format!(
+                "<td class=\"summary-cell\"><span class=\"summary-short\">{}...</span><span class=\"summary-full\" hidden>{}</span><button type=\"button\" class=\"summary-toggle\" aria-expanded=\"false\">Show all</button></td>",
+                escape_html(short.trim_end()),
+                escape_html(&f.summary),
+            )
+        } else {
+            format!("<td>{}</td>", escape_html(&f.summary))
+        };
         let _ = writeln!(
             html,
-            "<tr data-sev=\"{sev}\" data-kev=\"{kev_flag}\"><td class=\"nowrap\"><span class=\"badge {sev_cls}\">{sev}</span>{kev_badge}{ai_badge}</td><td class=\"nowrap\">{id_cell}</td><td><strong>{pkg}</strong></td><td class=\"nowrap\"><code>{ver}</code></td><td class=\"nowrap\">{eco}</td><td>{summary}</td></tr>",
+            "<tr data-sev=\"{sev}\" data-kev=\"{kev_flag}\"><td class=\"nowrap\"><span class=\"badge {sev_cls}\">{sev}</span>{kev_badge}{ai_badge}</td><td class=\"nowrap\">{id_cell}</td><td><strong>{pkg}</strong></td><td class=\"nowrap\"><code>{ver}</code></td><td class=\"nowrap\">{eco}</td>{summary_cell}</tr>",
             sev = escape_html(&sev_upper),
             kev_flag = if f.in_kev { "1" } else { "0" },
             sev_cls = sev_cls,
@@ -2790,7 +3016,7 @@ a:focus-visible, button:focus-visible, input:focus-visible, .table-wrapper:focus
             pkg = escape_html(&f.package_name),
             ver = escape_html(&f.package_version),
             eco = escape_html(&f.ecosystem),
-            summary = escape_html(&f.summary),
+            summary_cell = summary_cell,
         );
     }
 
@@ -2804,8 +3030,8 @@ a:focus-visible, button:focus-visible, input:focus-visible, .table-wrapper:focus
         html.push_str("<p class=\"meta\">No EOL or runtime lifecycle records reported.</p>");
     } else {
         html.push_str(
-            "<div tabindex=\"0\" role=\"region\" aria-labelledby=\"eol-heading\" class=\"table-wrapper\">\
-             <table><thead><tr><th scope=\"col\">Status</th><th scope=\"col\">Product</th><th scope=\"col\">Installed</th><th scope=\"col\">Latest in Cycle</th><th scope=\"col\">EOL Date</th><th scope=\"col\">Summary</th></tr></thead><tbody>",
+            "<div tabindex=\"0\" aria-label=\"OS and runtime EOL table\" class=\"table-wrapper\">\
+             <table><caption class=\"sr-only\">OS and runtime lifecycle findings</caption><thead><tr><th scope=\"col\">Status</th><th scope=\"col\">Product</th><th scope=\"col\">Installed</th><th scope=\"col\">Latest in Cycle</th><th scope=\"col\">EOL Date</th><th scope=\"col\">Summary</th></tr></thead><tbody>",
         );
         for eol in &node.eol_findings {
             let st_cls = match eol.status {
@@ -2833,8 +3059,8 @@ a:focus-visible, button:focus-visible, input:focus-visible, .table-wrapper:focus
     if !node.databases.is_empty() {
         html.push_str(
             "<section aria-labelledby=\"db-heading\"><h2 id=\"db-heading\">Databases</h2>\
-             <div tabindex=\"0\" role=\"region\" aria-labelledby=\"db-heading\" class=\"table-wrapper\">\
-             <table><thead><tr><th scope=\"col\">Status</th><th scope=\"col\">Name</th><th scope=\"col\">Engine / Version</th><th scope=\"col\">Latency</th><th scope=\"col\">Connections</th><th scope=\"col\">Slow</th><th scope=\"col\">Size</th><th scope=\"col\">Details</th></tr></thead><tbody>",
+             <div tabindex=\"0\" aria-label=\"Databases table\" class=\"table-wrapper\">\
+             <table><caption class=\"sr-only\">Monitored database instances</caption><thead><tr><th scope=\"col\">Status</th><th scope=\"col\">Name</th><th scope=\"col\">Engine / Version</th><th scope=\"col\">Latency</th><th scope=\"col\">Connections</th><th scope=\"col\">Slow</th><th scope=\"col\">Size</th><th scope=\"col\">Details</th></tr></thead><tbody>",
         );
         for db in &node.databases {
             let (cls, lbl) = if db.healthy {
@@ -2873,8 +3099,8 @@ a:focus-visible, button:focus-visible, input:focus-visible, .table-wrapper:focus
     if !node.endpoints.is_empty() {
         html.push_str(
             "<section aria-labelledby=\"ep-heading\"><h2 id=\"ep-heading\">Endpoints</h2>\
-             <div tabindex=\"0\" role=\"region\" aria-labelledby=\"ep-heading\" class=\"table-wrapper\">\
-             <table><thead><tr><th scope=\"col\">Status</th><th scope=\"col\">Name</th><th scope=\"col\">URL</th><th scope=\"col\">HTTP</th><th scope=\"col\">Latency</th><th scope=\"col\">TLS Cert</th><th scope=\"col\">Details</th></tr></thead><tbody>",
+             <div tabindex=\"0\" aria-label=\"Endpoints table\" class=\"table-wrapper\">\
+             <table><caption class=\"sr-only\">Monitored HTTP and TCP endpoints</caption><thead><tr><th scope=\"col\">Status</th><th scope=\"col\">Name</th><th scope=\"col\">URL</th><th scope=\"col\">HTTP</th><th scope=\"col\">Latency</th><th scope=\"col\">TLS Cert</th><th scope=\"col\">Details</th></tr></thead><tbody>",
         );
         for ep in &node.endpoints {
             let (cls, lbl) = if ep.healthy {

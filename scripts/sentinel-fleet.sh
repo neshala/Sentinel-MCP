@@ -232,7 +232,12 @@ ALLOWED_EXACT = {"/", "/report", "/api/v1/nodes", "/api/v1/alerts", "/api/v1/his
 ALLOWED_PREFIXES = ("/report/node/", "/api/v1/nodes/")
 ALLOWED_ACTIONS = {"all-start", "all-stop", "restart", "start", "stop", "hub-status", "onboard"}
 HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-ALLOWED_ORIGINS = {f"http://127.0.0.1:{PORT}", f"http://localhost:{PORT}"}
+ALLOWED_ORIGINS = {
+    f"http://127.0.0.1:{PORT}",
+    f"http://localhost:{PORT}",
+    f"http://[::1]:{PORT}",
+}
+ALLOWED_HOSTS = {f"127.0.0.1:{PORT}", f"localhost:{PORT}", f"[::1]:{PORT}"}
 PASSTHROUGH_HEADERS = (
     "Content-Security-Policy",
     "X-Content-Type-Options",
@@ -333,13 +338,17 @@ class LoopbackProxy(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
-    def _check_loopback_origin(self) -> bool:
-        origin = self.headers.get("Origin")
+    def _check_loopback_origin(self, require_same_origin: bool = False) -> bool:
+        host = (self.headers.get("Host") or "").strip()
+        if not host or host not in ALLOWED_HOSTS:
+            return False
+        origin = (self.headers.get("Origin") or "").strip()
         if origin and origin not in ALLOWED_ORIGINS:
             return False
-        host = self.headers.get("Host", "")
-        if host and host not in {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}:
-            return False
+        if require_same_origin:
+            sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sfs and sfs != "same-origin":
+                return False
         return True
 
     def _check_csrf(self) -> bool:
@@ -347,7 +356,7 @@ class LoopbackProxy(http.server.BaseHTTPRequestHandler):
         return hmac.compare_digest(provided, CSRF_TOKEN)
 
     def _handle_get_config(self, query: str):
-        if not self._check_loopback_origin() or not self._check_csrf():
+        if not self._check_loopback_origin(require_same_origin=True) or not self._check_csrf():
             self._send_json(403, {"ok": False, "error": "Forbidden"})
             return
         params = urllib.parse.parse_qs(query)
@@ -456,10 +465,13 @@ class LoopbackProxy(http.server.BaseHTTPRequestHandler):
             self._send_json(500, {"ok": False, "error": str(err)})
 
     def do_GET(self):
+        if not self._check_loopback_origin():
+            self.send_error(403, "Forbidden")
+            return
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
         if path == "/local/control/meta":
-            if not self._check_loopback_origin():
+            if not self._check_loopback_origin(require_same_origin=True):
                 self.send_error(403, "Forbidden")
                 return
             self._send_json(
@@ -745,8 +757,11 @@ cmd_onboard() {
     ref="$(resolve_release_tag)"
 
     echo "Onboarding $host (${ref}) -> Hub http://${HUB_BIND}/api/v1/ingest ..."
-    ssh "${SSH_OPTS[@]}" "$host" "
+    # Pass secrets via stdin (never in ssh argv) so they never appear in ps/cmdline.
+    printf '%s\n%s\n' "$ingest_tok" "$hmac_sec" | ssh "${SSH_OPTS[@]}" "$host" "
         set -eu
+        IFS= read -r INGEST_TOK
+        IFS= read -r HMAC_SEC
         curl -fsS --max-time 4 http://${HUB_BIND}/healthz >/dev/null || { echo 'Cannot reach Hub at http://${HUB_BIND}/healthz' >&2; exit 1; }
         if [ ! -x \"\$HOME/.local/bin/sentinel-monitor\" ]; then
             curl -fsSL \"https://raw.githubusercontent.com/neshala/sentinel-monitor/${ref}/scripts/install.sh\" | SENTINEL_VERSION='${ref}' sh
@@ -757,7 +772,9 @@ cmd_onboard() {
         chmod 700 \"\$CFG_DIR\" \"\$DATA_DIR\"
         if ! grep -Eq '^[[:space:]]*push_enabled[[:space:]]*=[[:space:]]*true' \"\$CFG_DIR/config.toml\" 2>/dev/null; then
             MCP_TOK=\$(openssl rand -hex 32)
-            cat > \"\$CFG_DIR/config.toml\" <<EOF
+            (
+                umask 077
+                cat > \"\$CFG_DIR/config.toml\" <<EOF
 [server]
 tags = [\"prod\"]
 poll_interval_secs = 30
@@ -787,10 +804,11 @@ eol_warn_days = 90
 [fleet]
 push_enabled = true
 hub_url = \"http://${HUB_BIND}/api/v1/ingest\"
-hub_token = \"${ingest_tok}\"
-hmac_secret = \"${hmac_sec}\"
+hub_token = \"\${INGEST_TOK}\"
+hmac_secret = \"\${HMAC_SEC}\"
 push_interval_secs = 60
 EOF
+            )
             chmod 600 \"\$CFG_DIR/config.toml\"
         fi
         if systemctl --user status >/dev/null 2>&1; then

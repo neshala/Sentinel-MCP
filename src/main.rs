@@ -568,6 +568,7 @@ async fn cmd_run(path: &Path) -> Result<()> {
             }
             let mut ticker = tokio::time::interval(push_interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut last_security_fp: Option<u64> = None;
 
             loop {
                 tokio::select! {
@@ -587,15 +588,27 @@ async fn cmd_run(path: &Path) -> Result<()> {
                         .flatten();
 
                         if let Some((snap, eps, dbs, cves, eols)) = bundle {
-                            let report = fleet::build_node_report(
+                            let fp = fleet::compute_security_fingerprint(&cves, &eols);
+                            let unchanged = last_security_fp == Some(fp);
+                            let mut report = fleet::build_node_report(
                                 &cfg_push, &snap, &eps, &dbs, &cves, &eols,
                             );
+                            if unchanged {
+                                report.top_cves.clear();
+                                report.eol_findings.clear();
+                                report.security_unchanged = true;
+                            }
                             if let Err(err) =
                                 fleet::push_node_report(&push_client, &cfg_push.fleet, &report).await
                             {
                                 warn!(error = %err, "failed to push fleet node report to hub");
                             } else {
-                                info!(hostname = %report.hostname, "pushed fleet node report to hub");
+                                last_security_fp = Some(fp);
+                                info!(
+                                    hostname = %report.hostname,
+                                    delta_heartbeat = unchanged,
+                                    "pushed fleet node report to hub"
+                                );
                             }
                         }
                     }

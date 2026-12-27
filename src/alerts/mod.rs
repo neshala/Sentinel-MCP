@@ -190,7 +190,9 @@ impl AlertEngine {
                 }
             };
 
-            let mut local_records: Vec<AlertRecord> = Vec::new();
+            let mut all_records: Vec<AlertRecord> = Vec::new();
+            let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+            let mut join_set: tokio::task::JoinSet<AlertRecord> = tokio::task::JoinSet::new();
 
             for (item, should_send) in planned.into_iter().zip(mask) {
                 if !should_send {
@@ -201,8 +203,9 @@ impl AlertEngine {
                         if let Some(ref tg_cfg) = telegram_cfg {
                             let client = client.clone();
                             let tg_cfg = tg_cfg.clone();
-                            let storage = storage.clone();
-                            tokio::spawn(async move {
+                            let sem = std::sync::Arc::clone(&sem);
+                            join_set.spawn(async move {
+                                let _permit = sem.acquire_owned().await;
                                 let res =
                                     channels::send_telegram(&client, &tg_cfg, &pending.payload)
                                         .await;
@@ -212,13 +215,7 @@ impl AlertEngine {
                                 } else {
                                     info!(channel = "telegram", rule = %pending.rule_key, "alert delivered");
                                 }
-                                let record = build_record(&pending, "telegram", now, delivered);
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    if let Err(err) = storage.insert_alert_history(&record) {
-                                        warn!(error = %err, "failed to persist alert history");
-                                    }
-                                })
-                                .await;
+                                build_record(&pending, "telegram", now, delivered)
                             });
                         }
                     }
@@ -228,8 +225,9 @@ impl AlertEngine {
                         channel_name,
                     } => {
                         let client = client.clone();
-                        let storage = storage.clone();
-                        tokio::spawn(async move {
+                        let sem = std::sync::Arc::clone(&sem);
+                        join_set.spawn(async move {
+                            let _permit = sem.acquire_owned().await;
                             let res =
                                 channels::send_webhook(&client, &wh_cfg, &pending.payload).await;
                             let delivered = res.is_ok();
@@ -238,25 +236,25 @@ impl AlertEngine {
                             } else {
                                 info!(channel = %channel_name, rule = %pending.rule_key, "webhook alert delivered");
                             }
-                            let record = build_record(&pending, &channel_name, now, delivered);
-                            let _ = tokio::task::spawn_blocking(move || {
-                                if let Err(err) = storage.insert_alert_history(&record) {
-                                    warn!(error = %err, "failed to persist alert history");
-                                }
-                            })
-                            .await;
+                            build_record(&pending, &channel_name, now, delivered)
                         });
                     }
                     PlannedDelivery::Local(pending) => {
-                        local_records.push(build_record(&pending, "local", now, true));
+                        all_records.push(build_record(&pending, "local", now, true));
                     }
                 }
             }
 
-            if !local_records.is_empty() {
+            while let Some(res) = join_set.join_next().await {
+                if let Ok(record) = res {
+                    all_records.push(record);
+                }
+            }
+
+            if !all_records.is_empty() {
                 let _ = tokio::task::spawn_blocking(move || {
-                    if let Err(err) = storage.insert_alert_history_batch(&local_records) {
-                        warn!(error = %err, "failed to persist local alert history batch");
+                    if let Err(err) = storage.insert_alert_history_batch(&all_records) {
+                        warn!(error = %err, "failed to persist alert history batch");
                     }
                 })
                 .await;

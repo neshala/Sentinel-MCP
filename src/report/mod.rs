@@ -418,6 +418,7 @@ section h2 {{
 .table-wrapper {{
   overflow: auto;
   max-inline-size: 100%;
+  scroll-padding-top: 2.5rem;
   max-block-size: min(560px, 75vh);
   border: 1px solid var(--border);
   border-radius: 10px;
@@ -614,7 +615,7 @@ code {{
   </div>
 </div>
 <p id="cve-filter-status" class="filter-status" role="status" aria-live="polite" aria-atomic="true">Showing {total} of {total} findings.</p>
-<div tabindex="0" role="region" aria-labelledby="cve-caption" class="table-wrapper">
+<div tabindex="0" aria-label="Security findings table" class="table-wrapper">
 <table id="cve-table">
 <caption id="cve-caption">Cached CVEs and distribution security advisories (<span id="cve-visible-count">{total}</span> shown)</caption>
 <thead><tr><th scope="col">Severity</th><th scope="col">Advisory / CVE</th><th scope="col">Package</th><th scope="col">Version</th><th scope="col">Ecosystem</th><th scope="col">Summary</th></tr></thead>
@@ -767,7 +768,7 @@ code {{
         "<section id=\"system\" aria-labelledby=\"system-heading\"><h2 id=\"system-heading\">Disks &amp; Listening Ports</h2>",
     );
     html.push_str(
-        "<div tabindex=\"0\" role=\"region\" aria-labelledby=\"disk-caption\" class=\"table-wrapper\" style=\"margin-bottom:1rem\">\
+        "<div tabindex=\"0\" aria-label=\"Mounted filesystems table\" class=\"table-wrapper\" style=\"margin-bottom:1rem\">\
          <table><caption id=\"disk-caption\">Mounted filesystems</caption>\
          <thead><tr><th scope=\"col\">Mount</th><th scope=\"col\">FS</th><th scope=\"col\">Used %</th><th scope=\"col\">Used / Total</th><th scope=\"col\">Inodes Free / Total</th></tr></thead><tbody>",
     );
@@ -791,7 +792,7 @@ code {{
 
     if !data.endpoints.is_empty() {
         html.push_str(
-            "<div tabindex=\"0\" role=\"region\" aria-labelledby=\"endpoints-caption\" class=\"table-wrapper\" style=\"margin-bottom:1rem\">\
+            "<div tabindex=\"0\" aria-label=\"Configured endpoints table\" class=\"table-wrapper\" style=\"margin-bottom:1rem\">\
              <table><caption id=\"endpoints-caption\">Configured HTTP/HTTPS &amp; TCP endpoints</caption>\
              <thead><tr><th scope=\"col\">Status</th><th scope=\"col\">Name</th><th scope=\"col\">URL</th><th scope=\"col\">HTTP</th><th scope=\"col\">Latency</th><th scope=\"col\">TLS Cert</th><th scope=\"col\">Detail</th></tr></thead><tbody>",
         );
@@ -824,7 +825,7 @@ code {{
 
     if !data.snapshot.listening_ports.is_empty() {
         html.push_str(
-            "<div tabindex=\"0\" role=\"region\" aria-labelledby=\"ports-caption\" class=\"table-wrapper\">\
+            "<div tabindex=\"0\" aria-label=\"Listening ports table\" class=\"table-wrapper\">\
              <table><caption id=\"ports-caption\">Listening TCP/UDP sockets (non-root /proc/net)</caption>\
              <thead><tr><th scope=\"col\">Proto</th><th scope=\"col\">Address</th><th scope=\"col\">Port</th><th scope=\"col\">State</th><th scope=\"col\">UID</th><th scope=\"col\">Process</th></tr></thead><tbody>",
         );
@@ -858,7 +859,7 @@ code {{
             "<div class=\"empty\">No recent error lines matched configured [[logs]] sources.</div>",
         );
     } else {
-        html.push_str("<div class=\"log-box\" tabindex=\"0\" role=\"region\" aria-labelledby=\"logs-heading\">");
+        html.push_str("<div class=\"log-box\" tabindex=\"0\" aria-label=\"Redacted log errors\">");
         for entry in &data.recent_log_errors.lines {
             let _ = writeln!(
                 html,
@@ -1014,7 +1015,8 @@ mod tests {
         assert!(html.contains("<button type=\"button\" class=\"filter-btn\""));
         assert!(html.contains("id=\"cve-filter-status\""));
         assert!(html.contains("role=\"status\" aria-live=\"polite\" aria-atomic=\"true\""));
-        assert!(html.contains("<div class=\"log-box\" tabindex=\"0\" role=\"region\" aria-labelledby=\"logs-heading\">"));
+        assert!(html
+            .contains("<div class=\"log-box\" tabindex=\"0\" aria-label=\"Redacted log errors\">"));
         assert!(html.contains("--control-border-light"));
         assert!(html.contains("--accent-solid-bg"));
     }

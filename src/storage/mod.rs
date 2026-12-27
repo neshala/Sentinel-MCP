@@ -785,9 +785,10 @@ impl Storage {
                     )
                     .optional()?;
 
+                let normalized_sev = item.severity.trim().to_ascii_uppercase();
                 if exists.is_some() {
                     update_stmt.execute(params![
-                        item.severity,
+                        normalized_sev,
                         i32::from(item.in_kev),
                         i32::from(item.ai_watchlist_match),
                         item.summary,
@@ -804,7 +805,7 @@ impl Storage {
                         item.package_name,
                         item.package_version,
                         item.ecosystem,
-                        item.severity,
+                        normalized_sev,
                         i32::from(item.in_kev),
                         i32::from(item.ai_watchlist_match),
                         item.summary,
@@ -841,9 +842,9 @@ impl Storage {
                     first_seen_at, last_seen_at
                 FROM cve_cache
                 WHERE (?1 = 0 OR in_kev = 1)
-                  AND (?2 IS NULL OR UPPER(severity) = ?2)
+                  AND (?2 IS NULL OR severity = ?2)
                 ORDER BY in_kev DESC,
-                    CASE UPPER(severity)
+                    CASE severity
                         WHEN 'CRITICAL' THEN 1
                         WHEN 'HIGH' THEN 2
                         WHEN 'MEDIUM' THEN 3
@@ -896,8 +897,19 @@ impl Storage {
         &self,
         report: &FleetNodeReport,
     ) -> Result<(bool, Option<FleetNodeReport>), StorageError> {
+        self.upsert_fleet_node_with_history(report, None, false)
+    }
+
+    /// Upsert a `FleetNodeReport` atomically (merging previous `top_cves`/`eol_findings` when
+    /// `report.security_unchanged` is set) and optionally record a per-node history sample in the
+    /// same SQLite transaction to avoid multiple writer lock acquisitions per ingest.
+    pub fn upsert_fleet_node_with_history(
+        &self,
+        report: &FleetNodeReport,
+        history_now: Option<i64>,
+        record_node_history: bool,
+    ) -> Result<(bool, Option<FleetNodeReport>), StorageError> {
         let tags_json = serde_json::to_string(&report.tags)?;
-        let payload_json = serde_json::to_string(report)?;
         let mut conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
         let tx = conn.transaction()?;
 
@@ -916,6 +928,30 @@ impl Storage {
             }
         }
 
+        let prev = existing
+            .as_ref()
+            .and_then(|(_, raw)| serde_json::from_str::<FleetNodeReport>(raw).ok());
+
+        let effective_report = if report.security_unchanged {
+            if let Some(ref old) = prev {
+                let mut merged = report.clone();
+                if merged.top_cves.is_empty() {
+                    merged.top_cves = old.top_cves.clone();
+                }
+                if merged.eol_findings.is_empty() {
+                    merged.eol_findings = old.eol_findings.clone();
+                }
+                merged.security_unchanged = false;
+                std::borrow::Cow::Owned(merged)
+            } else {
+                std::borrow::Cow::Borrowed(report)
+            }
+        } else {
+            std::borrow::Cow::Borrowed(report)
+        };
+
+        let payload_json = serde_json::to_string(effective_report.as_ref())?;
+
         let updated = tx.execute(
             r#"
             INSERT INTO fleet_nodes (hostname, last_seen_at, tags_json, payload_json)
@@ -928,13 +964,34 @@ impl Storage {
             "#,
             params![report.hostname, report.reported_at, tags_json, payload_json],
         )?;
+
+        if updated > 0 && record_node_history {
+            if let Some(now) = history_now {
+                tx.execute(
+                    r#"
+                    INSERT OR REPLACE INTO fleet_node_history
+                        (hostname, ts, cpu, ram, disk, critical_cves, kev_cves)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                    "#,
+                    params![
+                        report.hostname,
+                        now,
+                        report.cpu_usage_percent as f64,
+                        report.ram_usage_percent(),
+                        report.disk_max_used_percent,
+                        report.critical_cves as i64,
+                        report.kev_cves as i64,
+                    ],
+                )?;
+            }
+        }
+
         tx.commit()?;
 
         if updated == 0 {
             return Ok((true, None));
         }
 
-        let prev = existing.and_then(|(_, raw)| serde_json::from_str::<FleetNodeReport>(&raw).ok());
         Ok((true, prev))
     }
 
@@ -1033,6 +1090,78 @@ impl Storage {
                     high_cves: r.get::<_, i64>(5)?.max(0) as usize,
                     kev_cves: r.get::<_, i64>(6)?.max(0) as usize,
                     eol_issues: r.get::<_, i64>(7)?.max(0) as usize,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// List lightweight fleet node overview records using SQL `json_extract` for scalar fields
+    /// without deserializing full `top_cves`, `eol_findings`, `endpoints`, or `databases` arrays.
+    pub fn list_fleet_node_overviews(&self) -> Result<Vec<FleetNodeReport>, StorageError> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(
+                r#"
+                SELECT
+                    hostname,
+                    last_seen_at,
+                    tags_json,
+                    COALESCE(CAST(json_extract(payload_json, '$.sentinel_version') AS TEXT), ''),
+                    COALESCE(CAST(json_extract(payload_json, '$.uptime_secs') AS INTEGER), 0),
+                    COALESCE(CAST(json_extract(payload_json, '$.cpu_usage_percent') AS REAL), 0.0),
+                    COALESCE(CAST(json_extract(payload_json, '$.load_avg_1m') AS REAL), 0.0),
+                    COALESCE(CAST(json_extract(payload_json, '$.ram_used_bytes') AS INTEGER), 0),
+                    COALESCE(CAST(json_extract(payload_json, '$.ram_total_bytes') AS INTEGER), 0),
+                    COALESCE(CAST(json_extract(payload_json, '$.disk_max_used_percent') AS REAL), 0.0),
+                    COALESCE(CAST(json_extract(payload_json, '$.listening_ports_count') AS INTEGER), 0),
+                    COALESCE(CAST(json_extract(payload_json, '$.endpoints_total') AS INTEGER), 0),
+                    COALESCE(CAST(json_extract(payload_json, '$.endpoints_unhealthy') AS INTEGER), 0),
+                    COALESCE(CAST(json_extract(payload_json, '$.databases_total') AS INTEGER), 0),
+                    COALESCE(CAST(json_extract(payload_json, '$.databases_unhealthy') AS INTEGER), 0),
+                    COALESCE(CAST(json_extract(payload_json, '$.critical_cves') AS INTEGER), 0),
+                    COALESCE(CAST(json_extract(payload_json, '$.high_cves') AS INTEGER), 0),
+                    COALESCE(CAST(json_extract(payload_json, '$.medium_cves') AS INTEGER), 0),
+                    COALESCE(CAST(json_extract(payload_json, '$.low_cves') AS INTEGER), 0),
+                    COALESCE(CAST(json_extract(payload_json, '$.kev_cves') AS INTEGER), 0),
+                    COALESCE(CAST(json_extract(payload_json, '$.eol_issues') AS INTEGER), 0)
+                FROM fleet_nodes
+                ORDER BY hostname ASC
+                "#,
+            )?;
+            let rows = stmt.query_map([], |r| {
+                let tags_raw: String = r.get(2)?;
+                let tags: Vec<String> = serde_json::from_str(&tags_raw).unwrap_or_default();
+                Ok(FleetNodeReport {
+                    hostname: r.get(0)?,
+                    reported_at: r.get(1)?,
+                    tags,
+                    sentinel_version: r.get(3)?,
+                    uptime_secs: r.get::<_, i64>(4)?.max(0) as u64,
+                    cpu_usage_percent: r.get::<_, f64>(5)? as f32,
+                    load_avg_1m: r.get(6)?,
+                    ram_used_bytes: r.get::<_, i64>(7)?.max(0) as u64,
+                    ram_total_bytes: r.get::<_, i64>(8)?.max(0) as u64,
+                    disk_max_used_percent: r.get(9)?,
+                    listening_ports_count: r.get::<_, i64>(10)?.max(0) as usize,
+                    endpoints_total: r.get::<_, i64>(11)?.max(0) as usize,
+                    endpoints_unhealthy: r.get::<_, i64>(12)?.max(0) as usize,
+                    databases_total: r.get::<_, i64>(13)?.max(0) as usize,
+                    databases_unhealthy: r.get::<_, i64>(14)?.max(0) as usize,
+                    critical_cves: r.get::<_, i64>(15)?.max(0) as usize,
+                    high_cves: r.get::<_, i64>(16)?.max(0) as usize,
+                    medium_cves: r.get::<_, i64>(17)?.max(0) as usize,
+                    low_cves: r.get::<_, i64>(18)?.max(0) as usize,
+                    kev_cves: r.get::<_, i64>(19)?.max(0) as usize,
+                    eol_issues: r.get::<_, i64>(20)?.max(0) as usize,
+                    top_cves: Vec::new(),
+                    eol_findings: Vec::new(),
+                    endpoints: Vec::new(),
+                    databases: Vec::new(),
+                    security_unchanged: false,
                 })
             })?;
             let mut out = Vec::new();
@@ -1167,11 +1296,27 @@ impl Storage {
             "DELETE FROM fleet_history WHERE ts < ?1",
             params![prune_cutoff],
         )?;
+        static LAST_NODE_PRUNE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+        let prev_prune = LAST_NODE_PRUNE.load(std::sync::atomic::Ordering::Relaxed);
+        if now.saturating_sub(prev_prune) >= 3600
+            && LAST_NODE_PRUNE
+                .compare_exchange(
+                    prev_prune,
+                    now,
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                )
+                .is_ok()
+        {
+            let _ = conn.execute(
+                "DELETE FROM fleet_node_history WHERE ts < ?1",
+                params![prune_cutoff],
+            );
+        }
         Ok(())
     }
 
-    /// Record a per-node historical telemetry point at most once per 60 seconds per host,
-    /// pruning entries older than 7 days.
+    /// Record a per-node historical telemetry point at most once per 60 seconds per host.
     pub fn record_fleet_node_history_if_due(
         &self,
         report: &FleetNodeReport,
@@ -1205,61 +1350,89 @@ impl Storage {
                 report.kev_cves as i64,
             ],
         )?;
-
-        let prune_cutoff = now.saturating_sub(7 * 86_400);
-        conn.execute(
-            "DELETE FROM fleet_node_history WHERE ts < ?1",
-            params![prune_cutoff],
-        )?;
         Ok(())
     }
 
     /// Query per-node historical points since `since_ts`, grouped by hostname and downsampled
-    /// to at most `max_points_per_host` points per server.
+    /// to at most `max_points_per_host` points per server. Pushes `hostname IN (...)` directly
+    /// into SQL so SQLite uses the `PRIMARY KEY (hostname, ts)` index when filtering hosts.
     pub fn list_fleet_node_history(
         &self,
         since_ts: i64,
         hosts_filter: Option<&[String]>,
         max_points_per_host: usize,
     ) -> Result<std::collections::BTreeMap<String, Vec<FleetNodeHistoryPoint>>, StorageError> {
-        use std::collections::{BTreeMap, HashSet};
+        use std::collections::BTreeMap;
 
-        let filter_set: Option<HashSet<&str>> =
-            hosts_filter.map(|list| list.iter().map(String::as_str).collect());
+        if let Some(list) = hosts_filter {
+            if list.is_empty() {
+                return Ok(BTreeMap::new());
+            }
+        }
 
         let mut grouped: BTreeMap<String, Vec<FleetNodeHistoryPoint>> =
             self.with_reader(|conn| {
-                let mut stmt = conn.prepare_cached(
-                    r#"
-                SELECT hostname, ts, cpu, ram, disk, critical_cves, kev_cves
-                FROM fleet_node_history
-                WHERE ts >= ?1
-                ORDER BY hostname ASC, ts ASC
-                "#,
-                )?;
-                let rows = stmt.query_map(params![since_ts], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        FleetNodeHistoryPoint {
-                            ts: r.get(1)?,
-                            cpu: r.get::<_, f64>(2)? as f32,
-                            ram: r.get::<_, f64>(3)? as f32,
-                            disk: r.get::<_, f64>(4)? as f32,
-                            critical_cves: r.get::<_, i64>(5)?.max(0) as usize,
-                            kev_cves: r.get::<_, i64>(6)?.max(0) as usize,
-                        },
-                    ))
-                })?;
-
                 let mut map: BTreeMap<String, Vec<FleetNodeHistoryPoint>> = BTreeMap::new();
-                for row in rows {
-                    let (host, pt) = row?;
-                    if let Some(ref set) = filter_set {
-                        if !set.contains(host.as_str()) {
-                            continue;
-                        }
+                if let Some(list) = hosts_filter {
+                    let placeholders: Vec<String> =
+                        (0..list.len()).map(|i| format!("?{}", i + 2)).collect();
+                    let sql = format!(
+                        "SELECT hostname, ts, cpu, ram, disk, critical_cves, kev_cves \
+                         FROM fleet_node_history \
+                         WHERE ts >= ?1 AND hostname IN ({}) \
+                         ORDER BY hostname ASC, ts ASC",
+                        placeholders.join(", ")
+                    );
+                    let mut stmt = conn.prepare(&sql)?;
+                    let mut dyn_params: Vec<&dyn rusqlite::ToSql> =
+                        Vec::with_capacity(list.len() + 1);
+                    dyn_params.push(&since_ts);
+                    for h in list {
+                        dyn_params.push(h);
                     }
-                    map.entry(host).or_default().push(pt);
+                    let rows = stmt.query_map(dyn_params.as_slice(), |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            FleetNodeHistoryPoint {
+                                ts: r.get(1)?,
+                                cpu: r.get::<_, f64>(2)? as f32,
+                                ram: r.get::<_, f64>(3)? as f32,
+                                disk: r.get::<_, f64>(4)? as f32,
+                                critical_cves: r.get::<_, i64>(5)?.max(0) as usize,
+                                kev_cves: r.get::<_, i64>(6)?.max(0) as usize,
+                            },
+                        ))
+                    })?;
+                    for row in rows {
+                        let (host, pt) = row?;
+                        map.entry(host).or_default().push(pt);
+                    }
+                } else {
+                    let mut stmt = conn.prepare_cached(
+                        r#"
+                        SELECT hostname, ts, cpu, ram, disk, critical_cves, kev_cves
+                        FROM fleet_node_history
+                        WHERE ts >= ?1
+                        ORDER BY hostname ASC, ts ASC
+                        "#,
+                    )?;
+                    let rows = stmt.query_map(params![since_ts], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            FleetNodeHistoryPoint {
+                                ts: r.get(1)?,
+                                cpu: r.get::<_, f64>(2)? as f32,
+                                ram: r.get::<_, f64>(3)? as f32,
+                                disk: r.get::<_, f64>(4)? as f32,
+                                critical_cves: r.get::<_, i64>(5)?.max(0) as usize,
+                                kev_cves: r.get::<_, i64>(6)?.max(0) as usize,
+                            },
+                        ))
+                    })?;
+                    for row in rows {
+                        let (host, pt) = row?;
+                        map.entry(host).or_default().push(pt);
+                    }
                 }
                 Ok(map)
             })?;
@@ -2051,6 +2224,7 @@ mod tests {
             eol_findings: vec![],
             endpoints: vec![],
             databases: vec![],
+            security_unchanged: false,
         };
         assert!(storage.upsert_fleet_node(&newer).unwrap());
 

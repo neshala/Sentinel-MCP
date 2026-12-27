@@ -253,6 +253,7 @@ mod tests {
             eol_findings: vec![],
             endpoints: vec![],
             databases: vec![],
+            security_unchanged: false,
         }
     }
 

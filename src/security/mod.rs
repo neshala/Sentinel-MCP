@@ -109,9 +109,19 @@ impl SecurityScanner {
         let dpkg_eco = inventory::detect_dpkg_ecosystem(Path::new("/etc/os-release"));
         let empty_kev = std::collections::HashSet::new();
 
-        // Stage 1: Overlap independent inventory collection, CISA KEV fetch, DNF/YUM, and APT security scans.
+        let sec_cfg = self.config.security.clone();
+        let inv_fut = async move {
+            tokio::task::spawn_blocking(move || {
+                tokio::runtime::Handle::current().block_on(inventory::collect_inventory(&sec_cfg))
+            })
+            .await
+            .unwrap_or_default()
+        };
+
+        // Stage 1: Overlap independent inventory collection (offloaded from Tokio workers),
+        // CISA KEV fetch, DNF/YUM, and APT security scans.
         let (inv, kev_ids, mut dnf_findings, apt_findings) = tokio::join!(
-            inventory::collect_inventory(&self.config.security),
+            inv_fut,
             kev::fetch_kev_set(&self.client, &self.kev_url),
             dnf::collect_dnf_security_advisories(
                 rpm_eco,

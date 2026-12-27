@@ -52,19 +52,13 @@ pub async fn collect_dnf_security_advisories(
 
     for (bin, args, timeout_secs) in attempts {
         if let Some(stdout) = run_advisory_cmd(bin, args, *timeout_secs).await {
-            let parsed = parse_dnf_advisory_output(
+            return parse_dnf_advisory_output(
                 &stdout,
                 ecosystem,
                 kev_ids,
                 watchlist_keywords,
                 now_secs,
             );
-            if !parsed.is_empty() {
-                return parsed;
-            }
-            if !args.contains(&"-C") {
-                return Vec::new();
-            }
         }
     }
 

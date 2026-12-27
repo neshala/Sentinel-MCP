@@ -111,7 +111,10 @@ Once connected over `stdio` or `Streamable HTTP` (`/mcp` with Bearer auth), an A
 
 ## Report Previews
 
-Sentinel-Monitor generates self-contained, zero-CDN HTML reports (`sentinel-monitor report --output report.html` or `GET /report`) with automatic Light/Dark mode, instant CVE search and severity filtering, EOL/outdated runtime tracking, read-only database health, non-root socket attribution, and redacted log snippets.
+Sentinel-Monitor generates self-contained, zero-CDN HTML reports (`sentinel-monitor report --output report.html` or `GET /report`) and a multi-server **Fleet Hub Dashboard** (`sentinel-monitor hub`) with automatic Light/Dark mode, historical telemetry charts, sortable server tables, instant CVE search and severity filtering, EOL/outdated runtime tracking, read-only database health, non-root socket attribution, and redacted log snippets.
+
+### Multi-Server Fleet Hub Dashboard (Historical Chart, Sortable Nodes & Controls)
+![Sentinel-Monitor Fleet Hub Dashboard](docs/screenshots/fleet-dashboard.png)
 
 ### Security Findings, CVE Advisories & Lifecycle Status (Dark Mode)
 ![Sentinel-Monitor HTML Report Overview (Dark Mode)](docs/screenshots/report-overview-dark.png)

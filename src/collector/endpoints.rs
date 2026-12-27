@@ -1,4 +1,5 @@
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::{NaiveDate, Utc};
@@ -13,7 +14,12 @@ use tokio_rustls::TlsConnector;
 use crate::config::EndpointConfig;
 use crate::models::EndpointCheckResult;
 
+type TlsCertCache = Mutex<HashMap<(String, u16), (Instant, i64)>>;
+
 static TLS_CLIENT_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+static TLS_CERT_CACHE: OnceLock<TlsCertCache> = OnceLock::new();
+const TLS_CERT_CACHE_TTL: Duration = Duration::from_secs(3600);
+const TLS_CERT_CACHE_MAX_ENTRIES: usize = 512;
 
 fn tls_client_config() -> Arc<ClientConfig> {
     TLS_CLIENT_CONFIG
@@ -166,9 +172,20 @@ async fn check_tcp_endpoint(ep: &EndpointConfig, addr: &str) -> EndpointCheckRes
 }
 
 /// Perform a pure-Rust `rustls` handshake against an `https://` URL and return the number
-/// of days remaining until the leaf X.509 certificate expires (`notAfter`).
+/// of days remaining until the leaf X.509 certificate expires (`notAfter`), cached for 1 hour
+/// per `(host, port)` to avoid redundant TLS handshakes on every 30s poll tick.
 pub async fn probe_tls_cert_days_remaining(url: &str, max_wait: Duration) -> Option<i64> {
     let (host, port) = parse_https_host_port(url)?;
+    let cache = TLS_CERT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (host.clone(), port);
+    if let Ok(guard) = cache.lock() {
+        if let Some((cached_at, days)) = guard.get(&key) {
+            if cached_at.elapsed() < TLS_CERT_CACHE_TTL {
+                return Some(*days);
+            }
+        }
+    }
+
     let server_name = ServerName::try_from(host.clone()).ok()?;
     let tcp = timeout(max_wait, TcpStream::connect((host.as_str(), port)))
         .await
@@ -182,7 +199,19 @@ pub async fn probe_tls_cert_days_remaining(url: &str, max_wait: Duration) -> Opt
     let leaf = tls_stream.get_ref().1.peer_certificates()?.first()?;
     let not_after = parse_x509_not_after_timestamp(leaf.as_ref())?;
     let now = Utc::now().timestamp();
-    Some((not_after - now) / 86_400)
+    let days = (not_after - now) / 86_400;
+
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= TLS_CERT_CACHE_MAX_ENTRIES && !guard.contains_key(&key) {
+            guard.retain(|_, (ts, _)| ts.elapsed() < TLS_CERT_CACHE_TTL);
+            if guard.len() >= TLS_CERT_CACHE_MAX_ENTRIES {
+                guard.clear();
+            }
+        }
+        guard.insert(key, (Instant::now(), days));
+    }
+
+    Some(days)
 }
 
 fn parse_https_host_port(url: &str) -> Option<(String, u16)> {

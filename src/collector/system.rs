@@ -186,32 +186,96 @@ fn collect_top_processes(sys: &System, limit: usize) -> (Vec<ProcessInfo>, Vec<P
 }
 
 #[cfg(unix)]
+struct StatvfsJob {
+    mount: std::path::PathBuf,
+    c_path: CString,
+    reply: mpsc::SyncSender<(Option<u64>, Option<u64>)>,
+}
+
+#[cfg(unix)]
+struct StatvfsPool {
+    tx: mpsc::SyncSender<StatvfsJob>,
+    in_flight: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>>,
+}
+
+#[cfg(unix)]
+static STATVFS_POOL: std::sync::OnceLock<StatvfsPool> = std::sync::OnceLock::new();
+
+#[cfg(unix)]
+fn statvfs_pool() -> &'static StatvfsPool {
+    STATVFS_POOL.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<StatvfsJob>(32);
+        let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+        let in_flight = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::<
+            std::path::PathBuf,
+        >::new()));
+        for idx in 0..2 {
+            let rx = std::sync::Arc::clone(&rx);
+            let in_flight = std::sync::Arc::clone(&in_flight);
+            let _ = std::thread::Builder::new()
+                .name(format!("sentinel-statvfs-{idx}"))
+                .spawn(move || loop {
+                    let job = {
+                        let Ok(guard) = rx.lock() else {
+                            break;
+                        };
+                        guard.recv()
+                    };
+                    let Ok(job) = job else {
+                        break;
+                    };
+                    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+                    let rc = unsafe { libc::statvfs(job.c_path.as_ptr(), &mut stat) };
+                    let res = if rc != 0 || stat.f_files == 0 {
+                        (None, None)
+                    } else {
+                        (Some(stat.f_files as u64), Some(stat.f_ffree as u64))
+                    };
+                    if let Ok(mut set) = in_flight.lock() {
+                        set.remove(&job.mount);
+                    }
+                    let _ = job.reply.send(res);
+                });
+        }
+        StatvfsPool { tx, in_flight }
+    })
+}
+
+#[cfg(unix)]
 fn read_inode_stats_bounded(mount_point: &Path, max_wait: Duration) -> (Option<u64>, Option<u64>) {
     use std::os::unix::ffi::OsStrExt;
 
     let Ok(c_path) = CString::new(mount_point.as_os_str().as_bytes()) else {
         return (None, None);
     };
+    let mount_buf = mount_point.to_path_buf();
+    let pool = statvfs_pool();
 
-    let (tx, rx) = mpsc::sync_channel(1);
-    let spawn_res = std::thread::Builder::new()
-        .name("sentinel-statvfs".to_string())
-        .spawn(move || {
-            let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-            let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
-            let res = if rc != 0 || stat.f_files == 0 {
-                (None, None)
-            } else {
-                (Some(stat.f_files as u64), Some(stat.f_ffree as u64))
-            };
-            let _ = tx.send(res);
-        });
+    // Skip mounts that already have an in-flight (potentially hung) statvfs call.
+    {
+        let Ok(mut set) = pool.in_flight.lock() else {
+            return (None, None);
+        };
+        if !set.insert(mount_buf.clone()) {
+            return (None, None);
+        }
+    }
 
-    if spawn_res.is_err() {
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    let job = StatvfsJob {
+        mount: mount_buf.clone(),
+        c_path,
+        reply: reply_tx,
+    };
+
+    if pool.tx.try_send(job).is_err() {
+        if let Ok(mut set) = pool.in_flight.lock() {
+            set.remove(&mount_buf);
+        }
         return (None, None);
     }
 
-    rx.recv_timeout(max_wait).unwrap_or((None, None))
+    reply_rx.recv_timeout(max_wait).unwrap_or((None, None))
 }
 
 #[cfg(not(unix))]

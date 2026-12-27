@@ -74,7 +74,31 @@ pub fn build_node_report(
         eol_findings: eol_findings.to_vec(),
         endpoints: endpoints.to_vec(),
         databases: databases.to_vec(),
+        security_unchanged: false,
     }
+}
+
+/// Compute a lightweight deterministic fingerprint of the CVE + EOL security lists so agents
+/// can omit unchanged security payloads on 60s metric heartbeats.
+pub fn compute_security_fingerprint(cves: &[CveFinding], eol_findings: &[EolCheckResult]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    cves.len().hash(&mut hasher);
+    for c in cves.iter().take(MAX_FLEET_CVES_PER_NODE) {
+        c.cve_id.hash(&mut hasher);
+        c.package_name.hash(&mut hasher);
+        c.package_version.hash(&mut hasher);
+        c.severity.hash(&mut hasher);
+        c.in_kev.hash(&mut hasher);
+    }
+    eol_findings.len().hash(&mut hasher);
+    for e in eol_findings {
+        e.product.hash(&mut hasher);
+        e.installed_version.hash(&mut hasher);
+        e.status.as_str().hash(&mut hasher);
+        e.eol_date.hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 /// Build an HTTP client for pushing fleet reports with redirects disabled (`Policy::none()`)
