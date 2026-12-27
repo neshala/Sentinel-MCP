@@ -595,10 +595,13 @@ class LoopbackProxy(http.server.BaseHTTPRequestHandler):
             "User-Agent": "sentinel-monitor-webhook-test",
         }
         if auth_header:
-            headers["Authorization"] = auth_header
+            auth_clean = re.sub(r"^authorization\s*:\s*", "", auth_header, flags=re.IGNORECASE).strip()
+            if auth_clean:
+                headers["Authorization"] = auth_clean
         if hmac_secret:
             sig = hmac.new(hmac_secret.encode("utf-8"), raw, hashlib.sha256).hexdigest()
             headers["X-Sentinel-Signature-256"] = f"sha256={sig}"
+            headers["X-Hub-Signature-256"] = f"sha256={sig}"
 
         req = urllib.request.Request(url, data=raw, headers=headers, method=method)
         try:

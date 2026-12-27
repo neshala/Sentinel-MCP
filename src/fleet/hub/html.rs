@@ -1262,10 +1262,13 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     return kept.join('\n') + '\n';
   }
 
+  function normalizeAuthHeader(raw) {
+    return String(raw || '').trim().replace(/^authorization\s*:\s*/i, '').trim();
+  }
+
   function renderWebhookCard(wh, container) {
     const card = document.createElement('div');
     card.className = 'gui-webhook-card';
-    card.dataset.whMethod = wh.method || 'POST';
     card.dataset.whExtraHeaders = JSON.stringify(wh.extra_headers || []);
 
     const top = document.createElement('div');
@@ -1311,9 +1314,9 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
           body: JSON.stringify({
             name: (get('name')?.value || 'webhook').trim(),
             url,
-            method: card.dataset.whMethod || 'POST',
+            method: (get('method')?.value || 'POST').toUpperCase(),
             hmac_secret: (get('hmac_secret')?.value || '').trim(),
-            auth_header: (get('auth_header')?.value || '').trim(),
+            auth_header: normalizeAuthHeader(get('auth_header')?.value),
           }),
         });
         const data = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
@@ -1342,15 +1345,16 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     const grid = document.createElement('div');
     grid.className = 'gui-grid';
     const defs = [
-      ['name', 'Webhook name (e.g. grokbot)', 'text', wh.name || ''],
-      ['url', 'Webhook URL (https://...)', 'text', wh.url || ''],
-      ['min_severity', 'Min severity', 'select', wh.min_severity || 'warning'],
-      ['cooldown_minutes', 'Cooldown (min)', 'number', String(wh.cooldown_minutes ?? 15)],
-      ['timeout_secs', 'Timeout (s)', 'number', String(wh.timeout_secs ?? 10)],
-      ['hmac_secret', 'HMAC-SHA256 secret (optional)', 'password', wh.hmac_secret || ''],
-      ['auth_header', 'Authorization header (optional)', 'password', wh.auth_header || ''],
+      ['name', 'Webhook name (e.g. grokbot)', 'text', wh.name || '', null, ''],
+      ['url', 'Webhook URL (https://...)', 'text', wh.url || '', null, 'https://...'],
+      ['method', 'HTTP method', 'select', (wh.method || 'POST').toUpperCase(), ['POST', 'PUT', 'PATCH'], ''],
+      ['min_severity', 'Min severity', 'select', wh.min_severity || 'warning', ['info', 'warning', 'high', 'critical'], ''],
+      ['cooldown_minutes', 'Cooldown (min)', 'number', String(wh.cooldown_minutes ?? 15), null, ''],
+      ['timeout_secs', 'Timeout (s)', 'number', String(wh.timeout_secs ?? 10), null, ''],
+      ['hmac_secret', 'HMAC-SHA256 secret (optional)', 'password', wh.hmac_secret || '', null, 'Shared signing secret'],
+      ['auth_header', 'Authorization header (optional)', 'password', wh.auth_header || '', null, 'Bearer <WEBHOOK_KEY>'],
     ];
-    for (const [key, lblText, ftype, val] of defs) {
+    for (const [key, lblText, ftype, val, opts, ph] of defs) {
       const wrap = document.createElement('label');
       wrap.className = 'gui-field';
       const sp = document.createElement('span');
@@ -1361,7 +1365,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
         const sel = document.createElement('select');
         sel.className = 'gui-input';
         sel.dataset.whField = key;
-        for (const optVal of ['info', 'warning', 'high', 'critical']) {
+        for (const optVal of (opts || [])) {
           const opt = document.createElement('option');
           opt.value = optVal;
           opt.textContent = optVal;
@@ -1374,6 +1378,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
         inp.className = 'gui-input';
         inp.type = ftype;
         inp.value = val;
+        if (ph) inp.placeholder = ph;
         inp.dataset.whField = key;
         if (ftype === 'password') {
           const row = document.createElement('div');
@@ -1556,12 +1561,12 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
         name: (get('name')?.value || '').trim(),
         enabled: Boolean(enEl && enEl.checked),
         url: (get('url')?.value || '').trim(),
-        method: card.dataset.whMethod || 'POST',
+        method: (get('method')?.value || 'POST').toUpperCase(),
         min_severity: get('min_severity')?.value || 'warning',
         cooldown_minutes: Number(get('cooldown_minutes')?.value || 15),
         timeout_secs: Number(get('timeout_secs')?.value || 10),
         hmac_secret: (get('hmac_secret')?.value || '').trim(),
-        auth_header: (get('auth_header')?.value || '').trim(),
+        auth_header: normalizeAuthHeader(get('auth_header')?.value),
         extra_headers: extraHeaders,
       });
     }

@@ -113,7 +113,9 @@ pub async fn send_webhook(
             }
 
             if let Some(sig) = signature {
-                req = req.header("X-Sentinel-Signature-256", sig);
+                req = req
+                    .header("X-Sentinel-Signature-256", &sig)
+                    .header("X-Hub-Signature-256", sig);
             }
 
             let resp = req
