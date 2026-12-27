@@ -11,7 +11,7 @@ pub(super) const THEME_INIT_SCRIPT: &str = r#"try{const s=localStorage.getItem('
 
 /// Crisp inline SVG matching the Sentinel-Monitor GitHub shield emblem (orange-to-cyan double
 /// shield outline, `>_` terminal prompt, diagonal radar sweep, concentric cyan radar arcs).
-const SHIELD_LOGO_SVG: &str = r##"<svg class="brand-shield" viewBox="0 0 64 64" width="30" height="30" fill="none" aria-hidden="true"><defs><linearGradient id="sm-grad" x1="10" y1="8" x2="54" y2="56" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#f97316"/><stop offset="52%" stop-color="#94a3b8"/><stop offset="100%" stop-color="#38bdf8"/></linearGradient><clipPath id="sm-inner"><path d="M32 12L14 19v13c0 11.4 7.7 20.5 18 23.6 10.3-3.1 18-12.2 18-23.6V19L32 12z"/></clipPath></defs><path d="M32 4L9 13v18c0 14.8 9.9 26.6 23 30.5C45.1 57.6 55 45.8 55 31V13L32 4z" fill="#0d131d" stroke="url(#sm-grad)" stroke-width="2.6" stroke-linejoin="round"/><path d="M32 9.5L13.5 16.8v14.2c0 11.8 7.9 21.3 18.5 24.5 10.6-3.2 18.5-12.7 18.5-24.5V16.8L32 9.5z" fill="#0b111b" stroke="url(#sm-grad)" stroke-width="1.6" stroke-linejoin="round"/><g clip-path="url(#sm-inner)"><path d="M32 33L52 13v39H14l18-19z" fill="#38bdf8" fill-opacity="0.14"/><circle cx="32" cy="33" r="8" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="1.5"/><circle cx="32" cy="33" r="14.5" stroke="#38bdf8" stroke-opacity="0.38" stroke-width="1.4"/><circle cx="32" cy="33" r="21" stroke="#38bdf8" stroke-opacity="0.24" stroke-width="1.3"/><line x1="32" y1="33" x2="47" y2="18" stroke="#f97316" stroke-width="2.4" stroke-linecap="round"/><path d="M18.5 23.5l5.5 4.2-5.5 4.2" stroke="#f97316" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/><line x1="25.5" y1="32.5" x2="31" y2="32.5" stroke="#f97316" stroke-width="2.4" stroke-linecap="round"/></g></svg>"##;
+const SHIELD_LOGO_SVG: &str = r##"<svg class="brand-shield" viewBox="0 0 64 64" width="32" height="32" fill="none" aria-hidden="true"><defs><linearGradient id="sm-grad" x1="10" y1="8" x2="54" y2="56" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#f97316"/><stop offset="52%" stop-color="#94a3b8"/><stop offset="100%" stop-color="#38bdf8"/></linearGradient><clipPath id="sm-inner"><path d="M32 12L14 19v13c0 11.4 7.7 20.5 18 23.6 10.3-3.1 18-12.2 18-23.6V19L32 12z"/></clipPath></defs><path d="M32 4L9 13v18c0 14.8 9.9 26.6 23 30.5C45.1 57.6 55 45.8 55 31V13L32 4z" fill="#0d131d" stroke="url(#sm-grad)" stroke-width="2.6" stroke-linejoin="round"/><path d="M32 9.5L13.5 16.8v14.2c0 11.8 7.9 21.3 18.5 24.5 10.6-3.2 18.5-12.7 18.5-24.5V16.8L32 9.5z" fill="#0b111b" stroke="url(#sm-grad)" stroke-width="1.6" stroke-linejoin="round"/><g clip-path="url(#sm-inner)"><path d="M32 33L52 13v39H14l18-19z" fill="#38bdf8" fill-opacity="0.14"/><circle cx="32" cy="33" r="8" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="1.5"/><circle cx="32" cy="33" r="14.5" stroke="#38bdf8" stroke-opacity="0.38" stroke-width="1.4"/><circle cx="32" cy="33" r="21" stroke="#38bdf8" stroke-opacity="0.24" stroke-width="1.3"/><line x1="32" y1="33" x2="47" y2="18" stroke="#f97316" stroke-width="2.4" stroke-linecap="round"/><path d="M18.5 23.5l5.5 4.2-5.5 4.2" stroke="#f97316" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/><line x1="25.5" y1="32.5" x2="31" y2="32.5" stroke="#f97316" stroke-width="2.4" stroke-linecap="round"/></g></svg>"##;
 
 /// URL-encoded data URI of the shield emblem for the browser tab favicon.
 const SHIELD_FAVICON_DATA_URI: &str = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64' fill='none'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='10' y1='8' x2='54' y2='56' gradientUnits='userSpaceOnUse'%3E%3Cstop offset='0%25' stop-color='%23f97316'/%3E%3Cstop offset='52%25' stop-color='%2394a3b8'/%3E%3Cstop offset='100%25' stop-color='%2338bdf8'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath d='M32 4L9 13v18c0 14.8 9.9 26.6 23 30.5C45.1 57.6 55 45.8 55 31V13L32 4z' fill='%230d131d' stroke='url(%23g)' stroke-width='3' stroke-linejoin='round'/%3E%3Cpath d='M19 24l6 4.5-6 4.5' stroke='%23f97316' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cline x1='32' y1='33' x2='47' y2='18' stroke='%23f97316' stroke-width='3' stroke-linecap='round'/%3E%3Ccircle cx='32' cy='33' r='11' stroke='%2338bdf8' stroke-opacity='0.6' stroke-width='2'/%3E%3C/svg%3E";
@@ -92,26 +92,31 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
   const ctrlColHeader = document.getElementById('ctrl-col-header');
   const hubSettingsBtn = document.getElementById('ctrl-hub-settings');
 
-  // Settings / MCP Dialog elements
+  // Settings / GUI / Raw TOML / MCP Dialog elements
   const settingsDialog = document.getElementById('settings-dialog');
   const settingsTitle = document.getElementById('settings-title');
   const settingsSub = document.getElementById('settings-sub');
   const settingsCloseBtn = document.getElementById('settings-close');
-  const settingsTabConfig = document.getElementById('settings-tab-config');
+  const settingsTabGui = document.getElementById('settings-tab-gui');
+  const settingsTabRaw = document.getElementById('settings-tab-raw');
   const settingsTabMcp = document.getElementById('settings-tab-mcp');
-  const settingsPaneConfig = document.getElementById('settings-pane-config');
+  const settingsPaneGui = document.getElementById('settings-pane-gui');
+  const settingsPaneRaw = document.getElementById('settings-pane-raw');
   const settingsPaneMcp = document.getElementById('settings-pane-mcp');
+  const settingsGuiForm = document.getElementById('settings-gui-form');
   const settingsEditor = document.getElementById('settings-editor');
   const settingsRestartChk = document.getElementById('settings-restart-chk');
   const settingsSaveBtn = document.getElementById('settings-save');
   const settingsReloadBtn = document.getElementById('settings-reload');
   const settingsStatus = document.getElementById('settings-status');
+  const settingsFooter = document.getElementById('settings-modal-footer');
   const mcpSnippetPre = document.getElementById('mcp-snippet-pre');
   const mcpTunnelPre = document.getElementById('mcp-tunnel-pre');
   const mcpCopyBtn = document.getElementById('mcp-copy-btn');
   const mcpRevealBtn = document.getElementById('mcp-reveal-btn');
 
   let activeSettingsTarget = { host: '', kind: 'agent' };
+  let activeSettingsTab = 'gui';
   let activeMcpData = null;
   let mcpRevealToken = false;
 
@@ -209,49 +214,59 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     return hub === lower || hub === shortName || lower.startsWith(`${hub}.`);
   }
 
-  function makeHubBadge() {
-    const wrap = document.createElement('span');
-    wrap.className = 'hub-pill';
-    wrap.title = 'Central Fleet Hub Master';
-    const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    icon.setAttribute('viewBox', '0 0 16 16');
-    icon.setAttribute('width', '12');
-    icon.setAttribute('height', '12');
-    icon.setAttribute('fill', 'none');
-    icon.setAttribute('aria-hidden', 'true');
+  // Crisp mechanical cogwheel / gear SVG icon (distinct from a sun icon).
+  function makeGearIcon(size) {
+    const s = String(size || 14);
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', s);
+    svg.setAttribute('height', s);
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    const c = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+    c.setAttribute('cx', '12');
+    c.setAttribute('cy', '12');
+    c.setAttribute('r', '3');
+    const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    p.setAttribute('d', 'M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z');
+    svg.append(c, p);
+    return svg;
+  }
+
+  function makeHubBadge(alias) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'hub-pill';
+    btn.title = `Central Fleet Hub Master - click to edit hub.toml & Fleet MCP on ${alias}`;
+    btn.setAttribute('aria-label', `Edit Fleet Hub settings on ${alias}`);
+
+    const star = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    star.setAttribute('viewBox', '0 0 16 16');
+    star.setAttribute('width', '12');
+    star.setAttribute('height', '12');
+    star.setAttribute('fill', 'none');
+    star.setAttribute('aria-hidden', 'true');
     const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
     path.setAttribute('d', 'M8 2.2l1.6 3.5 3.9.5-2.8 2.7.7 3.9L8 11l-3.4 1.8.7-3.9-2.8-2.7 3.9-.5L8 2.2z');
     path.setAttribute('stroke', 'currentColor');
     path.setAttribute('stroke-width', '1.4');
     path.setAttribute('stroke-linejoin', 'round');
-    icon.appendChild(path);
-    wrap.appendChild(icon);
+    star.appendChild(path);
+
     const lbl = document.createElement('span');
     lbl.textContent = 'HUB';
-    wrap.appendChild(lbl);
-    return wrap;
-  }
 
-  function makeGearIcon() {
-    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    svg.setAttribute('viewBox', '0 0 16 16');
-    svg.setAttribute('width', '13');
-    svg.setAttribute('height', '13');
-    svg.setAttribute('fill', 'none');
-    svg.setAttribute('aria-hidden', 'true');
-    const c = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-    c.setAttribute('cx', '8');
-    c.setAttribute('cy', '8');
-    c.setAttribute('r', '2.3');
-    c.setAttribute('stroke', 'currentColor');
-    c.setAttribute('stroke-width', '1.35');
-    const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-    p.setAttribute('d', 'M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1');
-    p.setAttribute('stroke', 'currentColor');
-    p.setAttribute('stroke-width', '1.35');
-    p.setAttribute('stroke-linecap', 'round');
-    svg.append(c, p);
-    return svg;
+    btn.append(star, lbl, makeGearIcon(11));
+    btn.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      void loadHostSettings(alias, 'hub');
+    });
+    return btn;
   }
 
   function setControlsDisabled(disabled) {
@@ -316,6 +331,251 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     }
   }
 
+  // --- Lightweight section-aware TOML helpers for GUI <-> Raw TOML sync ---
+  function readTomlVal(toml, section, key) {
+    const lines = String(toml || '').split(/\r?\n/);
+    let cur = '';
+    const keyRe = new RegExp(`^\\s*${key}\\s*=\\s*(.+?)\\s*$`);
+    for (const line of lines) {
+      const secMatch = line.match(/^\s*\[([^\]]+)\]\s*$/);
+      if (secMatch) {
+        cur = secMatch[1].trim();
+        continue;
+      }
+      if (cur === section) {
+        const km = line.match(keyRe);
+        if (km) {
+          let val = km[1].trim();
+          // Strip inline comments outside quotes
+          if (!val.startsWith('"') && !val.startsWith('[')) {
+            val = val.split('#')[0].trim();
+          }
+          if (val.startsWith('"') && val.endsWith('"')) {
+            return val.slice(1, -1);
+          }
+          if (val.startsWith('[') && val.endsWith(']')) {
+            return val.slice(1, -1).split(',').map((s) => s.trim().replace(/^"|"$/g, '')).filter(Boolean).join(', ');
+          }
+          return val;
+        }
+      }
+    }
+    return '';
+  }
+
+  function writeTomlVal(toml, section, key, rawFormatted) {
+    const lines = String(toml || '').split(/\r?\n/);
+    let cur = '';
+    let secStart = -1;
+    let secEnd = lines.length;
+    const keyRe = new RegExp(`^\\s*#?\\s*${key}\\s*=`);
+    const activeKeyRe = new RegExp(`^\\s*${key}\\s*=`);
+
+    for (let i = 0; i < lines.length; i++) {
+      const secMatch = lines[i].match(/^\s*\[([^\]]+)\]\s*$/);
+      if (secMatch) {
+        if (cur === section && secEnd === lines.length) secEnd = i;
+        cur = secMatch[1].trim();
+        if (cur === section) secStart = i;
+        continue;
+      }
+      if (cur === section && activeKeyRe.test(lines[i])) {
+        lines[i] = `${key} = ${rawFormatted}`;
+        return lines.join('\n');
+      }
+    }
+    if (secStart !== -1) {
+      for (let i = secStart + 1; i < secEnd; i++) {
+        if (keyRe.test(lines[i])) {
+          lines[i] = `${key} = ${rawFormatted}`;
+          return lines.join('\n');
+        }
+      }
+      lines.splice(secEnd, 0, `${key} = ${rawFormatted}`);
+      return lines.join('\n');
+    }
+    if (lines.length && lines[lines.length - 1].trim() !== '') lines.push('');
+    lines.push(`[${section}]`, `${key} = ${rawFormatted}`);
+    return lines.join('\n');
+  }
+
+  function formatTomlValue(type, raw) {
+    if (type === 'bool') return raw ? 'true' : 'false';
+    if (type === 'number') return String(Number(raw) || 0);
+    if (type === 'tags') {
+      const items = String(raw || '').split(',').map((s) => s.trim()).filter(Boolean);
+      return `[${items.map((s) => JSON.stringify(s)).join(', ')}]`;
+    }
+    return JSON.stringify(String(raw ?? ''));
+  }
+
+  const AGENT_GUI_SCHEMA = [
+    {
+      group: 'Server & Storage',
+      fields: [
+        { section: 'server', key: 'tags', label: 'Tags (comma separated)', type: 'tags', def: 'prod' },
+        { section: 'server', key: 'poll_interval_secs', label: 'Poll interval (s)', type: 'number', def: '30' },
+        { section: 'server', key: 'retention_days', label: 'Retention (days)', type: 'number', def: '7' },
+      ],
+    },
+    {
+      group: 'MCP Server (Read-Only)',
+      fields: [
+        { section: 'mcp', key: 'enabled', label: 'Enable MCP server', type: 'bool', def: 'true' },
+        { section: 'mcp', key: 'transport', label: 'Transport', type: 'select', options: ['http', 'stdio'], def: 'http' },
+        { section: 'mcp', key: 'bind_address', label: 'Bind address', type: 'text', def: '127.0.0.1:8787' },
+        { section: 'mcp', key: 'bearer_token', label: 'MCP Bearer token', type: 'secret', def: '' },
+      ],
+    },
+    {
+      group: 'Alert Thresholds',
+      fields: [
+        { section: 'thresholds', key: 'cpu_percent', label: 'CPU %', type: 'number', def: '85.0' },
+        { section: 'thresholds', key: 'ram_percent', label: 'RAM %', type: 'number', def: '85.0' },
+        { section: 'thresholds', key: 'disk_percent', label: 'Disk %', type: 'number', def: '90.0' },
+        { section: 'thresholds', key: 'sustained_secs', label: 'Sustained (s)', type: 'number', def: '120' },
+      ],
+    },
+    {
+      group: 'Security & CVE Scanner',
+      fields: [
+        { section: 'security', key: 'scan_interval_hours', label: 'Scan interval (h)', type: 'number', def: '6' },
+        { section: 'security', key: 'check_eol', label: 'Check OS/runtime EOL', type: 'bool', def: 'true' },
+        { section: 'security', key: 'auto_detect_runtimes', label: 'Auto-detect runtimes', type: 'bool', def: 'true' },
+        { section: 'security', key: 'check_nvd', label: 'Query NVD 2.0 CPE', type: 'bool', def: 'true' },
+      ],
+    },
+    {
+      group: 'Fleet Hub Push',
+      fields: [
+        { section: 'fleet', key: 'push_enabled', label: 'Push reports to Hub', type: 'bool', def: 'true' },
+        { section: 'fleet', key: 'hub_url', label: 'Hub ingest URL', type: 'text', def: '' },
+        { section: 'fleet', key: 'push_interval_secs', label: 'Push interval (s)', type: 'number', def: '60' },
+      ],
+    },
+  ];
+
+  const HUB_GUI_SCHEMA = [
+    {
+      group: 'Fleet Hub Server',
+      fields: [
+        { section: 'fleet', key: 'hub_bind_address', label: 'Hub bind address (LAN IP:port)', type: 'text', def: '127.0.0.1:8790' },
+        { section: 'fleet', key: 'stale_after_secs', label: 'Mark node stale after (s)', type: 'number', def: '300' },
+        { section: 'server', key: 'sqlite_path', label: 'Hub SQLite DB path', type: 'text', def: '/tmp/sentinel-monitor-hub/fleet-hub.db' },
+      ],
+    },
+    {
+      group: 'Authentication & Secrets',
+      fields: [
+        { section: 'fleet', key: 'hub_bearer_token', label: 'Read / MCP Bearer token', type: 'secret', def: '' },
+        { section: 'fleet', key: 'hub_ingest_token', label: 'Agent Ingest token', type: 'secret', def: '' },
+        { section: 'fleet', key: 'hub_hmac_secret', label: 'HMAC-SHA256 secret', type: 'secret', def: '' },
+      ],
+    },
+  ];
+
+  function buildGuiFormFromToml(toml, kind) {
+    if (!settingsGuiForm) return;
+    const schema = kind === 'hub' ? HUB_GUI_SCHEMA : AGENT_GUI_SCHEMA;
+    const frag = document.createDocumentFragment();
+
+    for (const grp of schema) {
+      const fs = document.createElement('fieldset');
+      fs.className = 'gui-group';
+      const leg = document.createElement('legend');
+      leg.textContent = grp.group;
+      fs.appendChild(leg);
+
+      const grid = document.createElement('div');
+      grid.className = 'gui-grid';
+
+      for (const f of grp.fields) {
+        const curVal = readTomlVal(toml, f.section, f.key) || f.def;
+        const wrap = document.createElement('label');
+        wrap.className = f.type === 'bool' ? 'gui-field gui-field-check' : 'gui-field';
+
+        if (f.type === 'bool') {
+          const cb = document.createElement('input');
+          cb.type = 'checkbox';
+          cb.checked = String(curVal).toLowerCase() === 'true';
+          cb.dataset.section = f.section;
+          cb.dataset.key = f.key;
+          cb.dataset.ftype = f.type;
+          const sp = document.createElement('span');
+          sp.textContent = f.label;
+          wrap.append(cb, sp);
+        } else {
+          const sp = document.createElement('span');
+          sp.className = 'gui-label';
+          sp.textContent = f.label;
+          wrap.appendChild(sp);
+
+          if (f.type === 'select') {
+            const sel = document.createElement('select');
+            sel.className = 'gui-input';
+            sel.dataset.section = f.section;
+            sel.dataset.key = f.key;
+            sel.dataset.ftype = 'text';
+            for (const optVal of f.options || []) {
+              const opt = document.createElement('option');
+              opt.value = optVal;
+              opt.textContent = optVal;
+              if (optVal === curVal) opt.selected = true;
+              sel.appendChild(opt);
+            }
+            wrap.appendChild(sel);
+          } else {
+            const inp = document.createElement('input');
+            inp.className = 'gui-input';
+            inp.type = f.type === 'secret' ? 'password' : (f.type === 'number' ? 'number' : 'text');
+            if (f.type === 'number') inp.step = 'any';
+            inp.value = curVal;
+            inp.dataset.section = f.section;
+            inp.dataset.key = f.key;
+            inp.dataset.ftype = f.type;
+            if (f.type === 'secret') {
+              const row = document.createElement('div');
+              row.className = 'gui-secret-row';
+              const eye = document.createElement('button');
+              eye.type = 'button';
+              eye.className = 'ctrl-btn';
+              eye.textContent = 'Show';
+              eye.addEventListener('click', () => {
+                const isPwd = inp.type === 'password';
+                inp.type = isPwd ? 'text' : 'password';
+                eye.textContent = isPwd ? 'Hide' : 'Show';
+              });
+              row.append(inp, eye);
+              wrap.appendChild(row);
+            } else {
+              wrap.appendChild(inp);
+            }
+          }
+        }
+        grid.appendChild(wrap);
+      }
+      fs.appendChild(grid);
+      frag.appendChild(fs);
+    }
+
+    settingsGuiForm.replaceChildren(frag);
+  }
+
+  function applyGuiFormToToml() {
+    if (!settingsEditor || !settingsGuiForm) return;
+    let toml = settingsEditor.value || '';
+    const controls = settingsGuiForm.querySelectorAll('[data-section][data-key]');
+    for (const el of controls) {
+      const section = el.dataset.section;
+      const key = el.dataset.key;
+      const ftype = el.dataset.ftype || 'text';
+      const val = ftype === 'bool' ? el.checked : el.value;
+      if (ftype === 'secret' && !String(val || '').trim()) continue;
+      toml = writeTomlVal(toml, section, key, formatTomlValue(ftype, val));
+    }
+    settingsEditor.value = toml;
+  }
+
   function renderMcpSnippet() {
     if (!mcpSnippetPre || !mcpTunnelPre || !activeMcpData) return;
     const rawTok = activeMcpData.token || '<TOKEN>';
@@ -343,29 +603,39 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
   }
 
   function switchSettingsTab(tab) {
-    const isConfig = tab === 'config';
-    if (settingsTabConfig) settingsTabConfig.setAttribute('aria-selected', String(isConfig));
-    if (settingsTabMcp) settingsTabMcp.setAttribute('aria-selected', String(!isConfig));
-    if (settingsPaneConfig) settingsPaneConfig.hidden = !isConfig;
-    if (settingsPaneMcp) settingsPaneMcp.hidden = isConfig;
+    if (activeSettingsTab === 'gui' && tab !== 'gui') {
+      applyGuiFormToToml();
+    } else if (activeSettingsTab === 'raw' && tab === 'gui' && settingsEditor) {
+      buildGuiFormFromToml(settingsEditor.value, activeSettingsTarget.kind);
+    }
+    activeSettingsTab = tab;
+    if (settingsTabGui) settingsTabGui.setAttribute('aria-selected', String(tab === 'gui'));
+    if (settingsTabRaw) settingsTabRaw.setAttribute('aria-selected', String(tab === 'raw'));
+    if (settingsTabMcp) settingsTabMcp.setAttribute('aria-selected', String(tab === 'mcp'));
+    if (settingsPaneGui) settingsPaneGui.hidden = tab !== 'gui';
+    if (settingsPaneRaw) settingsPaneRaw.hidden = tab !== 'raw';
+    if (settingsPaneMcp) settingsPaneMcp.hidden = tab !== 'mcp';
+    if (settingsFooter) settingsFooter.hidden = tab === 'mcp';
   }
 
   async function loadHostSettings(host, kind) {
     if (!controlMeta || !settingsDialog) return;
     activeSettingsTarget = { host, kind };
+    activeSettingsTab = 'gui';
     mcpRevealToken = false;
-    switchSettingsTab('config');
+    switchSettingsTab('gui');
 
     if (settingsTitle) {
       settingsTitle.textContent = kind === 'hub' ? `Hub Settings (${host})` : `Server Settings (${host})`;
     }
     if (settingsSub) {
       settingsSub.textContent = kind === 'hub'
-        ? '~/.config/sentinel-monitor/hub.toml + Fleet MCP config'
-        : '~/.config/sentinel-monitor/config.toml + Agent MCP config';
+        ? '~/.config/sentinel-monitor/hub.toml + Fleet MCP setup'
+        : '~/.config/sentinel-monitor/config.toml + Agent MCP setup';
     }
+    if (settingsGuiForm) settingsGuiForm.textContent = 'Loading configuration over SSH...';
     if (settingsEditor) {
-      settingsEditor.value = 'Loading configuration over SSH...';
+      settingsEditor.value = '';
       settingsEditor.disabled = true;
     }
     if (settingsSaveBtn) settingsSaveBtn.disabled = true;
@@ -391,11 +661,13 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
         settingsEditor.value = data.content || '';
         settingsEditor.disabled = false;
       }
+      buildGuiFormFromToml(data.content || '', kind);
       if (settingsSaveBtn) settingsSaveBtn.disabled = false;
       if (settingsStatus) settingsStatus.textContent = `Loaded ${data.path || 'config.toml'}`;
       activeMcpData = data.mcp || null;
       renderMcpSnippet();
     } catch (err) {
+      if (settingsGuiForm) settingsGuiForm.textContent = '';
       if (settingsEditor) settingsEditor.value = '';
       if (settingsStatus) settingsStatus.textContent = `Failed to load config: ${err.message || err}`;
     }
@@ -403,6 +675,9 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
 
   async function saveHostSettings() {
     if (!controlMeta || !settingsEditor || !settingsSaveBtn) return;
+    if (activeSettingsTab === 'gui') {
+      applyGuiFormToToml();
+    }
     settingsSaveBtn.disabled = true;
     if (settingsStatus) settingsStatus.textContent = 'Validating with check-config and saving...';
     try {
@@ -434,7 +709,8 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     }
   }
 
-  if (settingsTabConfig) settingsTabConfig.addEventListener('click', () => switchSettingsTab('config'));
+  if (settingsTabGui) settingsTabGui.addEventListener('click', () => switchSettingsTab('gui'));
+  if (settingsTabRaw) settingsTabRaw.addEventListener('click', () => switchSettingsTab('raw'));
   if (settingsTabMcp) settingsTabMcp.addEventListener('click', () => switchSettingsTab('mcp'));
   if (settingsSaveBtn) settingsSaveBtn.addEventListener('click', () => { void saveHostSettings(); });
   if (settingsReloadBtn) {
@@ -529,22 +805,11 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     const gearBtn = document.createElement('button');
     gearBtn.type = 'button';
     gearBtn.className = 'row-ctrl-btn row-ctrl-gear';
-    gearBtn.title = `Edit config & MCP settings for ${alias}`;
+    gearBtn.title = `Settings & MCP config for ${alias}`;
     gearBtn.setAttribute('aria-label', `Settings for ${alias}`);
-    gearBtn.appendChild(makeGearIcon());
+    gearBtn.appendChild(makeGearIcon(14));
     gearBtn.addEventListener('click', () => { void loadHostSettings(alias, 'agent'); });
     grp.appendChild(gearBtn);
-
-    if (isHubHost(hostname)) {
-      const hubGear = document.createElement('button');
-      hubGear.type = 'button';
-      hubGear.className = 'row-ctrl-btn row-ctrl-gear';
-      hubGear.title = `Edit Hub config (hub.toml) & Fleet MCP on ${alias}`;
-      hubGear.setAttribute('aria-label', `Hub settings for ${alias}`);
-      hubGear.textContent = 'Hub ⚙';
-      hubGear.addEventListener('click', () => { void loadHostSettings(alias, 'hub'); });
-      grp.appendChild(hubGear);
-    }
 
     td.appendChild(grp);
     return td;
@@ -560,7 +825,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       const host = tr.dataset.hostname || '';
       const hostCell = tr.querySelector('td.host-cell');
       if (hostCell && isHubHost(host) && !hostCell.querySelector('.hub-pill')) {
-        hostCell.appendChild(makeHubBadge());
+        hostCell.appendChild(makeHubBadge(controlMeta.hub_ssh));
       }
       const existing = tr.querySelector('td.ctrl-col');
       const replacement = buildRowActionCell(host);
@@ -633,8 +898,8 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     codeHost.textContent = host;
     link.appendChild(codeHost);
     tdHost.appendChild(link);
-    if (isHubHost(host)) {
-      tdHost.appendChild(makeHubBadge());
+    if (isHubHost(host) && controlMeta && controlMeta.hub_ssh) {
+      tdHost.appendChild(makeHubBadge(controlMeta.hub_ssh));
     }
     tr.appendChild(tdHost);
 
@@ -1027,10 +1292,11 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
   }
 
   if (toggleBtn) {
+    const toggleLbl = toggleBtn.querySelector('.auto-label');
     toggleBtn.addEventListener('click', () => {
       autoEnabled = !autoEnabled;
       toggleBtn.setAttribute('aria-pressed', String(autoEnabled));
-      toggleBtn.textContent = autoEnabled ? 'Auto 30s' : 'Paused';
+      if (toggleLbl) toggleLbl.textContent = autoEnabled ? 'Auto 30s' : 'Paused';
       if (autoEnabled) {
         scheduleNext();
       } else if (pollTimer) {
@@ -1159,7 +1425,7 @@ pub(super) const NODE_REPORT_SCRIPT: &str = r#"
 })();
 "#;
 
-/// Render a self-contained, minimalist, compact WCAG 2.2 AA HTML Fleet Overview dashboard.
+/// Render a self-contained, minimalist, balanced WCAG 2.2 AA HTML Fleet Overview dashboard.
 pub fn render_fleet_html(nodes: &[FleetNodeReport], stale_after_secs: i64) -> String {
     let now = Utc::now().timestamp();
     let online_count = nodes
@@ -1171,7 +1437,7 @@ pub fn render_fleet_html(nodes: &[FleetNodeReport], stale_after_secs: i64) -> St
     let total_eol: usize = nodes.iter().map(|n| n.eol_issues).sum();
     let updated_time = Utc::now().format("%H:%M:%SZ").to_string();
 
-    let mut html = String::with_capacity(32 * 1024);
+    let mut html = String::with_capacity(34 * 1024);
     let _ = write!(
         html,
         r##"<!DOCTYPE html>
@@ -1184,6 +1450,7 @@ pub fn render_fleet_html(nodes: &[FleetNodeReport], stale_after_secs: i64) -> St
 <script>{theme_init}</script>
 <title>Sentinel-Monitor Fleet</title>
 <style>
+[hidden] {{ display: none !important; }}
 :root {{
   color-scheme: light dark;
   --bg: light-dark(#f8fafc, #090c12);
@@ -1213,35 +1480,33 @@ pub fn render_fleet_html(nodes: &[FleetNodeReport], stale_after_secs: i64) -> St
 :root:has(> head > meta[name="color-scheme"][content="dark"]) {{ color-scheme: dark; }}
 :root:has(> head > meta[name="color-scheme"][content="light"]) {{ color-scheme: light; }}
 * {{ box-sizing: border-box; }}
-body {{ margin: 0; background: var(--bg); color: var(--text); line-height: 1.4; }}
-.container {{ max-inline-size: 1420px; margin-inline: auto; padding: 0.7rem 1.15rem 1.25rem; }}
+body {{ margin: 0; background: var(--bg); color: var(--text); line-height: 1.42; }}
+.container {{ max-inline-size: 1440px; margin-inline: auto; padding: 0.75rem 1.2rem 1.5rem; }}
 header {{ border-bottom: 1px solid var(--border); padding-bottom: 0.6rem; margin-bottom: 0.7rem; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.65rem; }}
-.brand-row {{ display: flex; align-items: center; gap: 0.6rem; }}
+.brand-row {{ display: flex; align-items: center; gap: 0.65rem; }}
 .brand-shield {{ flex-shrink: 0; display: block; }}
-h1 {{ margin: 0; font-size: 1.12rem; font-weight: 700; letter-spacing: -0.015em; line-height: 1.2; }}
-.meta {{ color: var(--muted); font-size: 0.78rem; }}
+h1 {{ margin: 0; font-size: 1.18rem; font-weight: 700; letter-spacing: -0.015em; line-height: 1.2; }}
+.meta {{ color: var(--muted); font-size: 0.8rem; }}
 .header-meta {{ display: flex; align-items: center; gap: 0.45rem; flex-wrap: wrap; }}
-.loading-pill {{ display: inline-flex; align-items: center; gap: 0.35rem; font-size: 0.75rem; color: var(--muted); }}
-.loading-pill[hidden] {{ display: none; }}
-.spinner {{ inline-size: 0.8rem; block-size: 0.8rem; border: 2px solid var(--border); border-top-color: var(--accent); border-radius: 50%; animation: sm-spin 0.65s linear infinite; }}
+.loading-pill {{ display: inline-flex; align-items: center; gap: 0.35rem; font-size: 0.76rem; color: var(--muted); }}
+.spinner {{ inline-size: 0.82rem; block-size: 0.82rem; border: 2px solid var(--border); border-top-color: var(--accent); border-radius: 50%; animation: sm-spin 0.65s linear infinite; }}
 @keyframes sm-spin {{ to {{ transform: rotate(360deg); }} }}
-.kpi-grid {{ display: grid; grid-template-columns: repeat(4, minmax(140px, 1fr)); gap: 0.6rem; margin-bottom: 0.65rem; }}
+.kpi-grid {{ display: grid; grid-template-columns: repeat(4, minmax(145px, 1fr)); gap: 0.65rem; margin-bottom: 0.65rem; }}
 @media (max-width: 720px) {{ .kpi-grid {{ grid-template-columns: repeat(2, 1fr); }} }}
-.card {{ background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 0.52rem 0.85rem; display: flex; justify-content: space-between; align-items: baseline; gap: 0.5rem; }}
-.kpi-label {{ font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em; font-weight: 600; color: var(--muted); }}
-.kpi-value {{ font-size: 1.22rem; font-weight: 700; font-variant-numeric: tabular-nums; }}
+.card {{ background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 0.55rem 0.9rem; display: flex; justify-content: space-between; align-items: baseline; gap: 0.5rem; }}
+.kpi-label {{ font-size: 0.73rem; text-transform: uppercase; letter-spacing: 0.04em; font-weight: 600; color: var(--muted); }}
+.kpi-value {{ font-size: 1.25rem; font-weight: 700; font-variant-numeric: tabular-nums; }}
 .kpi-crit {{ color: var(--crit-fg); }}
 .kpi-kev {{ color: var(--kev-fg); }}
 .kpi-warn {{ color: var(--warn-fg); }}
 .header-right {{ display: flex; flex-wrap: wrap; align-items: center; gap: 0.55rem; position: relative; }}
 .theme-switch {{ display: inline-flex; border: 1px solid var(--border); border-radius: 7px; overflow: hidden; background: var(--surface); }}
-.theme-btn {{ border: none; border-inline-end: 1px solid var(--border); background: transparent; color: var(--muted); padding: 0.28rem 0.58rem; font-size: 0.76rem; font-weight: 600; cursor: pointer; }}
+.theme-btn {{ border: none; border-inline-end: 1px solid var(--border); background: transparent; color: var(--muted); padding: 0.3rem 0.62rem; font-size: 0.77rem; font-weight: 600; cursor: pointer; }}
 .theme-btn:last-child {{ border-inline-end: none; }}
 .theme-btn[aria-pressed="true"] {{ background: var(--accent-solid-bg); color: var(--accent-solid-fg); }}
-.alerts-btn {{ position: relative; display: inline-flex; align-items: center; gap: 0.35rem; padding: 0.3rem 0.7rem; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); color: var(--text); font-size: 0.78rem; font-weight: 600; cursor: pointer; }}
+.alerts-btn {{ position: relative; display: inline-flex; align-items: center; gap: 0.35rem; padding: 0.32rem 0.72rem; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); color: var(--text); font-size: 0.8rem; font-weight: 600; cursor: pointer; }}
 .alerts-btn:hover {{ background: var(--surface-alt); }}
 .alerts-badge {{ position: absolute; inset-block-start: -0.4rem; inset-inline-end: -0.4rem; min-inline-size: 1.22rem; block-size: 1.22rem; padding: 0 0.28rem; border-radius: 999px; background: #dc2626; color: #ffffff; font-size: 0.69rem; font-weight: 800; display: inline-flex; align-items: center; justify-content: center; border: 2px solid var(--bg); line-height: 1; }}
-.alerts-badge[hidden] {{ display: none; }}
 .alerts-panel {{ position: absolute; inset-block-start: calc(100% + 0.45rem); inset-inline-end: 0; inline-size: min(420px, 92vw); max-block-size: 70vh; overflow: auto; z-index: 60; background: var(--surface); border: 1px solid var(--control-border); border-radius: 10px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28); padding: 0.8rem 0.9rem; }}
 .alerts-panel-head {{ display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; padding-bottom: 0.5rem; border-bottom: 1px solid var(--border); margin-bottom: 0.55rem; font-size: 0.88rem; }}
 .alerts-panel-section {{ font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); margin: 0.65rem 0 0.35rem; font-weight: 700; }}
@@ -1252,72 +1517,84 @@ h1 {{ margin: 0; font-size: 1.12rem; font-weight: 700; letter-spacing: -0.015em;
 .alert-item-sum {{ font-size: 0.78rem; color: var(--text); margin-top: 0.2rem; white-space: normal; word-break: break-word; }}
 .alert-item-ts {{ font-size: 0.71rem; color: var(--muted); margin-top: 0.15rem; }}
 .alert-empty {{ font-size: 0.79rem; color: var(--muted); font-style: italic; padding: 0.3rem 0; }}
-.controls-panel {{ background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 0.42rem 0.7rem; margin-bottom: 0.6rem; }}
+.controls-panel {{ background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 0.46rem 0.75rem; margin-bottom: 0.65rem; }}
 .controls-bar {{ display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem; }}
-.ctrl-sep {{ inline-size: 1px; block-size: 1.3rem; background: var(--border); margin: 0 0.2rem; }}
-.ctrl-select, .ctrl-input {{ padding: 0.28rem 0.55rem; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--text); font-size: 0.78rem; }}
-.ctrl-input {{ inline-size: 145px; }}
-.ctrl-btn {{ padding: 0.28rem 0.62rem; border: 1px solid var(--border); border-radius: 6px; background: transparent; color: var(--text); font-size: 0.78rem; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 0.3rem; }}
+.ctrl-sep {{ inline-size: 1px; block-size: 1.35rem; background: var(--border); margin: 0 0.2rem; }}
+.ctrl-select, .ctrl-input {{ padding: 0.32rem 0.6rem; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--text); font-size: 0.8rem; }}
+.ctrl-input {{ inline-size: 150px; }}
+.ctrl-btn {{ padding: 0.32rem 0.68rem; border: 1px solid var(--border); border-radius: 6px; background: transparent; color: var(--text); font-size: 0.8rem; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 0.35rem; }}
 .ctrl-btn:hover:not(:disabled) {{ background: var(--surface-alt); border-color: var(--control-border); }}
-.ctrl-btn[aria-pressed="true"] {{ background: var(--accent-solid-bg); color: var(--accent-solid-fg); border-color: var(--accent-solid-bg); }}
 .ctrl-btn-danger:hover:not(:disabled) {{ color: var(--crit-fg); border-color: var(--crit-bd); background: var(--crit-bg); }}
 .ctrl-btn:disabled {{ opacity: 0.5; cursor: wait; }}
+.auto-btn {{ padding: 0.32rem 0.7rem; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--muted); font-size: 0.79rem; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 0.38rem; }}
+.auto-btn:hover {{ border-color: var(--control-border); color: var(--text); }}
+.auto-dot {{ inline-size: 7px; block-size: 7px; border-radius: 50%; background: var(--control-border); }}
+.auto-btn[aria-pressed="true"] {{ background: var(--ok-bg); color: var(--ok-fg); border-color: var(--ok-bd); }}
+.auto-btn[aria-pressed="true"] .auto-dot {{ background: #22c55e; }}
 .ctrl-output-wrap {{ margin-top: 0.5rem; border: 1px solid var(--border); border-radius: 7px; background: var(--bg); padding: 0.5rem 0.65rem; }}
-.ctrl-output-head {{ display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; margin-bottom: 0.3rem; font-size: 0.76rem; }}
-.ctrl-output-pre {{ margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.74rem; white-space: pre-wrap; max-block-size: 150px; overflow: auto; color: var(--text); }}
-.error-banner {{ display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.48rem 0.75rem; margin-bottom: 0.6rem; border-radius: 8px; border: 1px solid var(--crit-bd); background: var(--crit-bg); color: var(--crit-fg); font-size: 0.8rem; font-weight: 600; }}
-.error-banner[hidden] {{ display: none; }}
-.toolbar {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.6rem; margin-bottom: 0.45rem; }}
-.search-wrap {{ display: flex; align-items: center; gap: 0.6rem; flex: 1 1 260px; }}
-.search-wrap input {{ inline-size: min(320px, 100%); padding: 0.34rem 0.65rem; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); color: var(--text); font-size: 0.81rem; }}
-.refresh-controls {{ display: flex; align-items: center; gap: 0.4rem; }}
-.filter-status {{ margin: 0; font-size: 0.78rem; color: var(--muted); white-space: nowrap; }}
-.table-wrapper {{ overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); content-visibility: auto; contain-intrinsic-size: auto 380px; }}
-table {{ width: 100%; border-collapse: separate; border-spacing: 0; font-size: 0.81rem; font-variant-numeric: tabular-nums; }}
-th, td {{ text-align: left; padding: 0.34rem 0.62rem; border-bottom: 1px solid var(--border); white-space: nowrap; }}
-th {{ background: var(--surface-alt); font-weight: 600; font-size: 0.71rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }}
+.ctrl-output-head {{ display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; margin-bottom: 0.3rem; font-size: 0.78rem; }}
+.ctrl-output-pre {{ margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.75rem; white-space: pre-wrap; max-block-size: 150px; overflow: auto; color: var(--text); }}
+.error-banner {{ display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.5rem 0.8rem; margin-bottom: 0.65rem; border-radius: 8px; border: 1px solid var(--crit-bd); background: var(--crit-bg); color: var(--crit-fg); font-size: 0.82rem; font-weight: 600; }}
+.toolbar {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.6rem; margin-bottom: 0.5rem; }}
+.search-wrap {{ display: flex; align-items: center; gap: 0.65rem; flex: 1 1 280px; }}
+.search-wrap input {{ inline-size: min(340px, 100%); padding: 0.38rem 0.7rem; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); color: var(--text); font-size: 0.84rem; }}
+.refresh-controls {{ display: flex; align-items: center; gap: 0.45rem; }}
+.filter-status {{ margin: 0; font-size: 0.8rem; color: var(--muted); white-space: nowrap; }}
+.table-wrapper {{ overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); content-visibility: auto; contain-intrinsic-size: auto 460px; }}
+table {{ width: 100%; border-collapse: separate; border-spacing: 0; font-size: 0.875rem; font-variant-numeric: tabular-nums; }}
+th, td {{ text-align: left; padding: 0.48rem 0.72rem; border-bottom: 1px solid var(--border); white-space: nowrap; }}
+th {{ background: var(--surface-alt); font-weight: 600; font-size: 0.74rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }}
 tbody tr:last-child td {{ border-bottom: none; }}
 tbody tr:hover {{ background: var(--surface-alt); }}
 .muted-cell {{ color: var(--muted); }}
-.status-dot-wrap {{ display: inline-flex; align-items: center; gap: 0.38rem; font-size: 0.78rem; font-weight: 600; }}
+.status-dot-wrap {{ display: inline-flex; align-items: center; gap: 0.4rem; font-size: 0.83rem; font-weight: 600; }}
 .status-dot {{ inline-size: 7px; block-size: 7px; border-radius: 50%; flex-shrink: 0; }}
 .status-online {{ color: var(--ok-fg); }}
 .status-online .status-dot {{ background: #22c55e; }}
 .status-stale {{ color: var(--crit-fg); }}
 .status-stale .status-dot {{ background: #ef4444; }}
-.host-cell {{ display: flex; align-items: center; gap: 0.4rem; }}
+.host-cell {{ display: flex; align-items: center; gap: 0.45rem; }}
 .host-link {{ color: var(--text); text-decoration: none; font-weight: 600; }}
 .host-link:hover {{ color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }}
-.hub-pill {{ display: inline-flex; align-items: center; gap: 0.2rem; padding: 0.05rem 0.38rem; border-radius: 5px; font-size: 0.66rem; font-weight: 700; letter-spacing: 0.04em; color: var(--accent); background: light-dark(rgba(3, 105, 161, 0.09), rgba(56, 189, 248, 0.14)); border: 1px solid light-dark(rgba(3, 105, 161, 0.25), rgba(56, 189, 248, 0.32)); }}
-.chip {{ display: inline-flex; align-items: center; padding: 0.06rem 0.42rem; border-radius: 5px; font-size: 0.72rem; font-weight: 700; line-height: 1.3; border: 1px solid transparent; white-space: nowrap; }}
+.hub-pill {{ display: inline-flex; align-items: center; gap: 0.25rem; padding: 0.1rem 0.45rem; border-radius: 6px; font-size: 0.69rem; font-weight: 700; letter-spacing: 0.04em; color: var(--accent); background: light-dark(rgba(3, 105, 161, 0.09), rgba(56, 189, 248, 0.14)); border: 1px solid light-dark(rgba(3, 105, 161, 0.28), rgba(56, 189, 248, 0.34)); cursor: pointer; }}
+.hub-pill:hover {{ background: light-dark(rgba(3, 105, 161, 0.16), rgba(56, 189, 248, 0.24)); }}
+.chip {{ display: inline-flex; align-items: center; padding: 0.1rem 0.48rem; border-radius: 6px; font-size: 0.76rem; font-weight: 700; line-height: 1.3; border: 1px solid transparent; white-space: nowrap; }}
 .chip-crit {{ background: var(--crit-bg); color: var(--crit-fg); border-color: var(--crit-bd); }}
 .chip-kev {{ background: var(--kev-bg); color: var(--kev-fg); border-color: var(--kev-bd); }}
 .chip-warn {{ background: var(--warn-bg); color: var(--warn-fg); border-color: var(--warn-bd); }}
 .chip-ok {{ background: var(--ok-bg); color: var(--ok-fg); border-color: var(--ok-bd); }}
-.cve-grid {{ display: inline-grid; grid-template-columns: 3.3rem 3.7rem 4.1rem; align-items: center; gap: 0.28rem; font-variant-numeric: tabular-nums; }}
+.cve-grid {{ display: inline-grid; grid-template-columns: 3.6rem 4.0rem 4.5rem; align-items: center; gap: 0.32rem; font-variant-numeric: tabular-nums; }}
 .cve-slot {{ display: inline-flex; align-items: center; }}
 .cve-zero {{ color: var(--muted); }}
-.row-ctrl-group {{ display: inline-flex; align-items: center; gap: 0.22rem; }}
-.row-ctrl-btn {{ padding: 0.16rem 0.42rem; border: 1px solid var(--border); border-radius: 5px; background: transparent; color: var(--muted); font-size: 0.71rem; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 0.2rem; }}
+.row-ctrl-group {{ display: inline-flex; align-items: center; gap: 0.28rem; }}
+.row-ctrl-btn {{ padding: 0.22rem 0.48rem; border: 1px solid var(--border); border-radius: 6px; background: transparent; color: var(--muted); font-size: 0.75rem; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }}
 tbody tr:hover .row-ctrl-btn {{ color: var(--text); border-color: var(--control-border); }}
 .row-ctrl-btn:hover:not(:disabled) {{ background: var(--bg); color: var(--text); }}
 .row-ctrl-danger:hover:not(:disabled) {{ color: var(--crit-fg); border-color: var(--crit-bd); background: var(--crit-bg); }}
-.row-ctrl-gear {{ padding: 0.16rem 0.36rem; }}
+.row-ctrl-gear {{ padding: 0.24rem 0.38rem; }}
 .row-ctrl-btn:disabled {{ opacity: 0.45; cursor: wait; }}
-.empty-cell {{ text-align: center; color: var(--muted); font-style: italic; padding: 0.9rem; }}
-dialog.settings-modal {{ inline-size: min(760px, 94vw); max-block-size: 88vh; border: 1px solid var(--control-border); border-radius: 12px; background: var(--surface); color: var(--text); padding: 0; box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45); }}
+.empty-cell {{ text-align: center; color: var(--muted); font-style: italic; padding: 1rem; }}
+dialog.settings-modal {{ inline-size: min(780px, 94vw); max-block-size: 88vh; border: 1px solid var(--control-border); border-radius: 12px; background: var(--surface); color: var(--text); padding: 0; box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45); }}
 dialog.settings-modal::backdrop {{ background: rgba(0, 0, 0, 0.55); }}
-.modal-head {{ display: flex; justify-content: space-between; align-items: flex-start; gap: 0.75rem; padding: 0.85rem 1rem; border-bottom: 1px solid var(--border); }}
-.modal-head h2 {{ margin: 0; font-size: 1rem; }}
-.modal-tabs {{ display: flex; gap: 0.35rem; padding: 0.55rem 1rem 0; border-bottom: 1px solid var(--border); }}
-.modal-tab {{ padding: 0.4rem 0.75rem; border: none; border-bottom: 2px solid transparent; background: transparent; color: var(--muted); font-size: 0.81rem; font-weight: 600; cursor: pointer; }}
+.modal-head {{ display: flex; justify-content: space-between; align-items: flex-start; gap: 0.75rem; padding: 0.85rem 1.05rem; border-bottom: 1px solid var(--border); }}
+.modal-head h2 {{ margin: 0; font-size: 1.04rem; }}
+.modal-tabs {{ display: flex; gap: 0.35rem; padding: 0.5rem 1.05rem 0; border-bottom: 1px solid var(--border); }}
+.modal-tab {{ padding: 0.45rem 0.8rem; border: none; border-bottom: 2px solid transparent; background: transparent; color: var(--muted); font-size: 0.83rem; font-weight: 600; cursor: pointer; }}
 .modal-tab[aria-selected="true"] {{ color: var(--text); border-bottom-color: var(--accent); }}
-.modal-body {{ padding: 0.85rem 1rem 1rem; display: flex; flex-direction: column; gap: 0.65rem; }}
-.settings-textarea {{ inline-size: 100%; min-block-size: 320px; max-block-size: 52vh; padding: 0.65rem; border: 1px solid var(--control-border); border-radius: 8px; background: var(--bg); color: var(--text); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.78rem; line-height: 1.45; resize: vertical; }}
-.modal-footer {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.6rem; }}
+.modal-body {{ padding: 0.9rem 1.05rem; display: flex; flex-direction: column; gap: 0.7rem; max-block-size: 58vh; overflow-y: auto; }}
+.gui-group {{ border: 1px solid var(--border); border-radius: 9px; padding: 0.65rem 0.85rem 0.75rem; margin: 0; background: var(--bg); }}
+.gui-group legend {{ font-size: 0.74rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); padding: 0 0.35rem; }}
+.gui-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 0.6rem 0.85rem; }}
+.gui-field {{ display: flex; flex-direction: column; gap: 0.22rem; font-size: 0.8rem; }}
+.gui-field-check {{ flex-direction: row; align-items: center; gap: 0.45rem; padding-top: 0.35rem; font-weight: 600; }}
+.gui-label {{ font-size: 0.76rem; color: var(--muted); font-weight: 600; }}
+.gui-input {{ inline-size: 100%; padding: 0.36rem 0.6rem; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--text); font-size: 0.82rem; }}
+.gui-secret-row {{ display: flex; gap: 0.35rem; align-items: center; }}
+.settings-textarea {{ inline-size: 100%; min-block-size: 320px; padding: 0.65rem; border: 1px solid var(--control-border); border-radius: 8px; background: var(--bg); color: var(--text); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.79rem; line-height: 1.45; resize: vertical; }}
+.modal-footer {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.6rem; padding: 0.75rem 1.05rem; border-top: 1px solid var(--border); background: var(--surface); }}
 .modal-actions {{ display: flex; align-items: center; gap: 0.45rem; }}
-.modal-status {{ font-size: 0.78rem; color: var(--muted); }}
-.mcp-pre {{ margin: 0; padding: 0.65rem 0.75rem; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.77rem; overflow: auto; white-space: pre-wrap; }}
+.modal-status {{ font-size: 0.79rem; color: var(--muted); }}
+.mcp-pre {{ margin: 0; padding: 0.68rem 0.78rem; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.78rem; overflow: auto; white-space: pre-wrap; }}
 .toast-stack {{ position: fixed; inset-block-end: 0.9rem; inset-inline-end: 0.9rem; z-index: 80; display: flex; flex-direction: column; gap: 0.5rem; max-inline-size: min(360px, 92vw); pointer-events: none; }}
 .toast-card {{ position: relative; inset: auto; margin: 0; pointer-events: auto; background: var(--surface); color: var(--text); border: 1px solid var(--crit-bd); border-inline-start: 4px solid #dc2626; border-radius: 9px; padding: 0.65rem 0.8rem; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.32); display: flex; flex-direction: column; gap: 0.3rem; }}
 .toast-head {{ display: flex; align-items: center; gap: 0.4rem; font-size: 0.82rem; }}
@@ -1417,7 +1694,7 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
   </div>
   <div id="fleet-live-controls" class="refresh-controls" hidden>
     <button id="fleet-refresh-now" class="ctrl-btn" type="button">Refresh</button>
-    <button id="fleet-autorefresh-toggle" class="ctrl-btn" type="button" aria-pressed="true">Auto 30s</button>
+    <button id="fleet-autorefresh-toggle" class="auto-btn" type="button" aria-pressed="true"><span class="auto-dot" aria-hidden="true"></span><span class="auto-label">Auto 30s</span></button>
   </div>
 </div>
 <div id="fleet-table-region" tabindex="0" role="region" aria-label="Fleet servers table" class="table-wrapper">
@@ -1521,32 +1798,33 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
     <button id="settings-close" type="button" class="ctrl-btn" aria-label="Close settings">Close</button>
   </div>
   <div class="modal-tabs" role="tablist">
-    <button id="settings-tab-config" type="button" class="modal-tab" role="tab" aria-selected="true">TOML Config</button>
+    <button id="settings-tab-gui" type="button" class="modal-tab" role="tab" aria-selected="true">GUI Settings</button>
+    <button id="settings-tab-raw" type="button" class="modal-tab" role="tab" aria-selected="false">Raw TOML</button>
     <button id="settings-tab-mcp" type="button" class="modal-tab" role="tab" aria-selected="false">MCP Client Setup</button>
   </div>
-  <div id="settings-pane-config" class="modal-body" role="tabpanel">
+  <div id="settings-pane-gui" class="modal-body" role="tabpanel">
+    <div id="settings-gui-form"></div>
+  </div>
+  <div id="settings-pane-raw" class="modal-body" role="tabpanel" hidden>
     <label class="sr-only" for="settings-editor">TOML configuration</label>
     <textarea id="settings-editor" class="settings-textarea" spellcheck="false"></textarea>
-    <div class="modal-footer">
-      <span id="settings-status" class="modal-status" role="status" aria-live="polite"></span>
-      <div class="modal-actions">
-        <label class="meta"><input id="settings-restart-chk" type="checkbox" checked> Restart after save</label>
-        <button id="settings-reload" type="button" class="ctrl-btn">Reload</button>
-        <button id="settings-save" type="button" class="ctrl-btn">Validate &amp; Save</button>
-      </div>
-    </div>
   </div>
   <div id="settings-pane-mcp" class="modal-body" role="tabpanel" hidden>
     <div class="meta">1. Open local SSH tunnel (from your Mac/workstation):</div>
     <pre id="mcp-tunnel-pre" class="mcp-pre"></pre>
     <div class="meta">2. Add this Streamable HTTP MCP server to Gemini / Antigravity / Cursor / Claude:</div>
     <pre id="mcp-snippet-pre" class="mcp-pre"></pre>
-    <div class="modal-footer">
-      <span class="meta">Read-only MCP endpoint protected by Bearer token.</span>
-      <div class="modal-actions">
-        <button id="mcp-reveal-btn" type="button" class="ctrl-btn">Reveal token</button>
-        <button id="mcp-copy-btn" type="button" class="ctrl-btn">Copy JSON</button>
-      </div>
+    <div class="modal-actions">
+      <button id="mcp-reveal-btn" type="button" class="ctrl-btn">Reveal token</button>
+      <button id="mcp-copy-btn" type="button" class="ctrl-btn">Copy JSON</button>
+    </div>
+  </div>
+  <div id="settings-modal-footer" class="modal-footer">
+    <span id="settings-status" class="modal-status" role="status" aria-live="polite"></span>
+    <div class="modal-actions">
+      <label class="meta"><input id="settings-restart-chk" type="checkbox" checked> Restart after save</label>
+      <button id="settings-reload" type="button" class="ctrl-btn">Reload</button>
+      <button id="settings-save" type="button" class="ctrl-btn">Validate &amp; Save</button>
     </div>
   </div>
 </dialog>
@@ -1592,6 +1870,7 @@ pub fn render_fleet_node_html(node: &FleetNodeReport, stale_after_secs: i64) -> 
 <script>{theme_init}</script>
 <title>{host} | Sentinel-Monitor Fleet</title>
 <style>
+[hidden] {{ display: none !important; }}
 :root {{
   color-scheme: light dark;
   --bg: light-dark(#f8fafc, #090c12);
@@ -1625,33 +1904,33 @@ pub fn render_fleet_node_html(node: &FleetNodeReport, stale_after_secs: i64) -> 
 :root:has(> head > meta[name="color-scheme"][content="light"]) {{ color-scheme: light; }}
 * {{ box-sizing: border-box; }}
 body {{ margin: 0; background: var(--bg); color: var(--text); line-height: 1.45; }}
-.container {{ max-inline-size: 1420px; margin-inline: auto; padding: 0.75rem 1.15rem 2rem; }}
+.container {{ max-inline-size: 1440px; margin-inline: auto; padding: 0.75rem 1.2rem 2rem; }}
 header {{ border-bottom: 1px solid var(--border); padding-bottom: 0.65rem; margin-bottom: 0.85rem; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.75rem; }}
 .brand-row {{ display: flex; align-items: center; gap: 0.65rem; }}
-h1 {{ margin: 0; font-size: 1.2rem; display: flex; flex-wrap: wrap; align-items: center; gap: 0.55rem; }}
-h2 {{ margin: 1.2rem 0 0.55rem; font-size: 1.02rem; }}
-.meta {{ color: var(--muted); font-size: 0.79rem; margin-top: 0.12rem; }}
-.back-link {{ display: inline-block; padding: 0.28rem 0.65rem; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); color: var(--text); text-decoration: none; font-size: 0.79rem; font-weight: 600; }}
+h1 {{ margin: 0; font-size: 1.22rem; display: flex; flex-wrap: wrap; align-items: center; gap: 0.55rem; }}
+h2 {{ margin: 1.2rem 0 0.55rem; font-size: 1.05rem; }}
+.meta {{ color: var(--muted); font-size: 0.8rem; margin-top: 0.12rem; }}
+.back-link {{ display: inline-block; padding: 0.3rem 0.68rem; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); color: var(--text); text-decoration: none; font-size: 0.8rem; font-weight: 600; }}
 .back-link:hover {{ background: var(--surface-alt); border-color: var(--control-border); }}
 .theme-switch {{ display: inline-flex; border: 1px solid var(--border); border-radius: 7px; overflow: hidden; background: var(--surface); }}
-.theme-btn {{ border: none; border-inline-end: 1px solid var(--border); background: transparent; color: var(--muted); padding: 0.28rem 0.58rem; font-size: 0.76rem; font-weight: 600; cursor: pointer; }}
+.theme-btn {{ border: none; border-inline-end: 1px solid var(--border); background: transparent; color: var(--muted); padding: 0.3rem 0.62rem; font-size: 0.77rem; font-weight: 600; cursor: pointer; }}
 .theme-btn:last-child {{ border-inline-end: none; }}
 .theme-btn[aria-pressed="true"] {{ background: var(--accent-solid-bg); color: var(--accent-solid-fg); }}
 .jump-nav {{ display: flex; flex-wrap: wrap; gap: 0.4rem; margin-bottom: 0.75rem; }}
-.jump-nav a {{ padding: 0.22rem 0.6rem; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--muted); font-size: 0.76rem; font-weight: 600; text-decoration: none; }}
+.jump-nav a {{ padding: 0.24rem 0.65rem; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--muted); font-size: 0.78rem; font-weight: 600; text-decoration: none; }}
 .jump-nav a:hover {{ color: var(--text); border-color: var(--control-border); }}
 .kpi-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 0.6rem; margin-bottom: 0.9rem; }}
 .card {{ background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 0.6rem 0.85rem; }}
-.kpi-label {{ font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.04em; font-weight: 600; color: var(--muted); }}
-.kpi-value {{ font-size: 1.18rem; font-weight: 700; margin-top: 0.12rem; font-variant-numeric: tabular-nums; }}
-.kpi-sub {{ font-size: 0.75rem; color: var(--muted); margin-top: 0.1rem; }}
-.status-dot-wrap {{ display: inline-flex; align-items: center; gap: 0.35rem; font-size: 0.78rem; font-weight: 600; }}
+.kpi-label {{ font-size: 0.71rem; text-transform: uppercase; letter-spacing: 0.04em; font-weight: 600; color: var(--muted); }}
+.kpi-value {{ font-size: 1.2rem; font-weight: 700; margin-top: 0.12rem; font-variant-numeric: tabular-nums; }}
+.kpi-sub {{ font-size: 0.76rem; color: var(--muted); margin-top: 0.1rem; }}
+.status-dot-wrap {{ display: inline-flex; align-items: center; gap: 0.35rem; font-size: 0.8rem; font-weight: 600; }}
 .status-dot {{ inline-size: 7px; block-size: 7px; border-radius: 50%; }}
 .status-online {{ color: var(--ok-fg); }}
 .status-online .status-dot {{ background: #22c55e; }}
 .status-stale {{ color: var(--crit-fg); }}
 .status-stale .status-dot {{ background: #ef4444; }}
-.badge {{ display: inline-block; padding: 0.08rem 0.45rem; border: 1px solid transparent; border-radius: 5px; font-size: 0.71rem; font-weight: 700; white-space: nowrap; }}
+.badge {{ display: inline-block; padding: 0.1rem 0.48rem; border: 1px solid transparent; border-radius: 6px; font-size: 0.74rem; font-weight: 700; white-space: nowrap; }}
 .st-ok, .st-current {{ background: var(--ok-bg); color: var(--ok-fg); border-color: var(--ok-bd); }}
 .st-fail, .sev-critical, .st-eol {{ background: var(--crit-bg); color: var(--crit-fg); border-color: var(--crit-bd); }}
 .sev-high, .st-eol_soon {{ background: var(--high-bg); color: var(--high-fg); border-color: var(--high-bd); }}
@@ -1661,9 +1940,9 @@ h2 {{ margin: 1.2rem 0 0.55rem; font-size: 1.02rem; }}
 .st-ai {{ background: var(--surface-alt); color: var(--accent); border-color: var(--border); }}
 .st-unknown {{ background: var(--surface-alt); color: var(--muted); border-color: var(--border); }}
 .table-wrapper {{ overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }}
-table {{ width: 100%; border-collapse: separate; border-spacing: 0; font-size: 0.82rem; }}
-th, td {{ text-align: left; padding: 0.42rem 0.7rem; border-bottom: 1px solid var(--border); vertical-align: top; }}
-th {{ background: var(--surface-alt); font-weight: 600; font-size: 0.71rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); white-space: nowrap; }}
+table {{ width: 100%; border-collapse: separate; border-spacing: 0; font-size: 0.86rem; }}
+th, td {{ text-align: left; padding: 0.48rem 0.72rem; border-bottom: 1px solid var(--border); vertical-align: top; }}
+th {{ background: var(--surface-alt); font-weight: 600; font-size: 0.73rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); white-space: nowrap; }}
 tbody tr:last-child td {{ border-bottom: none; }}
 tbody tr:hover {{ background: var(--surface-alt); }}
 .nowrap {{ white-space: nowrap; }}
@@ -1671,13 +1950,13 @@ tbody tr:hover {{ background: var(--surface-alt); }}
 .adv-link:hover {{ text-decoration: underline; }}
 .toolbar {{ display: flex; flex-wrap: wrap; gap: 0.55rem; align-items: center; margin-bottom: 0.45rem; }}
 .search-group {{ flex: 1 1 240px; max-inline-size: 380px; }}
-.search-group input {{ inline-size: 100%; padding: 0.36rem 0.68rem; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); color: var(--text); font-size: 0.82rem; }}
-.filter-group {{ display: flex; flex-wrap: wrap; gap: 0.32rem; }}
-.filter-btn {{ padding: 0.3rem 0.62rem; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--muted); font-size: 0.77rem; font-weight: 600; cursor: pointer; }}
+.search-group input {{ inline-size: 100%; padding: 0.38rem 0.7rem; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); color: var(--text); font-size: 0.84rem; }}
+.filter-group {{ display: flex; flex-wrap: wrap; gap: 0.35rem; }}
+.filter-btn {{ padding: 0.32rem 0.65rem; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--muted); font-size: 0.79rem; font-weight: 600; cursor: pointer; }}
 .filter-btn:hover {{ color: var(--text); border-color: var(--control-border); }}
 .filter-btn[aria-pressed="true"] {{ background: var(--accent-solid-bg); color: var(--accent-solid-fg); border-color: var(--accent-solid-bg); }}
-.filter-status {{ margin: 0 0 0.45rem; font-size: 0.78rem; color: var(--muted); }}
-.empty-cell {{ text-align: center; color: var(--muted); font-style: italic; padding: 0.9rem; }}
+.filter-status {{ margin: 0 0 0.45rem; font-size: 0.8rem; color: var(--muted); }}
+.empty-cell {{ text-align: center; color: var(--muted); font-style: italic; padding: 1rem; }}
 .sr-only {{ position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }}
 .skip-link {{ position: absolute; inset-block-start: -100px; inset-inline-start: 1rem; z-index: 100; padding: 0.45rem 0.8rem; border-radius: 7px; background: #0f172a; color: #ffffff; font-weight: 700; text-decoration: none; }}
 .skip-link:focus-visible {{ inset-block-start: 0.6rem; }}
