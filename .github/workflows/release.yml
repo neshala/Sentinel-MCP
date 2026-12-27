@@ -60,7 +60,9 @@ jobs:
           key: ${{ matrix.target }}
 
       - name: Build static release binary
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: |
+          cmake --version
+          cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Verify static linkage (x86_64)
         if: matrix.target == 'x86_64-unknown-linux-musl'

@@ -28,6 +28,7 @@ use sentinel_monitor::tui;
 // Cap async worker threads so large 40-192 core servers do not spawn dozens of idle Tokio workers.
 #[tokio::main(worker_threads = 4)]
 async fn main() -> Result<()> {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let cli = Cli::parse();
     // Keep tracing off stderr during interactive TUI mode so background scan/storage
     // warnings never corrupt the ratatui alternate-screen layout.

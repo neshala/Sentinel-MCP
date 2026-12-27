@@ -26,8 +26,7 @@ fn tls_client_config() -> Arc<ClientConfig> {
         .get_or_init(|| {
             let mut roots = RootCertStore::empty();
             roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            #[allow(deprecated)]
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
             let cfg = ClientConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
                 .expect("valid default TLS protocol versions")
@@ -412,5 +411,21 @@ mod tests {
 
         let ts = parse_x509_not_after_timestamp(&cert).expect("must parse synthetic X.509");
         assert_eq!(ts, parse_asn1_time(0x17, "270615120000Z").unwrap());
+    }
+
+    #[test]
+    fn tls_provider_prefers_hybrid_post_quantum_x25519mlkem768() {
+        let cfg = tls_client_config();
+        let groups: Vec<_> = cfg
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|g| g.name())
+            .collect();
+        assert_eq!(
+            groups.first().copied(),
+            Some(rustls::NamedGroup::X25519MLKEM768),
+            "aws-lc-rs provider should prefer hybrid X25519MLKEM768 key exchange, got: {groups:?}"
+        );
     }
 }
