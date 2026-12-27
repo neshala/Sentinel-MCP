@@ -810,7 +810,7 @@ remote_agent_action() {
         fi
         stop_bg() {
             find_agent_pids() {
-                ps -u \"\$USER\" -o pid=,comm=,args= | awk '(\$2 == \"sentinel-monito\" || \$0 ~ /sentinel-monitor/) && \$0 ~ / run(\$| )/ && \$0 !~ / hub(\$| )/ && !/awk/ {print \$1}'
+                ps -ww -u \"\$USER\" -o pid=,comm=,args= | awk '(\$2 == \"sentinel-monito\" || \$0 ~ /sentinel-monitor/) && \$0 ~ / run(\$| )/ && \$0 !~ / hub(\$| )/ && !/awk/ {print \$1}'
             }
             pids=\$(find_agent_pids)
             if [ -n \"\$pids\" ]; then
