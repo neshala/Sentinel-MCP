@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use axum::{
     body::Bytes,
     extract::{ConnectInfo, DefaultBodyLimit, Path as AxumPath, Request, State},
-    http::{header, HeaderMap, HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode, Uri},
     middleware::{self, Next},
     response::{Html, IntoResponse, Json, Response},
     routing::{get, post},
@@ -135,6 +135,7 @@ impl HubAuthState {
 struct IngestState {
     storage: Storage,
     hmac_secret: Option<Arc<String>>,
+    stale_after_secs: i64,
 }
 
 #[derive(Clone)]
@@ -476,6 +477,7 @@ pub fn build_hub_router(
     let ingest_state = IngestState {
         storage,
         hmac_secret: hmac_secret.filter(|s| !s.trim().is_empty()).map(Arc::new),
+        stale_after_secs,
     };
 
     let ingest_routes = Router::new()
@@ -491,6 +493,7 @@ pub fn build_hub_router(
         .route("/api/v1/nodes", get(handle_list_nodes))
         .route("/api/v1/nodes/{hostname}", get(handle_get_node))
         .route("/api/v1/alerts", get(handle_list_alerts))
+        .route("/api/v1/history", get(handle_list_history))
         .route("/report", get(handle_fleet_report))
         .route("/report/node/{hostname}", get(handle_fleet_node_report))
         .with_state(read_state)
@@ -614,6 +617,7 @@ async fn handle_ingest(
 
     let hostname = report.hostname.clone();
     let storage = state.storage.clone();
+    let stale_after = state.stale_after_secs;
     match tokio::task::spawn_blocking(move || {
         let (admitted, prev) = storage.upsert_fleet_node_returning_prev(&report)?;
         if admitted {
@@ -621,6 +625,7 @@ async fn handle_ingest(
             if !events.is_empty() {
                 let _ = storage.insert_fleet_events(&events);
             }
+            let _ = storage.record_fleet_history_if_due(now, stale_after);
         }
         Ok::<bool, crate::storage::StorageError>(admitted)
     })
@@ -770,6 +775,7 @@ async fn handle_list_nodes(State(state): State<ReadState>) -> Json<serde_json::V
                 "sentinel_version": n.sentinel_version,
                 "reported_at": n.reported_at,
                 "uptime": format_uptime(n.uptime_secs),
+                "uptime_secs": n.uptime_secs,
                 "cpu_usage_percent": n.cpu_usage_percent,
                 "ram_usage_percent": n.ram_usage_percent(),
                 "ram_pair": format_memory_pair(n.ram_used_bytes, n.ram_total_bytes),
@@ -788,6 +794,50 @@ async fn handle_list_nodes(State(state): State<ReadState>) -> Json<serde_json::V
         "generated_at": Utc::now().to_rfc3339(),
         "count": items.len(),
         "nodes": items,
+    }))
+}
+
+fn parse_hours_query(uri: &Uri) -> i64 {
+    uri.query()
+        .and_then(|q| {
+            q.split('&').find_map(|pair| {
+                let (k, v) = pair.split_once('=')?;
+                if k == "hours" {
+                    v.parse::<i64>().ok()
+                } else {
+                    None
+                }
+            })
+        })
+        .unwrap_or(24)
+        .clamp(1, 168)
+}
+
+async fn handle_list_history(State(state): State<ReadState>, uri: Uri) -> Json<serde_json::Value> {
+    let hours = parse_hours_query(&uri);
+    let now = Utc::now().timestamp();
+    let since_ts = now.saturating_sub(hours * 3600);
+    let storage = state.storage.clone();
+    let stale_after = state.stale_after_secs;
+
+    let points = tokio::task::spawn_blocking(move || {
+        let mut pts = storage
+            .list_fleet_history(since_ts, 240)
+            .unwrap_or_default();
+        if pts.is_empty() {
+            let _ = storage.record_fleet_history_if_due(now, stale_after);
+            pts = storage
+                .list_fleet_history(since_ts, 240)
+                .unwrap_or_default();
+        }
+        pts
+    })
+    .await
+    .unwrap_or_default();
+
+    Json(json!({
+        "hours": hours,
+        "points": points,
     }))
 }
 

@@ -78,6 +78,21 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
   let autoEnabled = true;
   let inFlight = false;
   let tableSkipped = false;
+  let sortKey = 'hostname';
+  let sortDir = 'asc';
+
+  // Historical line chart state
+  let historyPoints = [];
+  let historyHours = 24;
+  let historyMetric = 'avg_cpu';
+  const chartSvg = document.getElementById('fleet-history-svg');
+  const chartHeadline = document.getElementById('chart-headline');
+  const chartSub = document.getElementById('chart-sub');
+  const chartTooltip = document.getElementById('chart-tooltip');
+  const chartWrap = document.getElementById('fleet-chart-wrap');
+  const chartMetricBtns = Array.from(document.querySelectorAll('.chart-metric-btn'));
+  const chartRangeBtns = Array.from(document.querySelectorAll('.chart-range-btn'));
+  const sortButtons = Array.from(document.querySelectorAll('.sort-btn'));
 
   // Local workstation Fleet Controls + Config/MCP modal state (enabled only via `my-fleet web`).
   let controlMeta = null;
@@ -167,6 +182,295 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
 
   if (input) {
     input.addEventListener('input', () => applyFilter(false));
+  }
+
+  // --- Client-side table sorting (persists across 30s auto-refresh) ---
+  const NUMERIC_SORT_KEYS = new Set(['cpu', 'uptime', 'cve', 'eol', 'checks', 'status']);
+
+  function getRowSortVal(tr, key) {
+    const raw = tr.dataset[key] ?? '';
+    if (NUMERIC_SORT_KEYS.has(key)) {
+      const n = Number(raw);
+      return Number.isFinite(n) ? n : 0;
+    }
+    return String(raw).toLowerCase();
+  }
+
+  function applySort() {
+    if (!tbody) return;
+    const rows = dataRows();
+    const mult = sortDir === 'asc' ? 1 : -1;
+    rows.sort((a, b) => {
+      const va = getRowSortVal(a, sortKey);
+      const vb = getRowSortVal(b, sortKey);
+      if (va < vb) return -1 * mult;
+      if (va > vb) return 1 * mult;
+      const ha = (a.dataset.hostname || '').toLowerCase();
+      const hb = (b.dataset.hostname || '').toLowerCase();
+      return ha.localeCompare(hb);
+    });
+    const frag = document.createDocumentFragment();
+    for (const r of rows) frag.appendChild(r);
+    if (emptyRow) frag.appendChild(emptyRow);
+    tbody.replaceChildren(frag);
+
+    for (const btn of sortButtons) {
+      const th = btn.closest('th');
+      const isActive = btn.dataset.sortKey === sortKey;
+      const ind = btn.querySelector('.sort-ind');
+      if (th) {
+        th.setAttribute('aria-sort', isActive ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none');
+      }
+      if (ind) {
+        ind.textContent = isActive ? (sortDir === 'asc' ? '↑' : '↓') : '⇅';
+      }
+    }
+  }
+
+  for (const btn of sortButtons) {
+    btn.addEventListener('click', () => {
+      const key = btn.dataset.sortKey || 'hostname';
+      if (sortKey === key) {
+        sortDir = sortDir === 'asc' ? 'desc' : 'asc';
+      } else {
+        sortKey = key;
+        sortDir = NUMERIC_SORT_KEYS.has(key) ? 'desc' : 'asc';
+      }
+      applySort();
+    });
+  }
+
+  // --- Minimalist 100%-width historical SVG line chart ---
+  const METRIC_META = {
+    avg_cpu: { label: 'Avg CPU', unit: '%', color: '#38bdf8', decimals: 1, minMax: 10 },
+    avg_ram: { label: 'Avg RAM', unit: '%', color: '#22c55e', decimals: 1, minMax: 10 },
+    max_disk: { label: 'Max Disk', unit: '%', color: '#f59e0b', decimals: 1, minMax: 10 },
+    total_critical: { label: 'Critical CVEs', unit: '', color: '#ef4444', decimals: 0, minMax: 5 },
+    total_kev: { label: 'CISA KEV', unit: '', color: '#a855f7', decimals: 0, minMax: 5 },
+  };
+
+  function formatMetricVal(val, meta) {
+    const num = Number(val || 0);
+    return meta.decimals > 0 ? `${num.toFixed(meta.decimals)}${meta.unit}` : `${Math.round(num)}${meta.unit}`;
+  }
+
+  function formatTsShort(tsSec) {
+    const d = new Date(Number(tsSec) * 1000);
+    if (historyHours > 24) {
+      return d.toLocaleDateString([], { month: 'short', day: 'numeric' }) + ' ' +
+        d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    }
+    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  }
+
+  function renderHistoryChart() {
+    if (!chartSvg) return;
+    const meta = METRIC_META[historyMetric] || METRIC_META.avg_cpu;
+    const pts = Array.isArray(historyPoints) ? historyPoints : [];
+    const ns = 'http://www.w3.org/2000/svg';
+    const W = 1000;
+    const H = 112;
+    const padL = 38;
+    const padR = 12;
+    const padT = 10;
+    const padB = 20;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+
+    chartSvg.replaceChildren();
+
+    if (pts.length === 0) {
+      if (chartHeadline) chartHeadline.textContent = `${meta.label}: -`;
+      if (chartSub) chartSub.textContent = 'Waiting for fleet telemetry...';
+      return;
+    }
+
+    const vals = pts.map((p) => Number(p[historyMetric] || 0));
+    const latest = vals[vals.length - 1];
+    const minRaw = Math.min(...vals);
+    const maxRaw = Math.max(...vals);
+    const yMax = Math.max(meta.minMax, maxRaw * 1.15);
+    const yMin = meta.unit === '%' ? 0 : Math.max(0, Math.floor(minRaw * 0.85));
+    const ySpan = Math.max(0.001, yMax - yMin);
+
+    if (chartHeadline) {
+      chartHeadline.textContent = `${meta.label}: ${formatMetricVal(latest, meta)}`;
+    }
+    if (chartSub) {
+      const rangeStr = pts.length > 1
+        ? `min ${formatMetricVal(minRaw, meta)} · max ${formatMetricVal(maxRaw, meta)} · ${pts.length} pts`
+        : 'Collecting 1m samples...';
+      chartSub.textContent = rangeStr;
+    }
+
+    const defs = document.createElementNS(ns, 'defs');
+    const grad = document.createElementNS(ns, 'linearGradient');
+    grad.setAttribute('id', 'fleet-chart-fill');
+    grad.setAttribute('x1', '0');
+    grad.setAttribute('y1', '0');
+    grad.setAttribute('x2', '0');
+    grad.setAttribute('y2', '1');
+    const s1 = document.createElementNS(ns, 'stop');
+    s1.setAttribute('offset', '0%');
+    s1.setAttribute('stop-color', meta.color);
+    s1.setAttribute('stop-opacity', '0.24');
+    const s2 = document.createElementNS(ns, 'stop');
+    s2.setAttribute('offset', '100%');
+    s2.setAttribute('stop-color', meta.color);
+    s2.setAttribute('stop-opacity', '0.01');
+    grad.append(s1, s2);
+    defs.appendChild(grad);
+    chartSvg.appendChild(defs);
+
+    // Subtle horizontal gridlines + Y labels (top, mid, bottom)
+    for (const frac of [0, 0.5, 1]) {
+      const y = padT + plotH * (1 - frac);
+      const line = document.createElementNS(ns, 'line');
+      line.setAttribute('x1', String(padL));
+      line.setAttribute('x2', String(W - padR));
+      line.setAttribute('y1', y.toFixed(1));
+      line.setAttribute('y2', y.toFixed(1));
+      line.setAttribute('stroke', 'currentColor');
+      line.setAttribute('stroke-opacity', frac === 0 ? '0.18' : '0.09');
+      line.setAttribute('stroke-dasharray', frac === 0 ? '' : '3 4');
+      chartSvg.appendChild(line);
+
+      const lbl = document.createElementNS(ns, 'text');
+      lbl.setAttribute('x', String(padL - 6));
+      lbl.setAttribute('y', (y + 3.5).toFixed(1));
+      lbl.setAttribute('text-anchor', 'end');
+      lbl.setAttribute('fill', 'currentColor');
+      lbl.setAttribute('fill-opacity', '0.55');
+      lbl.setAttribute('font-size', '10');
+      lbl.textContent = formatMetricVal(yMin + ySpan * frac, meta);
+      chartSvg.appendChild(lbl);
+    }
+
+    const coords = pts.map((p, i) => {
+      const x = pts.length === 1
+        ? padL + plotW / 2
+        : padL + (i / (pts.length - 1)) * plotW;
+      const y = padT + plotH * (1 - (Number(p[historyMetric] || 0) - yMin) / ySpan);
+      return { x, y, p };
+    });
+
+    if (coords.length > 1) {
+      const linePath = coords.map((c, i) => `${i === 0 ? 'M' : 'L'}${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' ');
+      const areaPath = `${linePath} L${coords[coords.length - 1].x.toFixed(1)},${(padT + plotH).toFixed(1)} L${coords[0].x.toFixed(1)},${(padT + plotH).toFixed(1)} Z`;
+
+      const area = document.createElementNS(ns, 'path');
+      area.setAttribute('d', areaPath);
+      area.setAttribute('fill', 'url(#fleet-chart-fill)');
+      chartSvg.appendChild(area);
+
+      const stroke = document.createElementNS(ns, 'path');
+      stroke.setAttribute('d', linePath);
+      stroke.setAttribute('fill', 'none');
+      stroke.setAttribute('stroke', meta.color);
+      stroke.setAttribute('stroke-width', '2');
+      stroke.setAttribute('stroke-linejoin', 'round');
+      stroke.setAttribute('stroke-linecap', 'round');
+      chartSvg.appendChild(stroke);
+    }
+
+    // Latest point dot
+    const lastC = coords[coords.length - 1];
+    const dot = document.createElementNS(ns, 'circle');
+    dot.setAttribute('cx', lastC.x.toFixed(1));
+    dot.setAttribute('cy', lastC.y.toFixed(1));
+    dot.setAttribute('r', '3.5');
+    dot.setAttribute('fill', meta.color);
+    chartSvg.appendChild(dot);
+
+    // X-axis start / end labels
+    const firstLbl = document.createElementNS(ns, 'text');
+    firstLbl.setAttribute('x', String(padL));
+    firstLbl.setAttribute('y', String(H - 3));
+    firstLbl.setAttribute('fill', 'currentColor');
+    firstLbl.setAttribute('fill-opacity', '0.5');
+    firstLbl.setAttribute('font-size', '10');
+    firstLbl.textContent = formatTsShort(pts[0].ts);
+    chartSvg.appendChild(firstLbl);
+
+    if (pts.length > 1) {
+      const lastLbl = document.createElementNS(ns, 'text');
+      lastLbl.setAttribute('x', String(W - padR));
+      lastLbl.setAttribute('y', String(H - 3));
+      lastLbl.setAttribute('text-anchor', 'end');
+      lastLbl.setAttribute('fill', 'currentColor');
+      lastLbl.setAttribute('fill-opacity', '0.5');
+      lastLbl.setAttribute('font-size', '10');
+      lastLbl.textContent = formatTsShort(pts[pts.length - 1].ts);
+      chartSvg.appendChild(lastLbl);
+    }
+
+    // Hover crosshair + dot
+    const hoverLine = document.createElementNS(ns, 'line');
+    hoverLine.setAttribute('y1', String(padT));
+    hoverLine.setAttribute('y2', String(padT + plotH));
+    hoverLine.setAttribute('stroke', meta.color);
+    hoverLine.setAttribute('stroke-opacity', '0.45');
+    hoverLine.setAttribute('stroke-dasharray', '2 3');
+    hoverLine.setAttribute('visibility', 'hidden');
+
+    const hoverDot = document.createElementNS(ns, 'circle');
+    hoverDot.setAttribute('r', '4');
+    hoverDot.setAttribute('fill', meta.color);
+    hoverDot.setAttribute('visibility', 'hidden');
+    chartSvg.append(hoverLine, hoverDot);
+
+    chartSvg.onmousemove = (ev) => {
+      const rect = chartSvg.getBoundingClientRect();
+      if (!rect.width) return;
+      const svgX = ((ev.clientX - rect.left) / rect.width) * W;
+      let best = coords[0];
+      let bestDist = Infinity;
+      for (const c of coords) {
+        const d = Math.abs(c.x - svgX);
+        if (d < bestDist) { bestDist = d; best = c; }
+      }
+      hoverLine.setAttribute('x1', best.x.toFixed(1));
+      hoverLine.setAttribute('x2', best.x.toFixed(1));
+      hoverLine.setAttribute('visibility', 'visible');
+      hoverDot.setAttribute('cx', best.x.toFixed(1));
+      hoverDot.setAttribute('cy', best.y.toFixed(1));
+      hoverDot.setAttribute('visibility', 'visible');
+      if (chartTooltip && chartWrap) {
+        const valStr = formatMetricVal(best.p[historyMetric], meta);
+        chartTooltip.textContent = `${formatTsShort(best.p.ts)} · ${meta.label}: ${valStr} (${best.p.nodes_online}/${best.p.nodes_total} online)`;
+        chartTooltip.hidden = false;
+      }
+    };
+    chartSvg.onmouseleave = () => {
+      hoverLine.setAttribute('visibility', 'hidden');
+      hoverDot.setAttribute('visibility', 'hidden');
+      if (chartTooltip) chartTooltip.hidden = true;
+    };
+  }
+
+  async function fetchHistory() {
+    try {
+      const resp = await fetch(`/api/v1/history?hours=${historyHours}`, { cache: 'no-store' });
+      if (!resp.ok) return;
+      const data = await resp.json();
+      historyPoints = Array.isArray(data.points) ? data.points : [];
+      renderHistoryChart();
+    } catch (_e) {}
+  }
+
+  for (const btn of chartMetricBtns) {
+    btn.addEventListener('click', () => {
+      historyMetric = btn.dataset.metric || 'avg_cpu';
+      for (const b of chartMetricBtns) b.setAttribute('aria-pressed', String(b === btn));
+      renderHistoryChart();
+    });
+  }
+  for (const btn of chartRangeBtns) {
+    btn.addEventListener('click', () => {
+      historyHours = Number(btn.dataset.hours || '24') || 24;
+      for (const b of chartRangeBtns) b.setAttribute('aria-pressed', String(b === btn));
+      void fetchHistory();
+    });
   }
 
   if (!window.location.protocol.startsWith('http') || !tbody) {
@@ -272,7 +576,9 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
   function setControlsDisabled(disabled) {
     controlBusy = disabled;
     const btns = document.querySelectorAll('[data-ctrl-action], .row-ctrl-btn');
-    for (const b of btns) b.disabled = disabled;
+    for (const b of btns) {
+      b.disabled = disabled || b.dataset.stateDisabled === '1';
+    }
   }
 
   async function runFleetAction(action, host) {
@@ -776,7 +1082,59 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     if (prev && controlMeta.hosts.includes(prev)) ctrlHostSelect.value = prev;
   }
 
-  function buildRowActionCell(hostname) {
+  function makePlayIcon(size) {
+    const s = String(size || 13);
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', s);
+    svg.setAttribute('height', s);
+    svg.setAttribute('fill', 'currentColor');
+    svg.setAttribute('aria-hidden', 'true');
+    const poly = document.createElementNS('http://www.w3.org/2000/svg', 'polygon');
+    poly.setAttribute('points', '6,4 20,12 6,20');
+    svg.appendChild(poly);
+    return svg;
+  }
+
+  function makeRestartIcon(size) {
+    const s = String(size || 13);
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', s);
+    svg.setAttribute('height', s);
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2.2');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    const p1 = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    p1.setAttribute('d', 'M21 12a9 9 0 1 1-2.64-6.36');
+    const p2 = document.createElementNS('http://www.w3.org/2000/svg', 'polyline');
+    p2.setAttribute('points', '21 3 21 9 15 9');
+    svg.append(p1, p2);
+    return svg;
+  }
+
+  function makeStopIcon(size) {
+    const s = String(size || 12);
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', s);
+    svg.setAttribute('height', s);
+    svg.setAttribute('fill', 'currentColor');
+    svg.setAttribute('aria-hidden', 'true');
+    const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+    rect.setAttribute('x', '5');
+    rect.setAttribute('y', '5');
+    rect.setAttribute('width', '14');
+    rect.setAttribute('height', '14');
+    rect.setAttribute('rx', '2');
+    svg.appendChild(rect);
+    return svg;
+  }
+
+  function buildRowActionCell(hostname, isOnline) {
     const td = document.createElement('td');
     td.className = 'ctrl-col';
     td.hidden = !controlMeta;
@@ -788,26 +1146,28 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     const grp = document.createElement('div');
     grp.className = 'row-ctrl-group';
     const specs = [
-      ['start', 'Start', 'row-ctrl-btn'],
-      ['restart', 'Restart', 'row-ctrl-btn'],
-      ['stop', 'Stop', 'row-ctrl-btn row-ctrl-danger'],
+      ['start', isOnline ? 'Already running' : `Start ${alias}`, 'row-ctrl-btn row-ctrl-icon', makePlayIcon(12), Boolean(isOnline)],
+      ['restart', `Restart ${alias}`, 'row-ctrl-btn row-ctrl-icon', makeRestartIcon(13), false],
+      ['stop', !isOnline ? 'Already stopped/stale' : `Stop ${alias}`, 'row-ctrl-btn row-ctrl-icon row-ctrl-danger', makeStopIcon(11), !isOnline],
     ];
-    for (const [act, label, cls] of specs) {
+    for (const [act, tip, cls, iconEl, stateDisabled] of specs) {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = cls;
-      btn.textContent = label;
-      btn.disabled = controlBusy;
-      btn.setAttribute('aria-label', `${label} ${alias}`);
+      btn.title = tip;
+      btn.setAttribute('aria-label', tip);
+      btn.dataset.stateDisabled = stateDisabled ? '1' : '0';
+      btn.disabled = controlBusy || stateDisabled;
+      btn.appendChild(iconEl);
       btn.addEventListener('click', () => { void runFleetAction(act, alias); });
       grp.appendChild(btn);
     }
     const gearBtn = document.createElement('button');
     gearBtn.type = 'button';
-    gearBtn.className = 'row-ctrl-btn row-ctrl-gear';
+    gearBtn.className = 'row-ctrl-btn row-ctrl-icon';
     gearBtn.title = `Settings & MCP config for ${alias}`;
     gearBtn.setAttribute('aria-label', `Settings for ${alias}`);
-    gearBtn.appendChild(makeGearIcon(14));
+    gearBtn.appendChild(makeGearIcon(13));
     gearBtn.addEventListener('click', () => { void loadHostSettings(alias, 'agent'); });
     grp.appendChild(gearBtn);
 
@@ -823,12 +1183,13 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     }
     for (const tr of dataRows()) {
       const host = tr.dataset.hostname || '';
-      const hostCell = tr.querySelector('td.host-cell');
-      if (hostCell && isHubHost(host) && !hostCell.querySelector('.hub-pill')) {
-        hostCell.appendChild(makeHubBadge(controlMeta.hub_ssh));
+      const isOnline = tr.dataset.status === '1';
+      const hostInner = tr.querySelector('.host-cell-inner');
+      if (hostInner && isHubHost(host) && !hostInner.querySelector('.hub-pill')) {
+        hostInner.appendChild(makeHubBadge(controlMeta.hub_ssh));
       }
       const existing = tr.querySelector('td.ctrl-col');
-      const replacement = buildRowActionCell(host);
+      const replacement = buildRowActionCell(host, isOnline);
       if (existing) {
         existing.replaceWith(replacement);
       } else {
@@ -877,39 +1238,59 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     const tr = document.createElement('tr');
     const isOnline = n.status === 'online';
     const host = n.hostname || '-';
+    const tagsStr = Array.isArray(n.tags) && n.tags.length > 0 ? n.tags.join(', ') : '-';
+    const cpuNum = Number(n.cpu_usage_percent || 0);
+    const crit = Number(n.critical_cves || 0);
+    const high = Number(n.high_cves || 0);
+    const kev = Number(n.kev_cves || 0);
+    const eol = Number(n.eol_issues || 0);
+    const dbf = Number(n.databases_unhealthy || 0);
+    const epf = Number(n.endpoints_unhealthy || 0);
+
+    tr.dataset.status = isOnline ? '1' : '0';
     tr.dataset.hostname = host;
+    tr.dataset.tags = tagsStr;
+    tr.dataset.cpu = String(cpuNum);
+    tr.dataset.uptime = String(Number(n.uptime_secs || 0));
+    tr.dataset.cve = String(kev * 1000000 + crit * 1000 + high);
+    tr.dataset.eol = String(eol);
+    tr.dataset.checks = String(dbf + epf);
+    tr.dataset.version = n.sentinel_version || '';
 
     const tdStatus = document.createElement('td');
-    const statusWrap = document.createElement('span');
-    statusWrap.className = isOnline ? 'status-dot-wrap status-online' : 'status-dot-wrap status-stale';
+    tdStatus.className = 'status-col';
     const dot = document.createElement('span');
-    dot.className = 'status-dot';
-    dot.setAttribute('aria-hidden', 'true');
-    statusWrap.append(dot, document.createTextNode(isOnline ? 'Online' : 'Stale'));
-    tdStatus.appendChild(statusWrap);
+    dot.className = isOnline ? 'status-dot-only status-online' : 'status-dot-only status-stale';
+    dot.title = isOnline ? 'Online' : 'Stale / Offline';
+    dot.setAttribute('aria-label', isOnline ? 'Online' : 'Stale');
+    dot.setAttribute('role', 'img');
+    tdStatus.appendChild(dot);
     tr.appendChild(tdStatus);
 
     const tdHost = document.createElement('td');
     tdHost.className = 'host-cell';
+    const hostInner = document.createElement('div');
+    hostInner.className = 'host-cell-inner';
     const link = document.createElement('a');
     link.className = 'host-link';
     link.href = `/report/node/${encodeURIComponent(host)}`;
     const codeHost = document.createElement('code');
     codeHost.textContent = host;
     link.appendChild(codeHost);
-    tdHost.appendChild(link);
+    hostInner.appendChild(link);
     if (isHubHost(host) && controlMeta && controlMeta.hub_ssh) {
-      tdHost.appendChild(makeHubBadge(controlMeta.hub_ssh));
+      hostInner.appendChild(makeHubBadge(controlMeta.hub_ssh));
     }
+    tdHost.appendChild(hostInner);
     tr.appendChild(tdHost);
 
     const tdTags = document.createElement('td');
     tdTags.className = 'muted-cell';
-    tdTags.textContent = Array.isArray(n.tags) && n.tags.length > 0 ? n.tags.join(', ') : '-';
+    tdTags.textContent = tagsStr;
     tr.appendChild(tdTags);
 
     const tdMetrics = document.createElement('td');
-    const cpu = Number(n.cpu_usage_percent || 0).toFixed(1);
+    const cpu = cpuNum.toFixed(1);
     const ram = n.ram_pair || `${Number(n.ram_usage_percent || 0).toFixed(1)}%`;
     const disk = Number(n.disk_max_used_percent || 0).toFixed(1);
     tdMetrics.textContent = `${cpu}% · ${ram} · ${disk}%`;
@@ -923,9 +1304,6 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     const tdCves = document.createElement('td');
     const grid = document.createElement('span');
     grid.className = 'cve-grid';
-    const crit = Number(n.critical_cves || 0);
-    const high = Number(n.high_cves || 0);
-    const kev = Number(n.kev_cves || 0);
     grid.appendChild(
       crit > 0
         ? makeSlot(makeChip('chip-crit', `C:${crit}`))
@@ -941,7 +1319,6 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     tr.appendChild(tdCves);
 
     const tdEol = document.createElement('td');
-    const eol = Number(n.eol_issues || 0);
     if (eol > 0) {
       tdEol.appendChild(makeChip('chip-warn', String(eol)));
     } else {
@@ -951,8 +1328,6 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     tr.appendChild(tdEol);
 
     const tdChecks = document.createElement('td');
-    const dbf = Number(n.databases_unhealthy || 0);
-    const epf = Number(n.endpoints_unhealthy || 0);
     if (dbf > 0 || epf > 0) {
       tdChecks.appendChild(makeChip('chip-crit', `${dbf}/${epf}`));
     } else {
@@ -968,7 +1343,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     tdVer.appendChild(codeVer);
     tr.appendChild(tdVer);
 
-    tr.appendChild(buildRowActionCell(host));
+    tr.appendChild(buildRowActionCell(host, isOnline));
 
     return tr;
   }
@@ -1232,6 +1607,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       const [resp] = await Promise.all([
         fetch('/api/v1/nodes', fetchOpts),
         fetchAlerts(),
+        fetchHistory(),
       ]);
       if (!resp.ok) {
         let detail = `HTTP ${resp.status}`;
@@ -1270,6 +1646,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       }
       if (emptyRow) frag.appendChild(emptyRow);
       tbody.replaceChildren(frag);
+      applySort();
       applyFilter(true);
     } catch (err) {
       const ts = new Date().toLocaleTimeString();
@@ -1327,6 +1704,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
 
   void initLocalControls();
   void fetchAlerts();
+  void fetchHistory();
   scheduleNext();
 })();
 "#;
@@ -1541,38 +1919,53 @@ h1 {{ margin: 0; font-size: 1.18rem; font-weight: 700; letter-spacing: -0.015em;
 .refresh-controls {{ display: flex; align-items: center; gap: 0.45rem; }}
 .filter-status {{ margin: 0; font-size: 0.8rem; color: var(--muted); white-space: nowrap; }}
 .table-wrapper {{ overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); content-visibility: auto; contain-intrinsic-size: auto 460px; }}
-table {{ width: 100%; border-collapse: separate; border-spacing: 0; font-size: 0.875rem; font-variant-numeric: tabular-nums; }}
-th, td {{ text-align: left; padding: 0.48rem 0.72rem; border-bottom: 1px solid var(--border); white-space: nowrap; }}
-th {{ background: var(--surface-alt); font-weight: 600; font-size: 0.74rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }}
+.chart-card {{ background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 0.6rem 0.85rem 0.45rem; margin-bottom: 0.65rem; }}
+.chart-head {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.5rem; margin-bottom: 0.35rem; }}
+.chart-title-group {{ display: flex; align-items: baseline; gap: 0.55rem; flex-wrap: wrap; }}
+.chart-headline {{ font-size: 0.86rem; font-weight: 700; font-variant-numeric: tabular-nums; }}
+.chart-sub {{ font-size: 0.76rem; color: var(--muted); }}
+.chart-controls {{ display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem; }}
+.seg-group {{ display: inline-flex; border: 1px solid var(--border); border-radius: 7px; overflow: hidden; background: var(--bg); }}
+.seg-btn {{ border: none; border-inline-end: 1px solid var(--border); background: transparent; color: var(--muted); padding: 0.22rem 0.52rem; font-size: 0.74rem; font-weight: 600; cursor: pointer; }}
+.seg-btn:last-child {{ border-inline-end: none; }}
+.seg-btn[aria-pressed="true"] {{ background: var(--accent-solid-bg); color: var(--accent-solid-fg); }}
+.chart-svg-wrap {{ position: relative; inline-size: 100%; }}
+#fleet-history-svg {{ display: block; inline-size: 100%; block-size: 112px; color: var(--text); }}
+.chart-tooltip {{ font-size: 0.74rem; color: var(--muted); text-align: right; min-block-size: 1.05rem; margin-top: 0.1rem; font-variant-numeric: tabular-nums; }}
+table {{ width: 100%; border-collapse: separate; border-spacing: 0; font-size: 0.855rem; font-variant-numeric: tabular-nums; }}
+th, td {{ text-align: left; padding: 0.44rem 0.52rem; border-bottom: 1px solid var(--border); white-space: nowrap; vertical-align: middle; }}
+th {{ background: var(--surface-alt); font-weight: 600; font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }}
+th.status-col, td.status-col {{ text-align: center; padding-inline: 0.42rem; width: 2.2rem; }}
+.sort-btn {{ all: unset; display: inline-flex; align-items: center; gap: 0.24rem; cursor: pointer; color: inherit; font: inherit; letter-spacing: inherit; text-transform: inherit; }}
+.sort-btn:hover {{ color: var(--text); }}
+.sort-ind {{ font-size: 0.72rem; opacity: 0.55; }}
+th[aria-sort="ascending"] .sort-ind, th[aria-sort="descending"] .sort-ind {{ opacity: 1; color: var(--accent); }}
 tbody tr:last-child td {{ border-bottom: none; }}
 tbody tr:hover {{ background: var(--surface-alt); }}
 .muted-cell {{ color: var(--muted); }}
-.status-dot-wrap {{ display: inline-flex; align-items: center; gap: 0.4rem; font-size: 0.83rem; font-weight: 600; }}
-.status-dot {{ inline-size: 7px; block-size: 7px; border-radius: 50%; flex-shrink: 0; }}
-.status-online {{ color: var(--ok-fg); }}
-.status-online .status-dot {{ background: #22c55e; }}
-.status-stale {{ color: var(--crit-fg); }}
-.status-stale .status-dot {{ background: #ef4444; }}
-.host-cell {{ display: flex; align-items: center; gap: 0.45rem; }}
+.status-dot-only {{ display: inline-block; inline-size: 10px; block-size: 10px; border-radius: 50%; vertical-align: middle; }}
+.status-dot-only.status-online {{ background: #22c55e; box-shadow: 0 0 0 3px light-dark(rgba(34, 197, 94, 0.18), rgba(34, 197, 94, 0.22)); }}
+.status-dot-only.status-stale {{ background: #ef4444; box-shadow: 0 0 0 3px light-dark(rgba(239, 68, 68, 0.18), rgba(239, 68, 68, 0.24)); }}
+.host-cell-inner {{ display: inline-flex; align-items: center; gap: 0.4rem; }}
 .host-link {{ color: var(--text); text-decoration: none; font-weight: 600; }}
 .host-link:hover {{ color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }}
-.hub-pill {{ display: inline-flex; align-items: center; gap: 0.25rem; padding: 0.1rem 0.45rem; border-radius: 6px; font-size: 0.69rem; font-weight: 700; letter-spacing: 0.04em; color: var(--accent); background: light-dark(rgba(3, 105, 161, 0.09), rgba(56, 189, 248, 0.14)); border: 1px solid light-dark(rgba(3, 105, 161, 0.28), rgba(56, 189, 248, 0.34)); cursor: pointer; }}
+.hub-pill {{ display: inline-flex; align-items: center; gap: 0.22rem; padding: 0.08rem 0.4rem; border-radius: 6px; font-size: 0.67rem; font-weight: 700; letter-spacing: 0.04em; color: var(--accent); background: light-dark(rgba(3, 105, 161, 0.09), rgba(56, 189, 248, 0.14)); border: 1px solid light-dark(rgba(3, 105, 161, 0.28), rgba(56, 189, 248, 0.34)); cursor: pointer; }}
 .hub-pill:hover {{ background: light-dark(rgba(3, 105, 161, 0.16), rgba(56, 189, 248, 0.24)); }}
-.chip {{ display: inline-flex; align-items: center; padding: 0.1rem 0.48rem; border-radius: 6px; font-size: 0.76rem; font-weight: 700; line-height: 1.3; border: 1px solid transparent; white-space: nowrap; }}
+.chip {{ display: inline-flex; align-items: center; padding: 0.08rem 0.42rem; border-radius: 6px; font-size: 0.74rem; font-weight: 700; line-height: 1.3; border: 1px solid transparent; white-space: nowrap; }}
 .chip-crit {{ background: var(--crit-bg); color: var(--crit-fg); border-color: var(--crit-bd); }}
 .chip-kev {{ background: var(--kev-bg); color: var(--kev-fg); border-color: var(--kev-bd); }}
 .chip-warn {{ background: var(--warn-bg); color: var(--warn-fg); border-color: var(--warn-bd); }}
 .chip-ok {{ background: var(--ok-bg); color: var(--ok-fg); border-color: var(--ok-bd); }}
-.cve-grid {{ display: inline-grid; grid-template-columns: 3.6rem 4.0rem 4.5rem; align-items: center; gap: 0.32rem; font-variant-numeric: tabular-nums; }}
+.cve-grid {{ display: inline-grid; grid-template-columns: 3.15rem 3.45rem 3.95rem; align-items: center; gap: 0.25rem; font-variant-numeric: tabular-nums; }}
 .cve-slot {{ display: inline-flex; align-items: center; }}
 .cve-zero {{ color: var(--muted); }}
-.row-ctrl-group {{ display: inline-flex; align-items: center; gap: 0.28rem; }}
-.row-ctrl-btn {{ padding: 0.22rem 0.48rem; border: 1px solid var(--border); border-radius: 6px; background: transparent; color: var(--muted); font-size: 0.75rem; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }}
-tbody tr:hover .row-ctrl-btn {{ color: var(--text); border-color: var(--control-border); }}
+.row-ctrl-group {{ display: inline-flex; align-items: center; gap: 0.22rem; }}
+.row-ctrl-btn {{ padding: 0.2rem 0.42rem; border: 1px solid var(--border); border-radius: 6px; background: transparent; color: var(--muted); font-size: 0.74rem; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }}
+.row-ctrl-icon {{ inline-size: 26px; block-size: 26px; padding: 0; }}
+tbody tr:hover .row-ctrl-btn:not(:disabled) {{ color: var(--text); border-color: var(--control-border); }}
 .row-ctrl-btn:hover:not(:disabled) {{ background: var(--bg); color: var(--text); }}
 .row-ctrl-danger:hover:not(:disabled) {{ color: var(--crit-fg); border-color: var(--crit-bd); background: var(--crit-bg); }}
-.row-ctrl-gear {{ padding: 0.24rem 0.38rem; }}
-.row-ctrl-btn:disabled {{ opacity: 0.45; cursor: wait; }}
+.row-ctrl-btn:disabled {{ opacity: 0.32; cursor: not-allowed; }}
 .empty-cell {{ text-align: center; color: var(--muted); font-style: italic; padding: 1rem; }}
 dialog.settings-modal {{ inline-size: min(780px, 94vw); max-block-size: 88vh; border: 1px solid var(--control-border); border-radius: 12px; background: var(--surface); color: var(--text); padding: 0; box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45); }}
 dialog.settings-modal::backdrop {{ background: rgba(0, 0, 0, 0.55); }}
@@ -1686,6 +2079,33 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
     <pre id="ctrl-output-pre" class="ctrl-output-pre"></pre>
   </div>
 </section>
+<section class="chart-card" aria-label="Historical fleet metrics">
+  <div class="chart-head">
+    <div class="chart-title-group">
+      <span id="chart-headline" class="chart-headline">Avg CPU: -</span>
+      <span id="chart-sub" class="chart-sub">Loading history...</span>
+    </div>
+    <div class="chart-controls">
+      <div class="seg-group" role="group" aria-label="Chart metric">
+        <button type="button" class="seg-btn chart-metric-btn" data-metric="avg_cpu" aria-pressed="true">CPU %</button>
+        <button type="button" class="seg-btn chart-metric-btn" data-metric="avg_ram" aria-pressed="false">RAM %</button>
+        <button type="button" class="seg-btn chart-metric-btn" data-metric="max_disk" aria-pressed="false">Disk %</button>
+        <button type="button" class="seg-btn chart-metric-btn" data-metric="total_critical" aria-pressed="false">Crit CVEs</button>
+        <button type="button" class="seg-btn chart-metric-btn" data-metric="total_kev" aria-pressed="false">KEV</button>
+      </div>
+      <div class="seg-group" role="group" aria-label="Chart timeframe">
+        <button type="button" class="seg-btn chart-range-btn" data-hours="1" aria-pressed="false">1h</button>
+        <button type="button" class="seg-btn chart-range-btn" data-hours="6" aria-pressed="false">6h</button>
+        <button type="button" class="seg-btn chart-range-btn" data-hours="24" aria-pressed="true">24h</button>
+        <button type="button" class="seg-btn chart-range-btn" data-hours="168" aria-pressed="false">7d</button>
+      </div>
+    </div>
+  </div>
+  <div id="fleet-chart-wrap" class="chart-svg-wrap">
+    <svg id="fleet-history-svg" viewBox="0 0 1000 112" preserveAspectRatio="none" role="img" aria-label="Historical fleet telemetry chart"></svg>
+    <div id="chart-tooltip" class="chart-tooltip" hidden></div>
+  </div>
+</section>
 <div class="toolbar">
   <div class="search-wrap">
     <label class="sr-only" for="fleet-search">Filter servers</label>
@@ -1699,7 +2119,7 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 </div>
 <div id="fleet-table-region" tabindex="0" role="region" aria-label="Fleet servers table" class="table-wrapper">
 <table id="fleet-table">
-<thead><tr><th scope="col">Status</th><th scope="col">Hostname</th><th scope="col">Tags</th><th scope="col">CPU · RAM · Disk</th><th scope="col">Uptime</th><th scope="col">CRIT / HIGH / KEV</th><th scope="col">EOL</th><th scope="col">DB/EP</th><th scope="col">Ver</th><th id="ctrl-col-header" scope="col" class="ctrl-col" hidden>Actions</th></tr></thead>
+<thead><tr><th scope="col" class="status-col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="status" title="Sort by status">St<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="ascending"><button type="button" class="sort-btn" data-sort-key="hostname">Hostname<span class="sort-ind" aria-hidden="true">↑</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="tags">Tags<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="cpu">CPU · RAM · Disk<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="uptime">Uptime<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="cve">CRIT / HIGH / KEV<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="eol">EOL<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="checks">DB/EP<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="version">Ver<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th id="ctrl-col-header" scope="col" class="ctrl-col" hidden>Actions</th></tr></thead>
 <tbody>
 "##,
         favicon = SHIELD_FAVICON_DATA_URI,
@@ -1764,10 +2184,22 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
             "<td class=\"muted-cell\">0/0</td>".to_string()
         };
         let escaped_host = escape_html(&n.hostname);
+        let cve_score = (n.kev_cves as u64) * 1_000_000
+            + (n.critical_cves as u64) * 1_000
+            + (n.high_cves as u64);
+        let checks_score = n.databases_unhealthy + n.endpoints_unhealthy;
+        let status_num = if stale { 0 } else { 1 };
         let _ = writeln!(
             html,
-            "<tr data-hostname=\"{host_attr}\"><td><span class=\"status-dot-wrap {st_cls}\"><span class=\"status-dot\" aria-hidden=\"true\"></span>{st_lbl}</span></td><td class=\"host-cell\"><a class=\"host-link\" href=\"/report/node/{host_href}\"><code>{host}</code></a></td><td class=\"muted-cell\">{tags}</td><td>{cpu:.1}% &middot; {ram} &middot; {disk:.1}%</td><td class=\"muted-cell\">{uptime}</td><td><span class=\"cve-grid\">{crit_slot}{high_slot}{kev_slot}</span></td>{eol_cell}{checks_cell}<td class=\"muted-cell\"><code>{ver}</code></td><td class=\"ctrl-col\" hidden></td></tr>",
+            "<tr data-status=\"{status_num}\" data-hostname=\"{host_attr}\" data-tags=\"{tags_attr}\" data-cpu=\"{cpu:.2}\" data-uptime=\"{uptime_secs}\" data-cve=\"{cve_score}\" data-eol=\"{eol}\" data-checks=\"{checks_score}\" data-version=\"{ver_attr}\"><td class=\"status-col\"><span class=\"status-dot-only {st_cls}\" title=\"{st_lbl}\" aria-label=\"{st_lbl}\" role=\"img\"></span></td><td class=\"host-cell\"><div class=\"host-cell-inner\"><a class=\"host-link\" href=\"/report/node/{host_href}\"><code>{host}</code></a></div></td><td class=\"muted-cell\">{tags}</td><td>{cpu:.1}% &middot; {ram} &middot; {disk:.1}%</td><td class=\"muted-cell\">{uptime}</td><td><span class=\"cve-grid\">{crit_slot}{high_slot}{kev_slot}</span></td>{eol_cell}{checks_cell}<td class=\"muted-cell\"><code>{ver}</code></td><td class=\"ctrl-col\" hidden></td></tr>",
+            status_num = status_num,
             host_attr = escaped_host,
+            tags_attr = escape_html(&tags),
+            uptime_secs = n.uptime_secs,
+            cve_score = cve_score,
+            eol = n.eol_issues,
+            checks_score = checks_score,
+            ver_attr = escape_html(&n.sentinel_version),
             st_cls = st_cls,
             st_lbl = st_lbl,
             host_href = escaped_host,

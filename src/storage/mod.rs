@@ -1080,6 +1080,161 @@ impl Storage {
             None => Ok(None),
         }
     }
+
+    /// Record a fleet-wide aggregate point in `fleet_history` at most once per 60 seconds,
+    /// pruning points older than 7 days to keep storage tiny.
+    pub fn record_fleet_history_if_due(
+        &self,
+        now: i64,
+        stale_after_secs: i64,
+    ) -> Result<(), StorageError> {
+        let conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let last_ts: i64 = conn
+            .query_row("SELECT COALESCE(MAX(ts), 0) FROM fleet_history", [], |r| {
+                r.get(0)
+            })
+            .unwrap_or(0);
+        if now.saturating_sub(last_ts) < 60 {
+            return Ok(());
+        }
+
+        let online_cutoff = now.saturating_sub(stale_after_secs);
+        let (nodes_total, nodes_online, avg_cpu, avg_ram, max_disk, total_critical, total_kev): (
+            i64,
+            i64,
+            f64,
+            f64,
+            f64,
+            i64,
+            i64,
+        ) = conn.query_row(
+            r#"
+            SELECT
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN last_seen_at >= ?1 THEN 1 ELSE 0 END), 0),
+                COALESCE(AVG(CAST(json_extract(payload_json, '$.cpu_usage_percent') AS REAL)), 0.0),
+                COALESCE(AVG(
+                    CASE
+                        WHEN CAST(json_extract(payload_json, '$.ram_total_bytes') AS REAL) > 0.0
+                        THEN (CAST(json_extract(payload_json, '$.ram_used_bytes') AS REAL) * 100.0)
+                             / CAST(json_extract(payload_json, '$.ram_total_bytes') AS REAL)
+                        ELSE 0.0
+                    END
+                ), 0.0),
+                COALESCE(MAX(CAST(json_extract(payload_json, '$.disk_max_used_percent') AS REAL)), 0.0),
+                COALESCE(SUM(CAST(json_extract(payload_json, '$.critical_cves') AS INTEGER)), 0),
+                COALESCE(SUM(CAST(json_extract(payload_json, '$.kev_cves') AS INTEGER)), 0)
+            FROM fleet_nodes
+            "#,
+            params![online_cutoff],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )?;
+
+        if nodes_total == 0 {
+            return Ok(());
+        }
+
+        conn.execute(
+            r#"
+            INSERT OR REPLACE INTO fleet_history
+                (ts, nodes_online, nodes_total, avg_cpu, avg_ram, max_disk, total_critical, total_kev)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "#,
+            params![
+                now,
+                nodes_online,
+                nodes_total,
+                avg_cpu,
+                avg_ram,
+                max_disk,
+                total_critical,
+                total_kev
+            ],
+        )?;
+
+        let prune_cutoff = now.saturating_sub(7 * 86_400);
+        conn.execute(
+            "DELETE FROM fleet_history WHERE ts < ?1",
+            params![prune_cutoff],
+        )?;
+        Ok(())
+    }
+
+    /// Query historical fleet aggregate points since `since_ts` (ascending by timestamp).
+    pub fn list_fleet_history(
+        &self,
+        since_ts: i64,
+        max_points: usize,
+    ) -> Result<Vec<FleetHistoryPoint>, StorageError> {
+        let mut points = self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(
+                r#"
+                SELECT ts, nodes_online, nodes_total, avg_cpu, avg_ram, max_disk, total_critical, total_kev
+                FROM fleet_history
+                WHERE ts >= ?1
+                ORDER BY ts ASC
+                "#,
+            )?;
+            let rows = stmt.query_map(params![since_ts], |r| {
+                Ok(FleetHistoryPoint {
+                    ts: r.get(0)?,
+                    nodes_online: r.get::<_, i64>(1)?.max(0) as usize,
+                    nodes_total: r.get::<_, i64>(2)?.max(0) as usize,
+                    avg_cpu: r.get::<_, f64>(3)? as f32,
+                    avg_ram: r.get::<_, f64>(4)? as f32,
+                    max_disk: r.get::<_, f64>(5)? as f32,
+                    total_critical: r.get::<_, i64>(6)?.max(0) as usize,
+                    total_kev: r.get::<_, i64>(7)?.max(0) as usize,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })?;
+
+        if max_points > 1 && points.len() > max_points {
+            let step = (points.len() as f64) / (max_points as f64);
+            let mut sampled = Vec::with_capacity(max_points);
+            for i in 0..max_points {
+                let idx = ((i as f64) * step).floor() as usize;
+                sampled.push(points[idx.min(points.len() - 1)].clone());
+            }
+            if let Some(last) = points.last() {
+                if sampled.last().map(|p| p.ts) != Some(last.ts) {
+                    if let Some(slot) = sampled.last_mut() {
+                        *slot = last.clone();
+                    }
+                }
+            }
+            points = sampled;
+        }
+        Ok(points)
+    }
+}
+
+/// One historical fleet-wide telemetry aggregate point stored in SQLite.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct FleetHistoryPoint {
+    pub ts: i64,
+    pub nodes_online: usize,
+    pub nodes_total: usize,
+    pub avg_cpu: f32,
+    pub avg_ram: f32,
+    pub max_disk: f32,
+    pub total_critical: usize,
+    pub total_kev: usize,
 }
 
 /// Recursive CTE loose index scan over `idx_endpoint_checks_name_id_desc`.

@@ -139,4 +139,15 @@ CREATE TABLE IF NOT EXISTS fleet_events (
 
 CREATE INDEX IF NOT EXISTS idx_fleet_events_created_at
     ON fleet_events (created_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS fleet_history (
+    ts INTEGER PRIMARY KEY,
+    nodes_online INTEGER NOT NULL,
+    nodes_total INTEGER NOT NULL,
+    avg_cpu REAL NOT NULL,
+    avg_ram REAL NOT NULL,
+    max_disk REAL NOT NULL,
+    total_critical INTEGER NOT NULL,
+    total_kev INTEGER NOT NULL
+);
 "#;
