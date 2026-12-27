@@ -317,7 +317,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
   }
 
   // --- Client-side table sorting (persists across 30s auto-refresh) ---
-  const NUMERIC_SORT_KEYS = new Set(['cpu', 'uptime', 'cve', 'eol', 'checks', 'status']);
+  const NUMERIC_SORT_KEYS = new Set(['cpu', 'ram', 'disk', 'uptime', 'cve', 'eol', 'checks', 'status']);
 
   function getRowSortVal(tr, key) {
     const raw = tr.dataset[key] ?? '';
@@ -686,6 +686,10 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
           ev.preventDefault();
           kbIdx = Math.min(coords.length - 1, kbIdx + 1);
           highlightIdx(kbIdx);
+        } else if (ev.key === 'Escape') {
+          hoverLine.setAttribute('visibility', 'hidden');
+          hoverDot.setAttribute('visibility', 'hidden');
+          setChartTooltip('');
         }
       };
       chartSvg.onfocus = () => highlightIdx(kbIdx);
@@ -844,6 +848,9 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
         ev.preventDefault();
         multiKbIdx = Math.min(uniqueTs.length - 1, multiKbIdx + 1);
         inspectAtTs(uniqueTs[multiKbIdx]);
+      } else if (ev.key === 'Escape') {
+        hoverLine.setAttribute('visibility', 'hidden');
+        setChartTooltip('');
       }
     };
     chartSvg.onfocus = () => {
@@ -1004,7 +1011,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
 
   function setControlsDisabled(disabled) {
     controlBusy = disabled;
-    const btns = document.querySelectorAll('[data-ctrl-action], .row-ctrl-btn');
+    const btns = document.querySelectorAll('[data-ctrl-action], .row-ctrl-btn, .ver-upgrade-btn');
     for (const b of btns) {
       b.disabled = disabled || b.dataset.stateDisabled === '1';
     }
@@ -1458,7 +1465,44 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       ['hmac_secret', 'HMAC-SHA256 secret (optional)', 'password', wh.hmac_secret || '', null, 'Shared signing secret'],
       ['auth_header', 'Authorization header (optional)', 'password', wh.auth_header || '', null, 'Bearer <WEBHOOK_KEY>'],
     ];
+    let whFieldCounter = container.children.length;
     for (const [key, lblText, ftype, val, opts, ph] of defs) {
+      if (ftype === 'password') {
+        const fieldId = `wh-${key}-${whFieldCounter}-${Math.random().toString(36).slice(2, 7)}`;
+        const wrap = document.createElement('div');
+        wrap.className = 'gui-field';
+        const lbl = document.createElement('label');
+        lbl.className = 'gui-label';
+        lbl.htmlFor = fieldId;
+        lbl.textContent = lblText;
+        wrap.appendChild(lbl);
+        const inp = document.createElement('input');
+        inp.id = fieldId;
+        inp.className = 'gui-input';
+        inp.type = 'password';
+        inp.value = val;
+        if (ph) inp.placeholder = ph;
+        inp.dataset.whField = key;
+        const row = document.createElement('div');
+        row.className = 'gui-secret-row';
+        const eye = document.createElement('button');
+        eye.type = 'button';
+        eye.className = 'ctrl-btn';
+        eye.textContent = 'Show';
+        eye.setAttribute('aria-pressed', 'false');
+        eye.setAttribute('aria-label', `Show ${lblText}`);
+        eye.addEventListener('click', () => {
+          const isPwd = inp.type === 'password';
+          inp.type = isPwd ? 'text' : 'password';
+          eye.textContent = isPwd ? 'Hide' : 'Show';
+          eye.setAttribute('aria-pressed', String(isPwd));
+          eye.setAttribute('aria-label', `${isPwd ? 'Hide' : 'Show'} ${lblText}`);
+        });
+        row.append(inp, eye);
+        wrap.appendChild(row);
+        grid.appendChild(wrap);
+        continue;
+      }
       const wrap = document.createElement('label');
       wrap.className = 'gui-field';
       const sp = document.createElement('span');
@@ -1484,27 +1528,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
         inp.value = val;
         if (ph) inp.placeholder = ph;
         inp.dataset.whField = key;
-        if (ftype === 'password') {
-          const row = document.createElement('div');
-          row.className = 'gui-secret-row';
-          const eye = document.createElement('button');
-          eye.type = 'button';
-          eye.className = 'ctrl-btn';
-          eye.textContent = 'Show';
-          eye.setAttribute('aria-pressed', 'false');
-          eye.setAttribute('aria-label', `Show ${lblText}`);
-          eye.addEventListener('click', () => {
-            const isPwd = inp.type === 'password';
-            inp.type = isPwd ? 'text' : 'password';
-            eye.textContent = isPwd ? 'Hide' : 'Show';
-            eye.setAttribute('aria-pressed', String(isPwd));
-            eye.setAttribute('aria-label', `${isPwd ? 'Hide' : 'Show'} ${lblText}`);
-          });
-          row.append(inp, eye);
-          wrap.appendChild(row);
-        } else {
-          wrap.appendChild(inp);
-        }
+        wrap.appendChild(inp);
       }
       grid.appendChild(wrap);
     }
@@ -1529,6 +1553,44 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
 
       for (const f of grp.fields) {
         const curVal = readTomlVal(toml, f.section, f.key) || f.def;
+        if (f.type === 'secret') {
+          const fieldId = `gui-${f.section}-${f.key}`.replace(/[^a-zA-Z0-9_-]/g, '-');
+          const wrap = document.createElement('div');
+          wrap.className = 'gui-field';
+          const lbl = document.createElement('label');
+          lbl.className = 'gui-label';
+          lbl.htmlFor = fieldId;
+          lbl.textContent = f.label;
+          wrap.appendChild(lbl);
+
+          const inp = document.createElement('input');
+          inp.id = fieldId;
+          inp.className = 'gui-input';
+          inp.type = 'password';
+          inp.value = curVal;
+          inp.dataset.section = f.section;
+          inp.dataset.key = f.key;
+          inp.dataset.ftype = f.type;
+          const row = document.createElement('div');
+          row.className = 'gui-secret-row';
+          const eye = document.createElement('button');
+          eye.type = 'button';
+          eye.className = 'ctrl-btn';
+          eye.textContent = 'Show';
+          eye.setAttribute('aria-pressed', 'false');
+          eye.setAttribute('aria-label', `Show ${f.label}`);
+          eye.addEventListener('click', () => {
+            const isPwd = inp.type === 'password';
+            inp.type = isPwd ? 'text' : 'password';
+            eye.textContent = isPwd ? 'Hide' : 'Show';
+            eye.setAttribute('aria-pressed', String(isPwd));
+            eye.setAttribute('aria-label', `${isPwd ? 'Hide' : 'Show'} ${f.label}`);
+          });
+          row.append(inp, eye);
+          wrap.appendChild(row);
+          grid.appendChild(wrap);
+          continue;
+        }
         const wrap = document.createElement('label');
         wrap.className = f.type === 'bool' ? 'gui-field gui-field-check' : 'gui-field';
 
@@ -1565,33 +1627,13 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
           } else {
             const inp = document.createElement('input');
             inp.className = 'gui-input';
-            inp.type = f.type === 'secret' ? 'password' : (f.type === 'number' ? 'number' : 'text');
+            inp.type = f.type === 'number' ? 'number' : 'text';
             if (f.type === 'number') inp.step = 'any';
             inp.value = curVal;
             inp.dataset.section = f.section;
             inp.dataset.key = f.key;
             inp.dataset.ftype = f.type;
-            if (f.type === 'secret') {
-              const row = document.createElement('div');
-              row.className = 'gui-secret-row';
-              const eye = document.createElement('button');
-              eye.type = 'button';
-              eye.className = 'ctrl-btn';
-              eye.textContent = 'Show';
-              eye.setAttribute('aria-pressed', 'false');
-              eye.setAttribute('aria-label', `Show ${f.label}`);
-              eye.addEventListener('click', () => {
-                const isPwd = inp.type === 'password';
-                inp.type = isPwd ? 'text' : 'password';
-                eye.textContent = isPwd ? 'Hide' : 'Show';
-                eye.setAttribute('aria-pressed', String(isPwd));
-                eye.setAttribute('aria-label', `${isPwd ? 'Hide' : 'Show'} ${f.label}`);
-              });
-              row.append(inp, eye);
-              wrap.appendChild(row);
-            } else {
-              wrap.appendChild(inp);
-            }
+            wrap.appendChild(inp);
           }
         }
         grid.appendChild(wrap);
@@ -2141,7 +2183,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     if (!controlMeta) return;
     if (ctrlColHeader) ctrlColHeader.hidden = false;
     if (emptyRow && emptyRow.firstElementChild) {
-      emptyRow.firstElementChild.setAttribute('colspan', '10');
+      emptyRow.firstElementChild.setAttribute('colspan', '12');
     }
     for (const tr of dataRows()) {
       const host = tr.dataset.hostname || '';
@@ -2221,6 +2263,8 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     const host = n.hostname || '-';
     const tagsStr = Array.isArray(n.tags) && n.tags.length > 0 ? n.tags.join(', ') : '-';
     const cpuNum = Number(n.cpu_usage_percent || 0);
+    const ramNum = Number(n.ram_usage_percent || 0);
+    const diskNum = Number(n.disk_max_used_percent || 0);
     const crit = Number(n.critical_cves || 0);
     const high = Number(n.high_cves || 0);
     const kev = Number(n.kev_cves || 0);
@@ -2232,6 +2276,8 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     tr.dataset.hostname = host;
     tr.dataset.tags = tagsStr;
     tr.dataset.cpu = String(cpuNum);
+    tr.dataset.ram = String(ramNum);
+    tr.dataset.disk = String(diskNum);
     tr.dataset.uptime = String(Number(n.uptime_secs || 0));
     tr.dataset.cve = String(kev * 1000000 + crit * 1000 + high);
     tr.dataset.eol = String(eol);
@@ -2270,20 +2316,20 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     tdTags.textContent = tagsStr;
     tr.appendChild(tdTags);
 
-    const tdMetrics = document.createElement('td');
-    const cpu = cpuNum.toFixed(1);
-    const ram = n.ram_pair || `${Number(n.ram_usage_percent || 0).toFixed(1)}%`;
-    const disk = Number(n.disk_max_used_percent || 0).toFixed(1);
-    const mGrid = document.createElement('span');
-    mGrid.className = 'metrics-grid';
-    const sCpu = document.createElement('span'); sCpu.className = 'm-cpu'; sCpu.textContent = `${cpu}%`;
-    const sep1 = document.createElement('span'); sep1.className = 'm-sep'; sep1.textContent = '·'; sep1.setAttribute('aria-hidden', 'true');
-    const sRam = document.createElement('span'); sRam.className = 'm-ram'; sRam.textContent = ram;
-    const sep2 = document.createElement('span'); sep2.className = 'm-sep'; sep2.textContent = '·'; sep2.setAttribute('aria-hidden', 'true');
-    const sDisk = document.createElement('span'); sDisk.className = 'm-disk'; sDisk.textContent = `${disk}%`;
-    mGrid.append(sCpu, sep1, sRam, sep2, sDisk);
-    tdMetrics.appendChild(mGrid);
-    tr.appendChild(tdMetrics);
+    const tdCpu = document.createElement('td');
+    tdCpu.className = 'num-col';
+    tdCpu.textContent = `${cpuNum.toFixed(1)}%`;
+    tr.appendChild(tdCpu);
+
+    const tdRam = document.createElement('td');
+    tdRam.className = 'num-col';
+    tdRam.textContent = n.ram_pair || `${ramNum.toFixed(1)}%`;
+    tr.appendChild(tdRam);
+
+    const tdDisk = document.createElement('td');
+    tdDisk.className = 'num-col';
+    tdDisk.textContent = `${diskNum.toFixed(1)}%`;
+    tr.appendChild(tdDisk);
 
     const tdUptime = document.createElement('td');
     tdUptime.className = 'muted-cell';
@@ -2968,21 +3014,28 @@ pub(super) const NODE_REPORT_SCRIPT: &str = r#"
         chartTooltip.style.opacity = '1';
       }
     }
+    function clearInspect() {
+      hoverLine.style.display = 'none';
+      dot.setAttribute('cx', coords[coords.length - 1][0].toFixed(1));
+      dot.setAttribute('cy', coords[coords.length - 1][1].toFixed(1));
+      if (chartTooltip) {
+        chartTooltip.textContent = '';
+        chartTooltip.style.opacity = '0';
+      }
+    }
     chartSvg.onmousemove = (ev) => {
       const rect = chartSvg.getBoundingClientRect();
       if (!rect.width) return;
       const frac = Math.max(0, Math.min(1, ((ev.clientX - rect.left) / rect.width * W - padL) / pw));
       inspectAt(Math.round(frac * (nodePoints.length - 1)));
     };
-    chartSvg.onmouseleave = () => {
-      hoverLine.style.display = 'none';
-      dot.setAttribute('cx', coords[coords.length - 1][0].toFixed(1));
-      dot.setAttribute('cy', coords[coords.length - 1][1].toFixed(1));
-      if (chartTooltip) chartTooltip.style.opacity = '0';
-    };
+    chartSvg.onmouseleave = clearInspect;
+    chartSvg.onfocus = () => inspectAt(focusedIdx);
+    chartSvg.onblur = clearInspect;
     chartSvg.onkeydown = (ev) => {
       if (ev.key === 'ArrowLeft') { ev.preventDefault(); inspectAt(focusedIdx - 1); }
       else if (ev.key === 'ArrowRight') { ev.preventDefault(); inspectAt(focusedIdx + 1); }
+      else if (ev.key === 'Escape') { clearInspect(); }
     };
   }
 
@@ -2990,12 +3043,17 @@ pub(super) const NODE_REPORT_SCRIPT: &str = r#"
     if (!nodeHost || !chartSvg) return;
     try {
       const resp = await fetch(`/api/v1/history?hours=${curHours}&hosts=${encodeURIComponent(nodeHost)}`, { cache: 'no-store' });
-      if (!resp.ok) return;
+      if (!resp.ok) {
+        if (chartSub) chartSub.textContent = `History unavailable (HTTP ${resp.status})`;
+        return;
+      }
       const data = await resp.json();
       const series = (data && data.series && data.series[nodeHost]) ? data.series[nodeHost] : [];
       nodePoints = Array.isArray(series) ? series : [];
       renderNodeChart();
-    } catch (_e) {}
+    } catch (_e) {
+      if (chartSub) chartSub.textContent = 'History unavailable';
+    }
   }
 
   for (const btn of chartMetricBtns) {
@@ -3214,10 +3272,19 @@ h1 {{ margin: 0; font-size: 1.18rem; font-weight: 700; letter-spacing: -0.015em;
 .chart-sub {{ font-size: 0.76rem; color: var(--muted); }}
 .chart-controls {{ display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem; }}
 .seg-group {{ display: inline-flex; border: 1px solid var(--control-border); border-radius: 7px; background: var(--bg); }}
-.seg-btn {{ border: none; border-inline-end: 1px solid var(--control-border); background: transparent; color: var(--muted); padding: 0.22rem 0.52rem; font-size: 0.74rem; font-weight: 600; cursor: pointer; }}
+.seg-btn {{ border: none; border-inline-end: 1px solid var(--control-border); background: transparent; color: var(--muted); padding: 0.24rem 0.54rem; min-block-size: 24px; font-size: 0.74rem; font-weight: 600; cursor: pointer; white-space: nowrap; }}
 .seg-btn:first-child {{ border-start-start-radius: 6px; border-end-start-radius: 6px; }}
 .seg-btn:last-child {{ border-inline-end: none; border-start-end-radius: 6px; border-end-end-radius: 6px; }}
 .seg-btn[aria-pressed="true"] {{ background: var(--accent-solid-bg); color: var(--accent-solid-fg); box-shadow: inset 0 -2px 0 var(--accent); }}
+@media (max-width: 640px) {{
+  .alerts-panel {{ position: fixed; inset-block-start: 4.1rem; inset-inline: 0.75rem; inline-size: auto; max-inline-size: calc(100vw - 1.5rem); max-block-size: 72vh; }}
+  .chart-head {{ flex-direction: column; align-items: stretch; gap: 0.45rem; }}
+  .chart-controls {{ flex-direction: column; align-items: stretch; gap: 0.4rem; }}
+  .chart-select {{ inline-size: 100%; min-block-size: 32px; }}
+  .seg-group {{ display: flex; inline-size: 100%; overflow-x: auto; scrollbar-width: none; }}
+  .seg-group::-webkit-scrollbar {{ display: none; }}
+  .seg-btn {{ flex: 1 0 auto; text-align: center; min-block-size: 28px; }}
+}}
 .chart-svg-wrap {{ position: relative; inline-size: 100%; }}
 #fleet-history-svg {{ display: block; inline-size: 100%; block-size: 112px; color: var(--text); border-radius: 6px; }}
 .chart-select {{ padding: 0.22rem 0.5rem; border: 1px solid var(--control-border); border-radius: 7px; background: var(--bg); color: var(--text); font-size: 0.75rem; font-weight: 600; cursor: pointer; }}
@@ -3257,15 +3324,14 @@ tbody tr:hover {{ background: var(--surface-alt); }}
 .cve-slot {{ display: inline-flex; align-items: center; }}
 .cve-zero {{ color: var(--muted); }}
 input[type="checkbox"] {{ appearance: none; -webkit-appearance: none; inline-size: 16px; block-size: 16px; flex-shrink: 0; border: 1.5px solid var(--control-border); border-radius: 4.5px; background: var(--surface); display: inline-grid; place-content: center; cursor: pointer; margin: 0; transition: background-color 0.12s ease, border-color 0.12s ease; }}
-input[type="checkbox"]::after {{ content: ""; inline-size: 4px; block-size: 8px; border: solid #ffffff; border-width: 0 2px 2px 0; transform: rotate(45deg) scale(0); margin-block-end: 1.5px; transition: transform 0.12s ease; }}
+input[type="checkbox"]::after {{ content: ""; inline-size: 4px; block-size: 8px; border: solid light-dark(#ffffff, #090c12); border-width: 0 2px 2px 0; transform: rotate(45deg) scale(0); margin-block-end: 1.5px; transition: transform 0.12s ease; }}
 input[type="checkbox"]:hover {{ border-color: var(--text); }}
 input[type="checkbox"]:checked {{ background: var(--accent); border-color: var(--accent); }}
 input[type="checkbox"]:checked::after {{ transform: rotate(45deg) scale(1); }}
-.metrics-grid {{ display: inline-grid; grid-template-columns: 4.8ch 0.7ch 14.5ch 0.7ch 4.8ch; align-items: baseline; font-variant-numeric: tabular-nums; white-space: nowrap; }}
-.metrics-grid .m-cpu, .metrics-grid .m-ram, .metrics-grid .m-disk {{ text-align: right; }}
-.metrics-grid .m-sep {{ text-align: center; color: var(--muted); opacity: 0.65; }}
+th.num-col, td.num-col {{ text-align: right; font-variant-numeric: tabular-nums; }}
+th.num-col .sort-btn {{ justify-content: flex-end; }}
 .ver-wrap {{ display: inline-flex; align-items: center; gap: 0.28rem; }}
-.ver-upgrade-btn {{ inline-size: 20px; block-size: 20px; padding: 0; border: 1px solid var(--ok-bd); border-radius: 5px; background: var(--ok-bg); color: var(--ok-fg); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }}
+.ver-upgrade-btn {{ inline-size: 24px; block-size: 24px; padding: 0; border: 1px solid var(--ok-bd); border-radius: 5px; background: var(--ok-bg); color: var(--ok-fg); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }}
 .ver-upgrade-btn:hover:not(:disabled) {{ filter: brightness(1.08); }}
 .ver-upgrade-btn:disabled {{ opacity: 0.35; cursor: not-allowed; }}
 .export-hosts-list {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.45rem; max-block-size: 290px; overflow-y: auto; padding: 0.65rem; border: 1px solid var(--border); border-radius: 9px; background: var(--bg); }}
@@ -3319,8 +3385,8 @@ dialog.settings-modal::backdrop {{ background: rgba(0, 0, 0, 0.55); }}
 .sr-only {{ position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }}
 .skip-link {{ position: absolute; inset-block-start: -100px; inset-inline-start: 1rem; z-index: 100; padding: 0.45rem 0.8rem; border-radius: 7px; background: #0f172a; color: #ffffff; font-weight: 700; text-decoration: none; }}
 .skip-link:focus-visible {{ inset-block-start: 0.6rem; }}
-a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {{ outline: 1.5px solid var(--control-border); outline-offset: 1px; }}
-#main-content:focus, .table-wrapper:focus, pre:focus, svg:focus, dialog:focus {{ outline: none; }}
+a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, .table-wrapper:focus-visible, pre:focus-visible, svg:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
+#main-content:focus, .table-wrapper:focus:not(:focus-visible), pre:focus:not(:focus-visible), svg:focus:not(:focus-visible), dialog:focus {{ outline: none; }}
 @media (prefers-reduced-motion: reduce) {{ .spinner {{ animation: none; }} * {{ transition: none !important; }} }}
 </style>
 </head>
@@ -3433,7 +3499,7 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
   </div>
   <div id="fleet-chart-wrap" class="chart-svg-wrap">
     <svg id="fleet-history-svg" tabindex="0" viewBox="0 0 1000 112" preserveAspectRatio="none" role="img" aria-label="Historical fleet telemetry chart (use Left and Right arrow keys to inspect samples)"></svg>
-    <div id="chart-tooltip" class="chart-tooltip" aria-live="off"></div>
+    <div id="chart-tooltip" class="chart-tooltip" aria-live="polite"></div>
     <div id="chart-legend" class="chart-legend" hidden></div>
   </div>
 </section>
@@ -3454,7 +3520,7 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 <div id="fleet-table-region" tabindex="0" aria-label="Fleet servers table" class="table-wrapper">
 <table id="fleet-table">
 <caption class="sr-only">Monitored fleet servers with status, metrics, CVEs, EOL issues, and controls</caption>
-<thead><tr><th scope="col" class="status-col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="status" title="Sort by status">St<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="ascending"><button type="button" class="sort-btn" data-sort-key="hostname">Hostname<span class="sort-ind" aria-hidden="true">↑</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="tags">Tags<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="cpu">CPU · RAM · Disk<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="uptime">Uptime<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="cve">CRIT / HIGH / KEV<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="eol">EOL<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="checks">DB/EP<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="version">Ver<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th id="ctrl-col-header" scope="col" class="ctrl-col" hidden>Actions</th></tr></thead>
+<thead><tr><th scope="col" class="status-col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="status" title="Sort by status">St<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="ascending"><button type="button" class="sort-btn" data-sort-key="hostname">Hostname<span class="sort-ind" aria-hidden="true">↑</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="tags">Tags<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" class="num-col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="cpu">CPU<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" class="num-col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="ram">RAM<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" class="num-col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="disk">Disk<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="uptime">Uptime<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="cve">CRIT / HIGH / KEV<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="eol">EOL<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="checks">DB/EP<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="version">Ver<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th id="ctrl-col-header" scope="col" class="ctrl-col" hidden>Actions</th></tr></thead>
 <tbody>
 "##,
         favicon = SHIELD_FAVICON_DATA_URI,
@@ -3539,10 +3605,11 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
         let status_num = if stale { 0 } else { 1 };
         let _ = writeln!(
             html,
-            "<tr data-status=\"{status_num}\" data-hostname=\"{host_attr}\" data-tags=\"{tags_attr}\" data-cpu=\"{cpu:.2}\" data-uptime=\"{uptime_secs}\" data-cve=\"{cve_score}\" data-eol=\"{eol}\" data-checks=\"{checks_score}\" data-version=\"{ver_attr}\"><td class=\"status-col\"><span class=\"status-dot-only {st_cls}\" title=\"{st_lbl}\" aria-label=\"{st_lbl}\" role=\"img\"></span></td><td class=\"host-cell\"><div class=\"host-cell-inner\"><a class=\"host-link\" href=\"/report/node/{host_href}\"><code>{host}</code></a></div></td><td class=\"muted-cell\">{tags}</td><td><span class=\"metrics-grid\"><span class=\"m-cpu\">{cpu:.1}%</span><span class=\"m-sep\" aria-hidden=\"true\">&middot;</span><span class=\"m-ram\">{ram}</span><span class=\"m-sep\" aria-hidden=\"true\">&middot;</span><span class=\"m-disk\">{disk:.1}%</span></span></td><td class=\"muted-cell\">{uptime}</td>{cve_cell}{eol_cell}{checks_cell}<td class=\"muted-cell ver-cell\"><code>{ver}</code></td><td class=\"ctrl-col\" hidden></td></tr>",
+            "<tr data-status=\"{status_num}\" data-hostname=\"{host_attr}\" data-tags=\"{tags_attr}\" data-cpu=\"{cpu:.2}\" data-ram=\"{ram_pct:.2}\" data-disk=\"{disk:.2}\" data-uptime=\"{uptime_secs}\" data-cve=\"{cve_score}\" data-eol=\"{eol}\" data-checks=\"{checks_score}\" data-version=\"{ver_attr}\"><td class=\"status-col\"><span class=\"status-dot-only {st_cls}\" title=\"{st_lbl}\" aria-label=\"{st_lbl}\" role=\"img\"></span></td><td class=\"host-cell\"><div class=\"host-cell-inner\"><a class=\"host-link\" href=\"/report/node/{host_href}\"><code>{host}</code></a></div></td><td class=\"muted-cell\">{tags}</td><td class=\"num-col\">{cpu:.1}%</td><td class=\"num-col\">{ram}</td><td class=\"num-col\">{disk:.1}%</td><td class=\"muted-cell\">{uptime}</td>{cve_cell}{eol_cell}{checks_cell}<td class=\"muted-cell ver-cell\"><code>{ver}</code></td><td class=\"ctrl-col\" hidden></td></tr>",
             status_num = status_num,
             host_attr = escaped_host,
             tags_attr = escape_html(&tags),
+            ram_pct = n.ram_usage_percent(),
             uptime_secs = n.uptime_secs,
             cve_score = cve_score,
             eol = n.eol_issues,
@@ -3565,7 +3632,7 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
     }
 
     html.push_str(
-        r##"<tr id="fleet-empty-row" hidden><td colspan="9" class="empty-cell">No servers match the active filter.</td></tr>
+        r##"<tr id="fleet-empty-row" hidden><td colspan="11" class="empty-cell">No servers match the active filter.</td></tr>
 </tbody></table></div></section></main></div>
 <dialog id="export-dialog" class="settings-modal" aria-labelledby="export-title">
   <div class="modal-head">
@@ -3584,7 +3651,7 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
       </select>
     </label>
     <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;">
-      <span id="export-selected-count" class="gui-label">All servers selected</span>
+      <span id="export-selected-count" class="gui-label" role="status" aria-live="polite">All servers selected</span>
       <div class="modal-actions">
         <button id="export-select-all" type="button" class="ctrl-btn">Select all</button>
         <button id="export-clear-all" type="button" class="ctrl-btn">Clear</button>
@@ -3794,10 +3861,17 @@ tbody tr:hover {{ background: var(--surface-alt); }}
 .chart-sub {{ font-size: 0.76rem; color: var(--muted); font-variant-numeric: tabular-nums; }}
 .chart-controls {{ display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; }}
 .seg-group {{ display: inline-flex; border-radius: 7px; }}
-.seg-btn {{ padding: 0.22rem 0.52rem; border: 1px solid var(--control-border); margin-inline-start: -1px; background: var(--surface); color: var(--muted); font-size: 0.74rem; font-weight: 600; cursor: pointer; }}
+.seg-btn {{ padding: 0.24rem 0.54rem; min-block-size: 24px; border: 1px solid var(--control-border); margin-inline-start: -1px; background: var(--surface); color: var(--muted); font-size: 0.74rem; font-weight: 600; cursor: pointer; white-space: nowrap; }}
 .seg-btn:first-child {{ margin-inline-start: 0; border-start-start-radius: 7px; border-end-start-radius: 7px; }}
 .seg-btn:last-child {{ border-start-end-radius: 7px; border-end-end-radius: 7px; }}
 .seg-btn[aria-pressed="true"] {{ background: var(--accent-solid-bg); color: var(--accent-solid-fg); border-color: var(--accent); box-shadow: inset 0 -2px 0 var(--accent); z-index: 1; position: relative; }}
+@media (max-width: 640px) {{
+  .chart-head {{ flex-direction: column; align-items: stretch; gap: 0.45rem; }}
+  .chart-controls {{ flex-direction: column; align-items: stretch; gap: 0.4rem; }}
+  .seg-group {{ display: flex; inline-size: 100%; overflow-x: auto; scrollbar-width: none; }}
+  .seg-group::-webkit-scrollbar {{ display: none; }}
+  .seg-btn {{ flex: 1 0 auto; text-align: center; min-block-size: 28px; }}
+}}
 .chart-svg-wrap {{ position: relative; inline-size: 100%; }}
 #node-history-svg {{ display: block; inline-size: 100%; block-size: 112px; }}
 .chart-grid {{ stroke: var(--border); stroke-width: 1; stroke-dasharray: 2 3; }}
@@ -3810,8 +3884,8 @@ tbody tr:hover {{ background: var(--surface-alt); }}
 .sr-only {{ position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }}
 .skip-link {{ position: absolute; inset-block-start: -100px; inset-inline-start: 1rem; z-index: 100; padding: 0.45rem 0.8rem; border-radius: 7px; background: #0f172a; color: #ffffff; font-weight: 700; text-decoration: none; }}
 .skip-link:focus-visible {{ inset-block-start: 0.6rem; }}
-a:focus-visible, button:focus-visible, input:focus-visible {{ outline: 1.5px solid var(--control-border); outline-offset: 1px; }}
-#main-content:focus, .table-wrapper:focus, svg:focus {{ outline: none; }}
+a:focus-visible, button:focus-visible, input:focus-visible, .table-wrapper:focus-visible, svg:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
+#main-content:focus, .table-wrapper:focus:not(:focus-visible), svg:focus:not(:focus-visible) {{ outline: none; }}
 </style>
 </head>
 <body data-hostname="{host}">
@@ -3870,7 +3944,7 @@ a:focus-visible, button:focus-visible, input:focus-visible {{ outline: 1.5px sol
   </div>
   <div class="chart-svg-wrap">
     <svg id="node-history-svg" tabindex="0" viewBox="0 0 1000 112" preserveAspectRatio="none" role="img" aria-label="Historical telemetry chart for {host}"></svg>
-    <div id="node-chart-tooltip" class="chart-tooltip" aria-live="off"></div>
+    <div id="node-chart-tooltip" class="chart-tooltip" aria-live="polite"></div>
   </div>
 </section>
 <div class="kpi-grid">
@@ -4229,10 +4303,16 @@ tbody tr:last-child td {{ border-bottom: none; }}
 .node-link {{ color: var(--accent); text-decoration: none; font-weight: 600; }}
 .node-link:hover {{ text-decoration: underline; }}
 .nowrap {{ white-space: nowrap; }}
-@media print {{ .node-section {{ break-inside: avoid; }} .theme-icon-btn {{ display: none; }} }}
+.sr-only {{ position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }}
+.skip-link {{ position: absolute; inset-block-start: -100px; inset-inline-start: 1rem; z-index: 100; padding: 0.45rem 0.8rem; border-radius: 7px; background: #0f172a; color: #ffffff; font-weight: 700; text-decoration: none; }}
+.skip-link:focus-visible {{ inset-block-start: 0.6rem; }}
+a:focus-visible, button:focus-visible, .table-wrapper:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
+#main-content:focus, .table-wrapper:focus:not(:focus-visible) {{ outline: none; }}
+@media print {{ .node-section {{ break-inside: avoid; }} .theme-icon-btn, .skip-link {{ display: none; }} }}
 </style>
 </head>
 <body>
+<a class="skip-link" href="#main-content">Skip to main content</a>
 <div class="container">
 <header>
   <div class="brand-row">
@@ -4244,7 +4324,7 @@ tbody tr:last-child td {{ border-bottom: none; }}
   </div>
   <button id="theme-toggle-btn" class="theme-icon-btn" type="button" aria-label="Toggle color theme" title="Toggle color theme"></button>
 </header>
-<main>
+<main id="main-content" tabindex="-1">
 <div class="kpi-grid">
   <div class="card"><div class="kpi-label">Exported Nodes</div><div class="kpi-value">{online} / {total}</div></div>
   <div class="card"><div class="kpi-label">Critical CVEs</div><div class="kpi-value">{total_critical}</div></div>
@@ -4253,9 +4333,10 @@ tbody tr:last-child td {{ border-bottom: none; }}
   <div class="card"><div class="kpi-label">EOL / Outdated</div><div class="kpi-value">{total_eol}</div></div>
 </div>
 <h2>Fleet Summary</h2>
-<div class="table-wrapper">
+<div class="table-wrapper" tabindex="0" role="region" aria-label="Fleet summary table">
 <table>
-<thead><tr><th>Status</th><th>Hostname</th><th>Tags</th><th>CPU</th><th>RAM</th><th>Disk</th><th>Uptime</th><th>CRIT / HIGH / KEV</th><th>EOL</th><th>DB / EP Failed</th><th>Version</th></tr></thead>
+<caption class="sr-only">Fleet summary of exported servers</caption>
+<thead><tr><th scope="col">Status</th><th scope="col">Hostname</th><th scope="col">Tags</th><th scope="col">CPU</th><th scope="col">RAM</th><th scope="col">Disk</th><th scope="col">Uptime</th><th scope="col">CRIT / HIGH / KEV</th><th scope="col">EOL</th><th scope="col">DB / EP Failed</th><th scope="col">Version</th></tr></thead>
 <tbody>
 "##,
         color_scheme = color_scheme,
@@ -4334,8 +4415,10 @@ tbody tr:last-child td {{ border-bottom: none; }}
         if n.top_cves.is_empty() {
             html.push_str("<p class=\"meta\">No CVE findings reported.</p>");
         } else {
-            html.push_str(
-                "<div class=\"table-wrapper\"><table><thead><tr><th>Severity</th><th>Advisory / CVE</th><th>Package</th><th>Version</th><th>Ecosystem</th><th>Summary</th></tr></thead><tbody>",
+            let _ = write!(
+                html,
+                "<div class=\"table-wrapper\" tabindex=\"0\" role=\"region\" aria-label=\"Security findings for {host}\"><table><caption class=\"sr-only\">Security findings and CVEs for {host}</caption><thead><tr><th scope=\"col\">Severity</th><th scope=\"col\">Advisory / CVE</th><th scope=\"col\">Package</th><th scope=\"col\">Version</th><th scope=\"col\">Ecosystem</th><th scope=\"col\">Summary</th></tr></thead><tbody>",
+                host = escape_html(&n.hostname),
             );
             for f in &n.top_cves {
                 let sev_upper = f.severity.to_ascii_uppercase();
@@ -4368,9 +4451,10 @@ tbody tr:last-child td {{ border-bottom: none; }}
         if !n.eol_findings.is_empty() {
             let _ = write!(
                 html,
-                "<h3>OS &amp; Runtime Lifecycle ({})</h3>\
-                 <div class=\"table-wrapper\"><table><thead><tr><th>Status</th><th>Product</th><th>Installed</th><th>Latest in Cycle</th><th>Latest Overall</th><th>EOL Date</th><th>Summary</th></tr></thead><tbody>",
-                n.eol_findings.len()
+                "<h3>OS &amp; Runtime Lifecycle ({count})</h3>\
+                 <div class=\"table-wrapper\" tabindex=\"0\" role=\"region\" aria-label=\"OS and runtime lifecycle for {host}\"><table><caption class=\"sr-only\">OS and runtime lifecycle for {host}</caption><thead><tr><th scope=\"col\">Status</th><th scope=\"col\">Product</th><th scope=\"col\">Installed</th><th scope=\"col\">Latest in Cycle</th><th scope=\"col\">Latest Overall</th><th scope=\"col\">EOL Date</th><th scope=\"col\">Summary</th></tr></thead><tbody>",
+                count = n.eol_findings.len(),
+                host = escape_html(&n.hostname),
             );
             for eol in &n.eol_findings {
                 let st_cls = match eol.status {
@@ -4396,8 +4480,10 @@ tbody tr:last-child td {{ border-bottom: none; }}
         }
 
         if !n.databases.is_empty() {
-            html.push_str(
-                "<h3>Databases</h3><div class=\"table-wrapper\"><table><thead><tr><th>Status</th><th>Name</th><th>Engine / Version</th><th>Latency</th><th>Details</th></tr></thead><tbody>",
+            let _ = write!(
+                html,
+                "<h3>Databases</h3><div class=\"table-wrapper\" tabindex=\"0\" role=\"region\" aria-label=\"Databases for {host}\"><table><caption class=\"sr-only\">Database checks for {host}</caption><thead><tr><th scope=\"col\">Status</th><th scope=\"col\">Name</th><th scope=\"col\">Engine / Version</th><th scope=\"col\">Latency</th><th scope=\"col\">Details</th></tr></thead><tbody>",
+                host = escape_html(&n.hostname),
             );
             for db in &n.databases {
                 let (cls, lbl) = if db.healthy {
@@ -4419,8 +4505,10 @@ tbody tr:last-child td {{ border-bottom: none; }}
         }
 
         if !n.endpoints.is_empty() {
-            html.push_str(
-                "<h3>Endpoints</h3><div class=\"table-wrapper\"><table><thead><tr><th>Status</th><th>Name</th><th>URL</th><th>HTTP</th><th>Latency</th><th>Details</th></tr></thead><tbody>",
+            let _ = write!(
+                html,
+                "<h3>Endpoints</h3><div class=\"table-wrapper\" tabindex=\"0\" role=\"region\" aria-label=\"Endpoints for {host}\"><table><caption class=\"sr-only\">Endpoint checks for {host}</caption><thead><tr><th scope=\"col\">Status</th><th scope=\"col\">Name</th><th scope=\"col\">URL</th><th scope=\"col\">HTTP</th><th scope=\"col\">Latency</th><th scope=\"col\">Details</th></tr></thead><tbody>",
+                host = escape_html(&n.hostname),
             );
             for ep in &n.endpoints {
                 let (cls, lbl) = if ep.healthy {

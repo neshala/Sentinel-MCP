@@ -173,29 +173,31 @@ Sentinel-Monitor supports both **`stdio`** (local AI clients) and **`Streamable 
 
 ## Usage & CLI Commands
 
+By default, `sentinel-monitor` automatically loads `~/.config/sentinel-monitor/config.toml` (falling back to `./config.toml`, or built-in defaults if neither exists). Pass `--config <path>` only when pointing to a custom config file (such as `hub.toml`).
+
 ```bash
 # Validate configuration
-sentinel-monitor --config config.toml check-config
+sentinel-monitor check-config
 
-# One-shot non-root status (human-readable or JSON)
-sentinel-monitor --config config.toml status
-sentinel-monitor --config config.toml status --json
+# One-shot non-root status (shows active config path; human-readable or JSON)
+sentinel-monitor status
+sentinel-monitor status --json
 
 # One-shot non-root CVE, DNF advisory, and EOL scan
-sentinel-monitor --config config.toml scan
+sentinel-monitor scan
 
 # Generate a standalone HTML or JSON report
-sentinel-monitor --config config.toml report --output report.html
-sentinel-monitor --config config.toml report --refresh-scan --format json
+sentinel-monitor report --output report.html
+sentinel-monitor report --refresh-scan --format json
 
 # Open the interactive terminal dashboard (aliases: ui, dashboard)
-sentinel-monitor --config config.toml tui
+sentinel-monitor tui
 
 # Run the full background monitoring daemon + MCP HTTP server + GET /report
 sentinel-monitor run
 
 # Run a central Fleet Hub aggregating multiple servers (/api/v1/ingest, /api/v1/nodes, /report, /mcp)
-sentinel-monitor hub
+sentinel-monitor --config ~/.config/sentinel-monitor/hub.toml hub
 
 # Run the read-only MCP server over stdio directly
 sentinel-monitor mcp

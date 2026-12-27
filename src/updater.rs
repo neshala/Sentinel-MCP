@@ -123,8 +123,15 @@ fn build_updater_client() -> Result<Client, reqwest::Error> {
 
 /// Lightweight non-blocking check against GitHub Releases API returning `Some("vX.Y.Z")`
 /// only when a strictly newer release is available than `CARGO_PKG_VERSION`.
-/// Silently returns `None` on offline hosts, rate limits, or timeouts.
+/// Silently returns `None` on offline hosts, rate limits, timeouts, or when
+/// `SENTINEL_NO_UPDATE_CHECK=1` is set.
 pub async fn check_latest_version(timeout: Duration) -> Option<String> {
+    if matches!(
+        std::env::var("SENTINEL_NO_UPDATE_CHECK").as_deref(),
+        Ok("1" | "true" | "yes")
+    ) {
+        return None;
+    }
     let client = Client::builder()
         .user_agent(concat!("sentinel-monitor/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none())
@@ -140,7 +147,10 @@ pub async fn check_latest_version(timeout: Duration) -> Option<String> {
     if !resp.status().is_success() {
         return None;
     }
-    let rel: GithubRelease = resp.json().await.ok()?;
+    let body = crate::security::read_bounded_bytes(resp, 128 * 1024)
+        .await
+        .ok()?;
+    let rel: GithubRelease = serde_json::from_slice(&body).ok()?;
     let tag = rel.tag_name.trim();
     if is_newer_version(env!("CARGO_PKG_VERSION"), tag) {
         Some(tag.to_string())
@@ -237,9 +247,8 @@ async fn check_and_apply_update(
             resp.status().as_u16()
         ));
     }
-    let rel: GithubRelease = resp
-        .json()
-        .await
+    let rel_bytes = crate::security::read_bounded_bytes(resp, 128 * 1024).await?;
+    let rel: GithubRelease = serde_json::from_slice(&rel_bytes)
         .map_err(|e| format!("failed to parse release JSON: {e}"))?;
 
     let current = env!("CARGO_PKG_VERSION");

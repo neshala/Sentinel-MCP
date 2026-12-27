@@ -71,6 +71,25 @@ echo "Installing Sentinel-Monitor ${VERSION} (${TARGET}) without root..."
 curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
 curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
 
+# Verify detached Ed25519 signature over SHA256SUMS.txt against the pinned release signing key
+# when openssl + python3 are available (releases >= v0.6.6 ship SHA256SUMS.txt.sig).
+RELEASE_PUBKEY_DER_B64="MCowBQYDK2VwAyEAZNIDp4NtLENSokcVBiJbpLDCtJiazVJVAG/6+v4cpQc="
+if [ "${SENTINEL_ALLOW_UNVERIFIED:-0}" != "1" ] && command -v openssl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+    if curl -fsSL "${BASE_URL}/SHA256SUMS.txt.sig" -o "${TMP_DIR}/SHA256SUMS.txt.sig" 2>/dev/null; then
+        echo "Verifying Ed25519 release signature..."
+        printf '-----BEGIN PUBLIC KEY-----\n%s\n-----END PUBLIC KEY-----\n' "$RELEASE_PUBKEY_DER_B64" > "${TMP_DIR}/release.pub.pem"
+        python3 -c 'import sys; open(sys.argv[2], "wb").write(bytes.fromhex(open(sys.argv[1]).read().strip()))' \
+            "${TMP_DIR}/SHA256SUMS.txt.sig" "${TMP_DIR}/SHA256SUMS.txt.sig.bin"
+        if openssl pkeyutl -verify -pubin -inkey "${TMP_DIR}/release.pub.pem" -rawin \
+            -in "${TMP_DIR}/SHA256SUMS.txt" -sigfile "${TMP_DIR}/SHA256SUMS.txt.sig.bin" >/dev/null 2>&1; then
+            echo "SHA256SUMS.txt Ed25519 signature: OK"
+        else
+            echo "Error: Ed25519 signature verification FAILED for SHA256SUMS.txt!" >&2
+            exit 1
+        fi
+    fi
+fi
+
 echo "Verifying SHA-256 checksum..."
 (
     cd "$TMP_DIR"

@@ -35,20 +35,30 @@ async fn main() -> Result<()> {
     if !matches!(cli.command, Command::Tui { .. }) {
         init_tracing();
     }
+    let explicit_config = cli.config.is_some();
     let config_path = cli.resolve_config_path();
 
     match cli.command {
         Command::CheckConfig => cmd_check_config(&config_path),
-        Command::Status { json } => cmd_status(&config_path, json).await,
+        Command::Status { json } => cmd_status(&config_path, explicit_config, json).await,
         Command::Run => cmd_run(&config_path).await,
-        Command::Mcp => cmd_mcp_stdio(&config_path).await,
-        Command::Scan { json } => cmd_scan(&config_path, json).await,
+        Command::Mcp => cmd_mcp_stdio(&config_path, explicit_config).await,
+        Command::Scan { json } => cmd_scan(&config_path, explicit_config, json).await,
         Command::Report {
             output,
             format,
             refresh_scan,
-        } => cmd_report(&config_path, output.as_deref(), &format, refresh_scan).await,
-        Command::Tui { refresh_secs } => cmd_tui(&config_path, refresh_secs).await,
+        } => {
+            cmd_report(
+                &config_path,
+                explicit_config,
+                output.as_deref(),
+                &format,
+                refresh_scan,
+            )
+            .await
+        }
+        Command::Tui { refresh_secs } => cmd_tui(&config_path, explicit_config, refresh_secs).await,
         Command::Hub => cmd_hub(&config_path).await,
     }
 }
@@ -63,10 +73,12 @@ fn init_tracing() {
         .init();
 }
 
-fn load_config_or_default(path: &Path) -> Result<Config> {
+fn load_config_or_default(path: &Path, explicit: bool) -> Result<Config> {
     if path.exists() {
         Config::from_file(path)
             .with_context(|| format!("failed to load config '{}'", path.display()))
+    } else if explicit {
+        anyhow::bail!("explicit --config file not found: '{}'", path.display());
     } else {
         warn!(
             path = %path.display(),
@@ -126,8 +138,9 @@ struct StatusReport {
     databases: Vec<DatabaseCheckResult>,
 }
 
-async fn cmd_status(path: &Path, json: bool) -> Result<()> {
-    let cfg = load_config_or_default(path)?;
+async fn cmd_status(path: &Path, explicit: bool, json: bool) -> Result<()> {
+    let loaded_from_file = path.exists();
+    let cfg = load_config_or_default(path, explicit)?;
     let mut collector = Collector::new(cfg).context("failed to initialize collector")?;
     let (snapshot, endpoints, databases) = collector.collect_once().await;
 
@@ -141,12 +154,18 @@ async fn cmd_status(path: &Path, json: bool) -> Result<()> {
         return Ok(());
     }
 
+    let cfg_state = if loaded_from_file {
+        "loaded"
+    } else {
+        "built-in defaults (file not found)"
+    };
+    println!("Config: {} ({})", path.display(), cfg_state);
     print_human_status(&snapshot, &endpoints, &databases);
     if let Some(latest) =
         sentinel_monitor::updater::check_latest_version(Duration::from_millis(1500)).await
     {
         println!(
-            "\nUpdate available: {latest} (current: v{}) - run 'my-fleet upgrade' or re-run scripts/install.sh",
+            "\nUpdate available: {latest} (current: v{}) - run 'sentinel-fleet.sh upgrade' or re-run scripts/install.sh",
             env!("CARGO_PKG_VERSION")
         );
     }
@@ -154,8 +173,8 @@ async fn cmd_status(path: &Path, json: bool) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_mcp_stdio(path: &Path) -> Result<()> {
-    let cfg = load_config_or_default(path)?;
+async fn cmd_mcp_stdio(path: &Path, explicit: bool) -> Result<()> {
+    let cfg = load_config_or_default(path, explicit)?;
     let storage = Storage::open(&cfg.server.sqlite_path).with_context(|| {
         format!(
             "failed to open SQLite database at '{}'",
@@ -177,8 +196,8 @@ async fn cmd_mcp_stdio(path: &Path) -> Result<()> {
     }
 }
 
-async fn cmd_scan(path: &Path, json: bool) -> Result<()> {
-    let cfg = load_config_or_default(path)?;
+async fn cmd_scan(path: &Path, explicit: bool, json: bool) -> Result<()> {
+    let cfg = load_config_or_default(path, explicit)?;
     let storage = Storage::open(&cfg.server.sqlite_path).with_context(|| {
         format!(
             "failed to open SQLite database at '{}'",
@@ -234,11 +253,12 @@ async fn cmd_scan(path: &Path, json: bool) -> Result<()> {
 
 async fn cmd_report(
     path: &Path,
+    explicit: bool,
     output: Option<&Path>,
     format: &str,
     refresh_scan: bool,
 ) -> Result<()> {
-    let cfg = load_config_or_default(path)?;
+    let cfg = load_config_or_default(path, explicit)?;
     let storage = Storage::open(&cfg.server.sqlite_path).with_context(|| {
         format!(
             "failed to open SQLite database at '{}'",
@@ -333,8 +353,8 @@ async fn cmd_report(
     Ok(())
 }
 
-async fn cmd_tui(path: &Path, refresh_secs: u64) -> Result<()> {
-    let cfg = load_config_or_default(path)?;
+async fn cmd_tui(path: &Path, explicit: bool, refresh_secs: u64) -> Result<()> {
+    let cfg = load_config_or_default(path, explicit)?;
     let storage = Storage::open(&cfg.server.sqlite_path).with_context(|| {
         format!(
             "failed to open SQLite database at '{}'",
@@ -361,13 +381,34 @@ impl InstanceLock {
             use std::os::unix::io::AsRawFd;
 
             let euid = unsafe { libc::geteuid() };
-            let lock_dir = std::env::temp_dir().join(format!("sentinel-monitor-{euid}"));
-            storage::create_private_dir_all(&lock_dir)
-                .map_err(|e| anyhow::anyhow!("failed to prepare lock dir: {e}"))?;
+            let lock_dir = std::env::var_os("XDG_RUNTIME_DIR")
+                .filter(|v| !v.is_empty())
+                .map(|v| std::path::PathBuf::from(v).join("sentinel-monitor"))
+                .filter(|d| storage::ensure_verified_private_dir(d).is_ok())
+                .unwrap_or_else(|| std::env::temp_dir().join(format!("sentinel-monitor-{euid}")));
+            storage::ensure_verified_private_dir(&lock_dir)
+                .map_err(|e| anyhow::anyhow!("failed to verify private lock dir: {e}"))?;
+
+            let canonical_db = std::fs::canonicalize(db_path).unwrap_or_else(|_| {
+                let parent = db_path
+                    .parent()
+                    .and_then(|p| {
+                        if p.as_os_str().is_empty() {
+                            std::env::current_dir().ok()
+                        } else {
+                            std::fs::canonicalize(p).ok()
+                        }
+                    })
+                    .unwrap_or_else(|| std::path::PathBuf::from("."));
+                match db_path.file_name() {
+                    Some(name) => parent.join(name),
+                    None => db_path.to_path_buf(),
+                }
+            });
 
             let mut h = DefaultHasher::new();
             mode.hash(&mut h);
-            db_path.to_string_lossy().hash(&mut h);
+            canonical_db.to_string_lossy().hash(&mut h);
             let lock_path = lock_dir.join(format!("sentinel-{mode}-{:016x}.lock", h.finish()));
 
             let file = std::fs::OpenOptions::new()
@@ -451,8 +492,12 @@ async fn cmd_hub(path: &Path) -> Result<()> {
         ct.clone(),
     );
 
-    let server_task = tokio::spawn(async move {
-        if let Err(err) = fleet::hub::serve_hub(
+    let mut hub_result: Result<()> = Ok(());
+    tokio::select! {
+        _ = shutdown_signal() => {
+            info!("received shutdown signal, stopping Fleet Hub cleanly");
+        }
+        res = fleet::hub::serve_hub(
             storage,
             &bind,
             bearer_token,
@@ -461,21 +506,19 @@ async fn cmd_hub(path: &Path) -> Result<()> {
             stale_after,
             hub_alerts,
             hub_ct,
-        )
-        .await
-        {
-            error!(error = %err, "Fleet Hub server failed");
+        ) => {
+            if let Err(err) = res {
+                error!(error = %err, "Fleet Hub server failed");
+                hub_result = Err(err);
+            }
         }
-    });
+    }
 
-    shutdown_signal().await;
-    info!("received shutdown signal, stopping Fleet Hub cleanly");
     ct.cancel();
-    let _ = tokio::time::timeout(Duration::from_secs(3), server_task).await;
     if let Some(handle) = updater_task {
         handle.abort();
     }
-    Ok(())
+    hub_result
 }
 
 async fn cmd_run(path: &Path) -> Result<()> {

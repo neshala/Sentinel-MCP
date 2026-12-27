@@ -1800,6 +1800,14 @@ fn configure_connection(
     conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     if !read_only {
+        // Enable incremental auto-vacuum so `PRAGMA incremental_vacuum` actually reclaims
+        // freelist pages on disk. Existing databases with auto_vacuum=0 (NONE) are migrated once.
+        let current_av: i64 = conn
+            .pragma_query_value(None, "auto_vacuum", |r| r.get(0))
+            .unwrap_or(0);
+        if current_av == 0 {
+            let _ = conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;");
+        }
         let journal_mode = if use_wal { "WAL" } else { "DELETE" };
         conn.pragma_update(None, "journal_mode", journal_mode)?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;

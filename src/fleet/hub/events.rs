@@ -1,6 +1,19 @@
 use std::collections::HashSet;
 
-use crate::models::{FleetAlertEvent, FleetNodeReport};
+use crate::models::{CveFinding, FleetAlertEvent, FleetNodeReport};
+use crate::report::advisory_reference_url;
+
+fn format_cve_alert_line(c: &CveFinding) -> String {
+    let ver = if c.package_version.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", c.package_version)
+    };
+    match advisory_reference_url(&c.cve_id) {
+        Some(url) => format!("{} ({}{}) [{}]", c.cve_id, c.package_name, ver, url),
+        None => format!("{} ({}{})", c.cve_id, c.package_name, ver),
+    }
+}
 
 /// Compare an incoming `FleetNodeReport` against the previously stored report for the same host
 /// and emit deduplicated fleet alert events for newly discovered KEVs, Critical/High CVEs, EOL
@@ -37,10 +50,10 @@ pub(super) fn detect_fleet_events(
             let preview: Vec<String> = new_kevs
                 .iter()
                 .take(3)
-                .map(|c| format!("{} ({})", c.cve_id, c.package_name))
+                .map(|c| format_cve_alert_line(c))
                 .collect();
             let extra = if new_kevs.len() > 3 {
-                format!(" +{} more", new_kevs.len() - 3)
+                format!(" (+{} more)", new_kevs.len() - 3)
             } else {
                 String::new()
             };
@@ -51,7 +64,7 @@ pub(super) fn detect_fleet_events(
                 severity: "critical".to_string(),
                 category: "kev".to_string(),
                 title: format!("New CISA KEV ({}) on {}", new_kevs.len(), curr.hostname),
-                summary: format!("{}{}", preview.join(", "), extra),
+                summary: format!("Actively exploited: {}{}", preview.join(" | "), extra),
             });
         }
 
@@ -74,10 +87,10 @@ pub(super) fn detect_fleet_events(
             let preview: Vec<String> = new_crits
                 .iter()
                 .take(3)
-                .map(|c| format!("{} ({})", c.cve_id, c.package_name))
+                .map(|c| format_cve_alert_line(c))
                 .collect();
             let extra = if new_crits.len() > 3 {
-                format!(" +{} more", new_crits.len() - 3)
+                format!(" (+{} more)", new_crits.len() - 3)
             } else {
                 String::new()
             };
@@ -92,7 +105,7 @@ pub(super) fn detect_fleet_events(
                     new_crits.len(),
                     curr.hostname
                 ),
-                summary: format!("{}{}", preview.join(", "), extra),
+                summary: format!("{}{}", preview.join(" | "), extra),
             });
         }
 
@@ -115,10 +128,10 @@ pub(super) fn detect_fleet_events(
             let preview: Vec<String> = new_highs
                 .iter()
                 .take(3)
-                .map(|c| format!("{} ({})", c.cve_id, c.package_name))
+                .map(|c| format_cve_alert_line(c))
                 .collect();
             let extra = if new_highs.len() > 3 {
-                format!(" +{} more", new_highs.len() - 3)
+                format!(" (+{} more)", new_highs.len() - 3)
             } else {
                 String::new()
             };
@@ -129,7 +142,7 @@ pub(super) fn detect_fleet_events(
                 severity: "high".to_string(),
                 category: "cve".to_string(),
                 title: format!("New HIGH CVE ({}) on {}", new_highs.len(), curr.hostname),
-                summary: format!("{}{}", preview.join(", "), extra),
+                summary: format!("{}{}", preview.join(" | "), extra),
             });
         }
 
@@ -151,11 +164,30 @@ pub(super) fn detect_fleet_events(
                 .iter()
                 .take(3)
                 .map(|e| {
+                    let mut meta = Vec::new();
+                    if let Some(ref latest) = e.latest_in_cycle {
+                        meta.push(format!("latest in cycle: {latest}"));
+                    }
+                    if let Some(ref overall) = e.latest_overall {
+                        if e.latest_in_cycle.as_deref() != Some(overall.as_str()) {
+                            meta.push(format!("latest overall: {overall}"));
+                        }
+                    }
+                    if let Some(ref eol) = e.eol_date {
+                        meta.push(format!("eol: {eol}"));
+                    }
+                    let extra_meta = if meta.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; {}", meta.join(", "))
+                    };
                     format!(
-                        "{} {} ({})",
+                        "{} {} ({}{}) [https://endoflife.date/{}]",
                         e.product,
                         e.installed_version,
-                        e.status.as_str()
+                        e.status.as_str(),
+                        extra_meta,
+                        e.product
                     )
                 })
                 .collect();
@@ -166,7 +198,7 @@ pub(super) fn detect_fleet_events(
                 severity: "warning".to_string(),
                 category: "eol".to_string(),
                 title: format!("New EOL / Outdated issue on {}", curr.hostname),
-                summary: preview.join(", "),
+                summary: preview.join(" | "),
             });
         }
     }

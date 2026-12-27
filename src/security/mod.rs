@@ -59,14 +59,30 @@ pub(crate) fn sanitize_feed_text(raw: &str, max_chars: usize) -> String {
     let mut count = 0usize;
     while let Some(ch) = chars.next() {
         if ch == '\x1b' {
-            // Skip CSI ANSI escape sequences like `\x1b[31m`.
-            if chars.peek() == Some(&'[') {
-                let _ = chars.next();
-                for c in chars.by_ref() {
-                    if ('@'..='~').contains(&c) {
-                        break;
+            match chars.peek() {
+                Some(&'[') => {
+                    // Skip CSI ANSI escape sequences like `\x1b[31m`.
+                    let _ = chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
                     }
                 }
+                Some(&']') => {
+                    // Skip OSC terminal escape sequences (`\x1b]...BEL` or `\x1b]...\x1b\\`).
+                    let _ = chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            let _ = chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
             }
             continue;
         }
@@ -275,8 +291,24 @@ impl SecurityScanner {
         findings.extend(dnf_findings);
         findings.extend(apt_findings);
 
-        // Sanitize untrusted external feed fields and enforce a hard cap before persisting.
+        // Sanitize untrusted external feed fields, prioritize KEV/high-severity findings,
+        // and enforce a hard cap before persisting so high-priority advisories are never truncated.
         findings.retain(|f| is_safe_advisory_id(&f.cve_id));
+        findings.sort_by(|a, b| {
+            let rank = |sev: &str| -> u8 {
+                match sev.to_ascii_uppercase().as_str() {
+                    "CRITICAL" => 0,
+                    "HIGH" => 1,
+                    "MEDIUM" => 2,
+                    "LOW" => 3,
+                    _ => 4,
+                }
+            };
+            (!a.in_kev)
+                .cmp(&(!b.in_kev))
+                .then_with(|| rank(&a.severity).cmp(&rank(&b.severity)))
+                .then_with(|| a.cve_id.cmp(&b.cve_id))
+        });
         findings.truncate(MAX_FEED_FINDINGS);
         for f in &mut findings {
             f.cve_id = f.cve_id.trim().to_string();

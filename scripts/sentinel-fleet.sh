@@ -353,44 +353,6 @@ def build_mcp_info(host: str, kind: str, content: str) -> dict:
     }
 
 
-FALLBACK_AUTOREFRESH = """
-<script>
-(() => {
-  if (document.getElementById('fleet-refresh-now')) return;
-  let paused = false;
-  let timer = null;
-  const bar = document.createElement('div');
-  bar.style.cssText = 'display:flex;gap:8px;align-items:center;margin:0 0 12px;font-size:0.85rem;';
-  const btnNow = document.createElement('button');
-  btnNow.type = 'button';
-  btnNow.textContent = 'Refresh now';
-  btnNow.style.cssText = 'padding:5px 10px;border-radius:8px;border:1px solid #767676;cursor:pointer;';
-  btnNow.onclick = () => window.location.reload();
-  const btnToggle = document.createElement('button');
-  btnToggle.type = 'button';
-  btnToggle.textContent = 'Auto-refresh: ON (30s)';
-  btnToggle.style.cssText = 'padding:5px 10px;border-radius:8px;border:1px solid #0969da;background:#0969da;color:#fff;cursor:pointer;';
-  const schedule = () => {
-    if (timer) clearTimeout(timer);
-    if (!paused && !document.hidden) timer = setTimeout(() => window.location.reload(), 30000);
-  };
-  btnToggle.onclick = () => {
-    paused = !paused;
-    btnToggle.textContent = paused ? 'Auto-refresh: PAUSED' : 'Auto-refresh: ON (30s)';
-    schedule();
-  };
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden && timer) { clearTimeout(timer); timer = null; }
-    else schedule();
-  });
-  bar.append(btnNow, btnToggle);
-  const main = document.querySelector('main');
-  if (main) main.prepend(bar);
-  schedule();
-})();
-</script></body>"""
-
-
 class LoopbackProxy(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         return
@@ -575,8 +537,6 @@ class LoopbackProxy(http.server.BaseHTTPRequestHandler):
             with urllib.request.urlopen(req, timeout=10) as resp:
                 body = resp.read()
                 ctype = resp.headers.get("Content-Type", "application/octet-stream")
-                if path == "/report" and b"fleet-refresh-now" not in body and b"</body>" in body:
-                    body = body.replace(b"</body>", FALLBACK_AUTOREFRESH.encode("utf-8"), 1)
                 self.send_response(resp.status)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Cache-Control", "no-store")
