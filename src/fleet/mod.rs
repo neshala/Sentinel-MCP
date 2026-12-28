@@ -128,6 +128,7 @@ pub fn compute_security_fingerprint(cves: &[CveFinding], eol_findings: &[EolChec
 /// so Bearer tokens and node telemetry can never be forwarded on 3xx redirects.
 pub fn build_fleet_http_client() -> Result<Client, reqwest::Error> {
     Client::builder()
+        .use_preconfigured_tls(crate::tls_client_config())
         .user_agent(concat!("sentinel-monitor/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))

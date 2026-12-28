@@ -46,6 +46,7 @@ pub struct EndpointChecker {
 impl EndpointChecker {
     pub fn new() -> Result<Self, reqwest::Error> {
         let client = Client::builder()
+            .use_preconfigured_tls(crate::tls_client_config())
             .user_agent(concat!("sentinel-monitor/", env!("CARGO_PKG_VERSION")))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;

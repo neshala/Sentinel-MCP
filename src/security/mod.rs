@@ -154,6 +154,7 @@ pub struct SecurityScanner {
 impl SecurityScanner {
     pub fn new(config: Config, storage: Storage) -> Result<Self, reqwest::Error> {
         let client = Client::builder()
+            .use_preconfigured_tls(crate::tls_client_config())
             .user_agent(concat!("sentinel-monitor/", env!("CARGO_PKG_VERSION")))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;

@@ -115,6 +115,7 @@ fn build_updater_client() -> Result<Client, reqwest::Error> {
     });
 
     Client::builder()
+        .use_preconfigured_tls(crate::tls_client_config())
         .user_agent(concat!("sentinel-monitor/", env!("CARGO_PKG_VERSION")))
         .redirect(policy)
         .timeout(Duration::from_secs(30))
@@ -163,6 +164,7 @@ pub async fn check_latest_version(timeout: Duration) -> Option<String> {
         return None;
     }
     let client = Client::builder()
+        .use_preconfigured_tls(crate::tls_client_config())
         .user_agent(concat!("sentinel-monitor/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)

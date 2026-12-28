@@ -39,6 +39,7 @@ enum PlannedDelivery {
 impl AlertEngine {
     pub fn new(config: Config, storage: Storage) -> Result<Self, reqwest::Error> {
         let client = Client::builder()
+            .use_preconfigured_tls(crate::tls_client_config())
             .user_agent(concat!("sentinel-monitor/", env!("CARGO_PKG_VERSION")))
             // Never follow redirects on outbound alert webhooks/Telegram calls (SSRF & header leak protection).
             .redirect(reqwest::redirect::Policy::none())
