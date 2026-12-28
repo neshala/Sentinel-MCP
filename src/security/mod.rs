@@ -169,6 +169,7 @@ impl SecurityScanner {
             .user_agent(concat!("sentinel-monitor/", env!("CARGO_PKG_VERSION")))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
+        nvd::set_nvd_cache_ttl_hours(config.security.scan_interval_hours);
         Ok(Self {
             config,
             storage,
@@ -262,7 +263,7 @@ impl SecurityScanner {
             Vec::new()
         };
 
-        let (osv_result, nvd_findings, eol_results) = tokio::join!(
+        let (osv_result, nvd_outcome, eol_results) = tokio::join!(
             osv::query_osv_batch(
                 &self.client,
                 &self.osv_base_url,
@@ -273,7 +274,7 @@ impl SecurityScanner {
             ),
             async {
                 if self.config.security.check_nvd {
-                    nvd::query_nvd_runtimes(
+                    nvd::query_nvd_runtimes_with_stats(
                         &self.client,
                         &self.nvd_base_url,
                         self.config.security.nvd_api_key.as_deref(),
@@ -284,7 +285,7 @@ impl SecurityScanner {
                     )
                     .await
                 } else {
-                    Vec::new()
+                    nvd::NvdQueryOutcome::default()
                 }
             },
             async {
@@ -321,9 +322,8 @@ impl SecurityScanner {
         if self.config.security.check_eol && !eol_targets.is_empty() && eol_results.is_empty() {
             failed_feeds.push("endoflife.date");
         }
-        let nvd_targets_present =
-            self.config.security.check_nvd && !nvd::collect_nvd_targets(&inv).is_empty();
-        if nvd_targets_present && nvd_findings.is_empty() && kev_ids.is_empty() {
+        let nvd_findings = nvd_outcome.findings;
+        if nvd_outcome.failed_targets > 0 {
             failed_feeds.push("NVD 2.0");
         }
 
@@ -476,12 +476,15 @@ fn sanitize_eol_results(eol_results: &mut [EolCheckResult]) {
 
 /// Perform a Hub-side vulnerability & EOL scan on behalf of an offline / air-gapped agent
 /// using its forwarded software inventory and OS target.
+///
+/// Returns `(cves, eol_results, scan_complete)` where `scan_complete` is `false` if any
+/// external feed (NVD 2.0 or CISA KEV) failed or was rate-limited after retries.
 pub async fn scan_remote_inventory_for_hub(
     client: &Client,
     inventory: &[InventoryPackage],
     os_target: Option<&(String, String)>,
     now_secs: i64,
-) -> Result<(Vec<CveFinding>, Vec<EolCheckResult>), String> {
+) -> Result<(Vec<CveFinding>, Vec<EolCheckResult>, bool), String> {
     let today = Utc::now().date_naive();
     let watchlist: Vec<String> = Vec::new();
     let kev_ids = kev::fetch_kev_set(client, kev::DEFAULT_CISA_KEV_URL).await;
@@ -524,7 +527,7 @@ pub async fn scan_remote_inventory_for_hub(
         }
     }
 
-    let (osv_res, nvd_findings, mut eol_results) = tokio::join!(
+    let (osv_res, nvd_outcome, mut eol_results) = tokio::join!(
         osv::query_osv_batch(
             client,
             osv::DEFAULT_OSV_BASE_URL,
@@ -533,7 +536,7 @@ pub async fn scan_remote_inventory_for_hub(
             &watchlist,
             now_secs,
         ),
-        nvd::query_nvd_runtimes(
+        nvd::query_nvd_runtimes_with_stats(
             client,
             nvd::DEFAULT_NVD_BASE_URL,
             None,
@@ -560,10 +563,11 @@ pub async fn scan_remote_inventory_for_hub(
     );
 
     let mut findings = osv_res?;
-    findings.extend(nvd_findings);
+    findings.extend(nvd_outcome.findings);
     sanitize_and_prioritize_findings(&mut findings);
     sanitize_eol_results(&mut eol_results);
-    Ok((findings, eol_results))
+    let scan_complete = nvd_outcome.failed_targets == 0 && !kev_ids.is_empty();
+    Ok((findings, eol_results, scan_complete))
 }
 
 #[cfg(test)]

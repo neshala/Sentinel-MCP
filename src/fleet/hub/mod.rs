@@ -949,12 +949,13 @@ async fn handle_ingest(
                 {
                     let _ = storage.record_fleet_history_if_due(now, stale_after);
                 }
+                let hub_scan_interval_secs = crate::security::nvd::nvd_cache_ttl_secs() as i64;
                 let hub_scan_job = if !offline_inv.is_empty() {
                     let should_scan = last_hub_scan
                         .lock()
                         .map(|mut map| {
                             let last = map.get(&hostname).copied().unwrap_or(0);
-                            if now.saturating_sub(last) >= 6 * 3600 {
+                            if now.saturating_sub(last) >= hub_scan_interval_secs {
                                 if map.len() >= 512 && !map.contains_key(&hostname) {
                                     if let Some(oldest_key) =
                                         map.iter().min_by_key(|(_, ts)| *ts).map(|(k, _)| k.clone())
@@ -1041,7 +1042,7 @@ fn spawn_hub_side_scan(
         )
         .await
         {
-            Ok((cves, eols)) => {
+            Ok((cves, eols, scan_complete)) => {
                 let st = storage.clone();
                 let host_bg = target_host.clone();
                 let alerts_bg = alerts.clone();
@@ -1073,30 +1074,47 @@ fn spawn_hub_side_scan(
                         node.eol_issues = eols.iter().filter(|e| e.status.is_issue()).count();
                         node.top_cves = cves.into_iter().take(500).collect();
                         node.eol_findings = eols;
-                        node.scan_error = None;
+                        node.scan_error = if scan_complete {
+                            None
+                        } else {
+                            Some(
+                                "Partial Hub-side scan: external CVE feed temporarily rate-limited or unreachable"
+                                    .to_string(),
+                            )
+                        };
                         node.scan_source = Some("hub".to_string());
-                        node.security_scan_completed = true;
+                        node.security_scan_completed = scan_complete;
                         node.security_unchanged = false;
                         if let Ok((true, _)) =
                             st.upsert_fleet_node_with_history(&node, Some(scan_now), false)
                         {
-                            let is_baseline = prev.scan_source.is_none();
-                            let keys = collect_advisory_keys(&node);
-                            let unseen = st
-                                .filter_new_fleet_advisories(&host_bg, &keys, scan_now, is_baseline)
-                                .ok();
-                            let events = detect_fleet_events_with_seen(
-                                Some(&prev),
-                                &node,
-                                scan_now,
-                                unseen.as_ref(),
-                            );
-                            if !events.is_empty() {
-                                let _ = st.insert_fleet_events(&events);
-                                if let Some(ref engine) = alerts_bg {
-                                    let pending: Vec<PendingAlert> =
-                                        events.iter().map(fleet_event_to_pending_alert).collect();
-                                    engine.dispatch_all(pending);
+                            // Never emit security alert notifications on incomplete/rate-limited scans.
+                            if scan_complete {
+                                let is_baseline = prev.scan_source.is_none();
+                                let keys = collect_advisory_keys(&node);
+                                let unseen = st
+                                    .filter_new_fleet_advisories(
+                                        &host_bg,
+                                        &keys,
+                                        scan_now,
+                                        is_baseline,
+                                    )
+                                    .ok();
+                                let events = detect_fleet_events_with_seen(
+                                    Some(&prev),
+                                    &node,
+                                    scan_now,
+                                    unseen.as_ref(),
+                                );
+                                if !events.is_empty() {
+                                    let _ = st.insert_fleet_events(&events);
+                                    if let Some(ref engine) = alerts_bg {
+                                        let pending: Vec<PendingAlert> = events
+                                            .iter()
+                                            .map(fleet_event_to_pending_alert)
+                                            .collect();
+                                        engine.dispatch_all(pending);
+                                    }
                                 }
                             }
                             info!(
@@ -1105,6 +1123,7 @@ fn spawn_hub_side_scan(
                                 high = node.high_cves,
                                 kev = node.kev_cves,
                                 eol = node.eol_issues,
+                                scan_complete = scan_complete,
                                 "completed Hub-side CVE/EOL scan for offline node"
                             );
                         }

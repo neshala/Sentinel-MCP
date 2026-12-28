@@ -70,6 +70,7 @@ pub(super) fn detect_fleet_events_with_seen(
     let first_hub_scan_baseline =
         old.scan_source.is_none() && curr.scan_source.as_deref() == Some("hub");
     let skip_security_diff = curr.security_unchanged
+        || curr.scan_error.is_some()
         || (!old.security_scan_completed && curr.security_scan_completed)
         || first_hub_scan_baseline;
 

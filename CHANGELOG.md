@@ -2,6 +2,12 @@
 
 All notable changes to Sentinel-Monitor are documented in this file.
 
+## [0.6.18] - 2026-12-28
+
+### Fixed
+- **NVD 2.0 Rate-Limit Handling & Config-Driven CPE Cache:** Added an in-memory CPE result cache whose TTL is driven by `security.scan_interval_hours` (default `6h`, up to 512 entries), paced unauthenticated requests within NVD's 5 req / 30s rolling window (`1` concurrent, `6.2s` spacing after burst), and extended backoff retries (`7s -> 14s -> 22s` or `Retry-After`) for HTTP `429`, `403`, and `5xx`.
+- **Zero Alerts on Incomplete / Rate-Limited Scans:** Both local agents and the Fleet Hub now suppress security alert notifications whenever external CVE/KEV feeds fail or are rate-limited (`scan_error.is_some()` or partial Hub-side scan), preventing false or noisy notifications.
+
 ## [0.6.17] - 2026-12-28
 
 ### Fixed

@@ -478,6 +478,7 @@ async fn cmd_hub(path: &Path) -> Result<()> {
 
     let ct = CancellationToken::new();
     let hub_ct = ct.clone();
+    sentinel_monitor::security::nvd::set_nvd_cache_ttl_hours(cfg.security.scan_interval_hours);
     let bind = cfg.fleet.hub_bind_address.clone();
     let hmac_secret = cfg.fleet.hub_hmac_secret.clone();
     let stale_after = cfg.fleet.stale_after_secs as i64;
@@ -597,8 +598,9 @@ async fn cmd_run(path: &Path) -> Result<()> {
                                     duration_ms = report.duration_ms,
                                     "completed periodic security scan"
                                 );
-                                if !report.newly_discovered.is_empty()
-                                    || report.outdated_or_eol_count > 0
+                                if report.scan_error.is_none()
+                                    && (!report.newly_discovered.is_empty()
+                                        || report.outdated_or_eol_count > 0)
                                 {
                                     alerts.process_security_results(
                                         &hostname,

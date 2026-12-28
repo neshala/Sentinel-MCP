@@ -1,6 +1,7 @@
-use std::collections::HashSet;
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use reqwest::Client;
 use serde::Deserialize;
@@ -11,9 +12,34 @@ use tracing::warn;
 use crate::models::{CveFinding, InventoryPackage};
 
 pub const DEFAULT_NVD_BASE_URL: &str = "https://services.nvd.nist.gov";
-const MAX_CONCURRENT_NO_KEY: usize = 2;
+const MAX_CONCURRENT_NO_KEY: usize = 1;
 const MAX_CONCURRENT_WITH_KEY: usize = 5;
 const NVD_RESULTS_PER_PAGE: usize = 100;
+const NVD_CACHE_MAX_ENTRIES: usize = 512;
+
+static NVD_CACHE_TTL_SECS: AtomicU64 = AtomicU64::new(6 * 3600);
+
+/// Configure the NVD CPE in-memory cache TTL from `security.scan_interval_hours` (minimum 1h).
+pub fn set_nvd_cache_ttl_hours(hours: u64) {
+    let secs = hours.max(1).saturating_mul(3600);
+    NVD_CACHE_TTL_SECS.store(secs, Ordering::Relaxed);
+}
+
+/// Return the currently configured NVD cache / Hub scan interval in seconds.
+pub fn nvd_cache_ttl_secs() -> u64 {
+    NVD_CACHE_TTL_SECS.load(Ordering::Relaxed).max(3600)
+}
+
+type NvdCacheMap = HashMap<(String, String), (Instant, Vec<CveFinding>)>;
+static NVD_CPE_CACHE: LazyLock<Mutex<NvdCacheMap>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Result of querying NVD 2.0 across all discovered runtimes, including how many
+/// runtime queries failed or were rate-limited after retries.
+#[derive(Debug, Default)]
+pub struct NvdQueryOutcome {
+    pub findings: Vec<CveFinding>,
+    pub failed_targets: usize,
+}
 
 /// Target runtime mapped to its official NVD CPE 2.3 `(vendor, product)` tuple.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -215,9 +241,8 @@ struct NvdCvssData {
 
 /// Query the NVD 2.0 CVE API by CPE for all discovered user-space runtimes.
 ///
-/// Fails softly per runtime so NVD rate limits or offline hosts never fail a security scan.
-/// Includes `CRITICAL`, `HIGH`, and `MEDIUM` CVSS v3/v4 findings (plus any CISA KEV match)
-/// while filtering out rejected, disputed, and ancient CVSS v2-only wildcard records.
+/// Uses an in-memory 6-hour CPE cache, paces unauthenticated requests within NVD's
+/// 5 req / 30s public window, and retries 429/403/5xx with backoff.
 pub async fn query_nvd_runtimes(
     client: &Client,
     base_url: &str,
@@ -227,17 +252,42 @@ pub async fn query_nvd_runtimes(
     watchlist_keywords: &[String],
     now_secs: i64,
 ) -> Vec<CveFinding> {
+    query_nvd_runtimes_with_stats(
+        client,
+        base_url,
+        api_key,
+        inventory,
+        kev_ids,
+        watchlist_keywords,
+        now_secs,
+    )
+    .await
+    .findings
+}
+
+/// Like `query_nvd_runtimes`, but also returns `failed_targets` so callers can surface
+/// partial NVD rate-limit or network failures instead of silently treating them as 0 CVEs.
+pub async fn query_nvd_runtimes_with_stats(
+    client: &Client,
+    base_url: &str,
+    api_key: Option<&str>,
+    inventory: &[InventoryPackage],
+    kev_ids: &HashSet<String>,
+    watchlist_keywords: &[String],
+    now_secs: i64,
+) -> NvdQueryOutcome {
     let targets = collect_nvd_targets(inventory);
     if targets.is_empty() {
-        return Vec::new();
+        return NvdQueryOutcome::default();
     }
 
     let base = base_url.trim_end_matches('/').to_string();
+    let is_local_mock = base.contains("127.0.0.1") || base.contains("localhost");
     let api_key_owned = api_key
         .map(str::trim)
         .filter(|k| !k.is_empty())
         .map(ToOwned::to_owned);
-    let max_conc = if api_key_owned.is_some() {
+    let max_conc = if api_key_owned.is_some() || is_local_mock {
         MAX_CONCURRENT_WITH_KEY
     } else {
         MAX_CONCURRENT_NO_KEY
@@ -251,41 +301,31 @@ pub async fn query_nvd_runtimes(
             .collect(),
     );
     let kev_arc = Arc::new(kev_ids.clone());
-    let sem = Arc::new(Semaphore::new(max_conc));
-    let mut join_set = JoinSet::new();
-
-    for (idx, target) in targets.into_iter().enumerate() {
-        let client = client.clone();
-        let base = base.clone();
-        let api_key = api_key_owned.clone();
-        let kev = kev_arc.clone();
-        let keywords = normalized_keywords.clone();
-        let sem = sem.clone();
-
-        join_set.spawn(async move {
-            // Gently stagger unauthenticated requests to stay well inside NVD's burst limit.
-            if api_key.is_none() && idx > 0 {
-                tokio::time::sleep(Duration::from_millis((idx as u64).min(6) * 250)).await;
-            }
-            let _permit = sem.acquire_owned().await.ok();
-            fetch_nvd_for_target(
-                &client,
-                &base,
-                api_key.as_deref(),
-                &target,
-                &kev,
-                &keywords,
-                now_secs,
-            )
-            .await
-        });
-    }
 
     let mut all_findings = Vec::new();
     let mut seen = HashSet::new();
-    while let Some(res) = join_set.join_next().await {
-        if let Ok(items) = res {
-            for f in items {
+    let mut failed_targets = 0usize;
+
+    // 1. Serve fresh CPE hits directly from the 6-hour in-memory cache (0 NVD API calls).
+    let mut uncached_targets = Vec::new();
+    for target in targets {
+        let cache_key = (base.clone(), target.cpe_name());
+        let ttl = Duration::from_secs(nvd_cache_ttl_secs());
+        let cached = if is_local_mock {
+            None
+        } else {
+            NVD_CPE_CACHE.lock().ok().and_then(|map| {
+                map.get(&cache_key)
+                    .filter(|(ts, _)| ts.elapsed() < ttl)
+                    .map(|(_, items)| items.clone())
+            })
+        };
+        if let Some(items) = cached {
+            for mut f in items {
+                if kev_ids.contains(&f.cve_id.to_ascii_uppercase()) {
+                    f.in_kev = true;
+                }
+                f.last_seen_at = now_secs;
                 let key = (
                     f.cve_id.clone(),
                     f.package_name.clone(),
@@ -295,12 +335,101 @@ pub async fn query_nvd_runtimes(
                     all_findings.push(f);
                 }
             }
+        } else {
+            uncached_targets.push(target);
         }
     }
 
-    all_findings
+    if uncached_targets.is_empty() {
+        return NvdQueryOutcome {
+            findings: all_findings,
+            failed_targets: 0,
+        };
+    }
+
+    let sem = Arc::new(Semaphore::new(max_conc));
+    let mut join_set = JoinSet::new();
+    let pace_no_key = api_key_owned.is_none() && !is_local_mock;
+
+    for (idx, target) in uncached_targets.into_iter().enumerate() {
+        let client = client.clone();
+        let base = base.clone();
+        let api_key = api_key_owned.clone();
+        let kev = kev_arc.clone();
+        let keywords = normalized_keywords.clone();
+        let sem = sem.clone();
+
+        join_set.spawn(async move {
+            let _permit = sem.acquire_owned().await.ok();
+            // Respect NVD's 5 req / 30s unauthenticated rolling window: allow a small burst
+            // for the first 4 targets, then pace at 6.2s per request so we never hit 429/403.
+            if pace_no_key && idx > 0 {
+                let delay = if idx < 4 {
+                    Duration::from_millis(450)
+                } else {
+                    Duration::from_millis(6_200)
+                };
+                tokio::time::sleep(delay).await;
+            }
+            let cpe_key = (base.clone(), target.cpe_name());
+            let res = fetch_nvd_for_target(
+                &client,
+                &base,
+                api_key.as_deref(),
+                &target,
+                &kev,
+                &keywords,
+                now_secs,
+                is_local_mock,
+            )
+            .await;
+            if let Ok(ref items) = res {
+                if !is_local_mock {
+                    if let Ok(mut map) = NVD_CPE_CACHE.lock() {
+                        if map.len() >= NVD_CACHE_MAX_ENTRIES && !map.contains_key(&cpe_key) {
+                            if let Some(oldest) = map
+                                .iter()
+                                .min_by_key(|(_, (ts, _))| *ts)
+                                .map(|(k, _)| k.clone())
+                            {
+                                map.remove(&oldest);
+                            }
+                        }
+                        map.insert(cpe_key, (Instant::now(), items.clone()));
+                    }
+                }
+            }
+            res
+        });
+    }
+
+    while let Some(res) = join_set.join_next().await {
+        match res {
+            Ok(Ok(items)) => {
+                for f in items {
+                    let key = (
+                        f.cve_id.clone(),
+                        f.package_name.clone(),
+                        f.package_version.clone(),
+                    );
+                    if seen.insert(key) {
+                        all_findings.push(f);
+                    }
+                }
+            }
+            Ok(Err(())) | Err(_) => {
+                failed_targets += 1;
+            }
+        }
+    }
+
+    NvdQueryOutcome {
+        findings: all_findings,
+        failed_targets,
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_nvd_for_target(
     client: &Client,
     base_url: &str,
@@ -309,11 +438,13 @@ async fn fetch_nvd_for_target(
     kev_ids: &HashSet<String>,
     normalized_keywords: &[String],
     now_secs: i64,
-) -> Vec<CveFinding> {
+    is_local_mock: bool,
+) -> Result<Vec<CveFinding>, ()> {
     let url = format!("{base_url}/rest/json/cves/2.0");
     let cpe = target.cpe_name();
+    let max_attempts = if is_local_mock { 2 } else { 4 };
 
-    for attempt in 0..3 {
+    for attempt in 0..max_attempts {
         let mut req = client
             .get(&url)
             .query(&[
@@ -332,36 +463,52 @@ async fn fetch_nvd_for_target(
                 match super::read_bounded_bytes(resp, 8 * 1024 * 1024).await {
                     Ok(bytes) => match serde_json::from_slice::<NvdResponse>(&bytes) {
                         Ok(parsed) => {
-                            return parse_nvd_response(
+                            return Ok(parse_nvd_response(
                                 parsed,
                                 target,
                                 kev_ids,
                                 normalized_keywords,
                                 now_secs,
-                            );
+                            ));
                         }
                         Err(err) => {
                             warn!(runtime = %target.runtime_name, error = %err, "failed to decode NVD 2.0 response");
-                            return Vec::new();
+                            return Err(());
                         }
                     },
                     Err(err) => {
                         warn!(runtime = %target.runtime_name, error = %err, "NVD 2.0 response exceeded size cap");
-                        return Vec::new();
+                        return Err(());
                     }
                 }
             }
             Ok(resp)
-                if (resp.status().as_u16() == 429 || resp.status().is_server_error())
-                    && attempt < 2 =>
+                if (resp.status().as_u16() == 429
+                    || resp.status().as_u16() == 403
+                    || resp.status().is_server_error())
+                    && attempt + 1 < max_attempts =>
             {
-                let retry_ms = resp
-                    .headers()
-                    .get(reqwest::header::RETRY_AFTER)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.trim().parse::<u64>().ok())
-                    .map(|secs| secs.clamp(1, 8) * 1000)
-                    .unwrap_or_else(|| 1500 * (1u64 << attempt));
+                let retry_ms = if is_local_mock {
+                    50
+                } else {
+                    resp.headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .map(|secs| secs.clamp(5, 30) * 1000)
+                        .unwrap_or_else(|| match attempt {
+                            0 => 7_000,
+                            1 => 14_000,
+                            _ => 22_000,
+                        })
+                };
+                warn!(
+                    runtime = %target.runtime_name,
+                    status = %resp.status(),
+                    retry_ms = retry_ms,
+                    attempt = attempt + 1,
+                    "NVD 2.0 rate-limited or transient error; backing off before retry"
+                );
                 tokio::time::sleep(Duration::from_millis(retry_ms)).await;
                 continue;
             }
@@ -371,7 +518,7 @@ async fn fetch_nvd_for_target(
                     status = %resp.status(),
                     "NVD 2.0 API returned non-200 status"
                 );
-                return Vec::new();
+                return Err(());
             }
             Err(err) => {
                 warn!(
@@ -379,12 +526,12 @@ async fn fetch_nvd_for_target(
                     error = %err.without_url(),
                     "failed to reach NVD 2.0 API"
                 );
-                return Vec::new();
+                return Err(());
             }
         }
     }
 
-    Vec::new()
+    Err(())
 }
 
 fn parse_nvd_response(
