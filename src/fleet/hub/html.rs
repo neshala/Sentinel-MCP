@@ -980,27 +980,21 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
   function makeHubBadge(alias) {
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.className = 'hub-pill';
-    btn.title = `Central Fleet Hub Master - click to edit hub.toml & Fleet MCP on ${alias}`;
-    btn.setAttribute('aria-label', `Edit Fleet Hub settings on ${alias}`);
+    btn.className = 'hub-star-btn';
+    btn.title = `Fleet Hub Master - click to edit hub.toml & Fleet MCP on ${alias}`;
+    btn.setAttribute('aria-label', `Fleet Hub Master (${alias}) - edit Hub settings`);
 
     const star = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     star.setAttribute('viewBox', '0 0 16 16');
-    star.setAttribute('width', '12');
-    star.setAttribute('height', '12');
-    star.setAttribute('fill', 'none');
+    star.setAttribute('width', '13');
+    star.setAttribute('height', '13');
+    star.setAttribute('fill', 'currentColor');
     star.setAttribute('aria-hidden', 'true');
     const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-    path.setAttribute('d', 'M8 2.2l1.6 3.5 3.9.5-2.8 2.7.7 3.9L8 11l-3.4 1.8.7-3.9-2.8-2.7 3.9-.5L8 2.2z');
-    path.setAttribute('stroke', 'currentColor');
-    path.setAttribute('stroke-width', '1.4');
-    path.setAttribute('stroke-linejoin', 'round');
+    path.setAttribute('d', 'M8 1.8l1.8 3.7 4.1.6-3 2.9.7 4.1L8 11.2l-3.6 1.9.7-4.1-3-2.9 4.1-.6L8 1.8z');
     star.appendChild(path);
 
-    const lbl = document.createElement('span');
-    lbl.textContent = 'HUB';
-
-    btn.append(star, lbl, makeGearIcon(11));
+    btn.appendChild(star);
     btn.addEventListener('click', (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
@@ -2251,8 +2245,11 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       const isOnline = tr.dataset.status === '1';
       const ver = tr.dataset.version || '';
       const hostInner = tr.querySelector('.host-cell-inner');
-      if (hostInner && isHubHost(host) && !hostInner.querySelector('.hub-pill')) {
-        hostInner.appendChild(makeHubBadge(controlMeta.hub_ssh));
+      if (hostInner && isHubHost(host)) {
+        tr.classList.add('is-hub-row');
+        if (!hostInner.querySelector('.hub-star-btn')) {
+          hostInner.appendChild(makeHubBadge(controlMeta.hub_ssh));
+        }
       }
       const existingVer = tr.querySelector('td.ver-cell');
       if (existingVer) {
@@ -2367,6 +2364,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     link.appendChild(codeHost);
     hostInner.appendChild(link);
     if (isHubHost(host) && controlMeta && controlMeta.hub_ssh) {
+      tr.classList.add('is-hub-row');
       hostInner.appendChild(makeHubBadge(controlMeta.hub_ssh));
     }
     tdHost.appendChild(hostInner);
@@ -3374,8 +3372,10 @@ tbody tr:hover {{ background: var(--surface-alt); }}
 .host-cell-inner {{ display: inline-flex; align-items: center; gap: 0.4rem; }}
 .host-link {{ color: var(--text); text-decoration: none; font-weight: 600; }}
 .host-link:hover {{ color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }}
-.hub-pill {{ display: inline-flex; align-items: center; gap: 0.22rem; padding: 0.08rem 0.4rem; border-radius: 6px; font-size: 0.67rem; font-weight: 700; letter-spacing: 0.04em; color: var(--accent); background: light-dark(rgba(3, 105, 161, 0.09), rgba(56, 189, 248, 0.14)); border: 1px solid light-dark(rgba(3, 105, 161, 0.28), rgba(56, 189, 248, 0.34)); cursor: pointer; }}
-.hub-pill:hover {{ background: light-dark(rgba(3, 105, 161, 0.16), rgba(56, 189, 248, 0.24)); }}
+tbody tr.is-hub-row {{ background: light-dark(rgba(3, 105, 161, 0.04), rgba(56, 189, 248, 0.06)); }}
+tbody tr.is-hub-row td:first-child {{ box-shadow: inset 3px 0 0 var(--accent); }}
+.hub-star-btn {{ all: unset; display: inline-flex; align-items: center; justify-content: center; inline-size: 18px; block-size: 18px; border-radius: 4px; color: var(--accent); cursor: pointer; flex-shrink: 0; opacity: 0.85; }}
+.hub-star-btn:hover {{ opacity: 1; background: light-dark(rgba(3, 105, 161, 0.12), rgba(56, 189, 248, 0.18)); }}
 .chip {{ display: inline-flex; align-items: center; padding: 0.08rem 0.42rem; border-radius: 6px; font-size: 0.74rem; font-weight: 700; line-height: 1.3; border: 1px solid transparent; white-space: nowrap; }}
 .chip-crit {{ background: var(--crit-bg); color: var(--crit-fg); border-color: var(--crit-bd); }}
 .chip-kev {{ background: var(--kev-bg); color: var(--kev-fg); border-color: var(--kev-bd); }}
@@ -3978,6 +3978,7 @@ a:focus-visible, button:focus-visible, input:focus-visible, .table-wrapper:focus
 <nav class="jump-nav" aria-label="Report sections">
   <a href="#cve-heading">Security Findings &amp; CVEs ({total_cves})</a>
   <a href="#eol-heading">OS &amp; Runtime EOL ({eol})</a>
+  {ports_nav}
   {db_nav}
   {ep_nav}
 </nav>
@@ -4063,6 +4064,14 @@ a:focus-visible, button:focus-visible, input:focus-visible, .table-wrapper:focus
         ver = escape_html(&node.sentinel_version),
         total_cves = node.top_cves.len(),
         eol = node.eol_issues,
+        ports_nav = if node.listening_ports.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "<a href=\"#ports-heading\">Listening Ports ({})</a>",
+                node.listening_ports.len()
+            )
+        },
         db_nav = if node.databases.is_empty() {
             ""
         } else {
@@ -4270,6 +4279,40 @@ a:focus-visible, button:focus-visible, input:focus-visible, .table-wrapper:focus
             );
         }
         html.push_str("</tbody></table></div></section>");
+    }
+
+    if !node.listening_ports.is_empty() {
+        let _ = write!(
+            html,
+            "<section aria-labelledby=\"ports-heading\">\
+             <h2 id=\"ports-heading\" class=\"section-head\">\
+               <button type=\"button\" class=\"section-toggle-btn\" aria-expanded=\"true\" aria-controls=\"ports-section-body\" title=\"Collapse section\">\
+                 <span>Listening Ports ({count})</span>\
+                 <svg viewBox=\"0 0 16 16\" width=\"14\" height=\"14\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><polyline points=\"4 6 8 10 12 6\"/></svg>\
+               </button>\
+             </h2>\
+             <div id=\"ports-section-body\">\
+             <div tabindex=\"0\" aria-label=\"Listening ports table\" class=\"table-wrapper\">\
+             <table><caption class=\"sr-only\">Listening TCP and UDP sockets on this server</caption><thead><tr><th scope=\"col\">Proto</th><th scope=\"col\">Local Address</th><th scope=\"col\">Port</th><th scope=\"col\">PID</th><th scope=\"col\">Process</th></tr></thead><tbody>",
+            count = node.listening_ports.len(),
+        );
+        for p in &node.listening_ports {
+            let pid_str = p
+                .pid
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| "-".to_string());
+            let proc_str = p.process_name.as_deref().unwrap_or("-");
+            let _ = writeln!(
+                html,
+                "<tr><td><code>{proto}</code></td><td><code>{addr}</code></td><td class=\"nowrap\"><strong>{port}</strong></td><td class=\"nowrap\">{pid}</td><td>{proc_name}</td></tr>",
+                proto = escape_html(p.protocol.as_str()),
+                addr = escape_html(&p.local_addr.to_string()),
+                port = p.local_port,
+                pid = escape_html(&pid_str),
+                proc_name = escape_html(proc_str),
+            );
+        }
+        html.push_str("</tbody></table></div></div></section>");
     }
 
     html.push_str("</main></div>\n<script>");

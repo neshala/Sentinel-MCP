@@ -291,6 +291,8 @@ pub struct FleetNodeReport {
     pub endpoints: Vec<EndpointCheckResult>,
     #[serde(default)]
     pub databases: Vec<DatabaseCheckResult>,
+    #[serde(default)]
+    pub listening_ports: Vec<ListeningPort>,
     /// When true, `top_cves` and `eol_findings` were omitted from this heartbeat because they
     /// are unchanged since the previous push; the Hub preserves the previously stored lists.
     #[serde(default)]

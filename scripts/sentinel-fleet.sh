@@ -921,7 +921,7 @@ remote_agent_action() {
                 sleep 2
                 ;;
             upgrade)
-                SENTINEL_VERSION='${ref}' curl -fsSL \"https://raw.githubusercontent.com/neshala/sentinel-monitor/${ref}/scripts/install.sh\" | SENTINEL_VERSION='${ref}' sh >/dev/null
+                curl -fsSL \"https://raw.githubusercontent.com/neshala/sentinel-monitor/${ref}/scripts/install.sh\" | SENTINEL_VERSION='${ref}' sh >/dev/null
                 if [ \"\$has_sd\" -eq 1 ]; then
                     systemctl --user restart sentinel-monitor
                 else
@@ -1036,11 +1036,162 @@ EOF
     "
 }
 
+cmd_init() {
+    echo "=== Sentinel-Monitor Interactive Fleet Setup Wizard ==="
+    echo "This wizard configures a central Fleet Hub (master) over SSH, saves ${ENV_FILE},"
+    echo "and lets you onboard client servers one by one without root privileges."
+    echo ""
+
+    local hub_ssh=""
+    read -r -p "1) Master/Hub SSH host alias (from ~/.ssh/config): " hub_ssh
+    hub_ssh="$(echo "$hub_ssh" | tr -d '[:space:]')"
+    [ -n "$hub_ssh" ] || die "Hub SSH host alias cannot be empty."
+    if ! [[ "$hub_ssh" =~ ^[A-Za-z0-9._-]+$ ]]; then
+        die "Invalid SSH host alias: '$hub_ssh'"
+    fi
+
+    echo "Testing SSH connectivity to '${hub_ssh}'..."
+    local detected_ip=""
+    local remote_short=""
+    detected_ip="$(ssh "${SSH_OPTS[@]}" "$hub_ssh" "hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^(10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|192\.168\.|100\.)' | head -n 1 || true" || true)"
+    remote_short="$(ssh "${SSH_OPTS[@]}" "$hub_ssh" "hostname -s 2>/dev/null || hostname" || die "SSH connection to '${hub_ssh}' failed.")"
+    local default_bind="${detected_ip:-127.0.0.1}:8790"
+
+    local hub_bind=""
+    read -r -p "2) Hub bind address [default: ${default_bind}]: " hub_bind
+    hub_bind="$(echo "$hub_bind" | tr -d '[:space:]')"
+    hub_bind="${hub_bind:-$default_bind}"
+
+    local ref
+    ref="$(resolve_release_tag)"
+    local bearer_tok ingest_tok hmac_sec
+    bearer_tok="$(openssl rand -hex 24 2>/dev/null || python3 -c 'import secrets; print(secrets.token_hex(24))')"
+    ingest_tok="$(openssl rand -hex 24 2>/dev/null || python3 -c 'import secrets; print(secrets.token_hex(24))')"
+    hmac_sec="$(openssl rand -hex 24 2>/dev/null || python3 -c 'import secrets; print(secrets.token_hex(24))')"
+
+    echo "Installing sentinel-monitor ${ref} and configuring Hub on '${hub_ssh}'..."
+    (
+        printf 'BEARER_TOK=%s\nINGEST_TOK=%s\nHMAC_SEC=%s\n' "$bearer_tok" "$ingest_tok" "$hmac_sec"
+    ) | ssh "${SSH_OPTS[@]}" "$hub_ssh" "
+        set -eu
+        IFS= read -r l1; BEARER_TOK=\"\${l1#BEARER_TOK=}\"
+        IFS= read -r l2; INGEST_TOK=\"\${l2#INGEST_TOK=}\"
+        IFS= read -r l3; HMAC_SEC=\"\${l3#HMAC_SEC=}\"
+        CFG_DIR=\"\$HOME/.config/sentinel-monitor\"
+        DATA_DIR=\"\$HOME/.local/share/sentinel-monitor\"
+        mkdir -p \"\$CFG_DIR\" \"\$DATA_DIR\"
+        chmod 700 \"\$CFG_DIR\" \"\$DATA_DIR\"
+        if [ ! -x \"\$HOME/.local/bin/sentinel-monitor\" ]; then
+            curl -fsSL \"https://raw.githubusercontent.com/neshala/sentinel-monitor/${ref}/scripts/install.sh\" | SENTINEL_VERSION='${ref}' sh
+        fi
+        if [ ! -f \"\$CFG_DIR/hub.toml\" ]; then
+            (
+                umask 077
+                cat > \"\$CFG_DIR/hub.toml\" <<EOF
+[server]
+hostname = \"${remote_short}\"
+sqlite_path = \"\$DATA_DIR/fleet-hub.db\"
+auto_update = false
+
+[fleet]
+hub_bind_address = \"${hub_bind}\"
+hub_bearer_token = \"\${BEARER_TOK}\"
+hub_ingest_token = \"\${INGEST_TOK}\"
+hub_hmac_secret = \"\${HMAC_SEC}\"
+stale_after_secs = 300
+EOF
+            )
+            chmod 600 \"\$CFG_DIR/hub.toml\"
+        else
+            echo 'Existing hub.toml found; keeping current tokens.'
+        fi
+        if systemctl --user status >/dev/null 2>&1; then
+            loginctl enable-linger \"\$USER\" >/dev/null 2>&1 || true
+        fi
+        linger=\$(loginctl show-user \"\$USER\" -p Linger 2>/dev/null || echo 'Linger=no')
+        if [ \"\$linger\" = 'Linger=yes' ] && systemctl --user status >/dev/null 2>&1; then
+            mkdir -p \"\$HOME/.config/systemd/user\"
+            cat > \"\$HOME/.config/systemd/user/sentinel-hub.service\" <<UNIT
+[Unit]
+Description=Sentinel-Monitor Central Fleet Hub (Non-Root)
+After=network-online.target
+Wants=network-online.target
+ConditionHost=${remote_short}*
+
+[Service]
+Type=simple
+UMask=0077
+ExecStart=%h/.local/bin/sentinel-monitor --config %h/.config/sentinel-monitor/hub.toml hub
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=default.target
+UNIT
+            systemctl --user daemon-reload
+            systemctl --user enable --now sentinel-hub
+        else
+            nohup \"\$HOME/.local/bin/sentinel-monitor\" --config \"\$CFG_DIR/hub.toml\" hub </dev/null >> \"\$DATA_DIR/hub.log\" 2>&1 &
+        fi
+        sleep 2
+        curl -fsS -o /dev/null -w 'hub_healthz=%{http_code}\n' 'http://${hub_bind}/healthz'
+    "
+
+    # Save local fleet.env
+    mkdir -p "$(dirname "$ENV_FILE")"
+    HUB_SSH="$hub_ssh"
+    HUB_BIND="$hub_bind"
+    local hosts_list=""
+
+    local monitor_hub=""
+    read -r -p "3) Also install monitoring agent on the Hub server '${hub_ssh}' itself? [Y/n]: " monitor_hub
+    if [[ ! "$monitor_hub" =~ ^[Nn]$ ]]; then
+        hosts_list="$hub_ssh"
+        cmd_onboard "$hub_ssh"
+    fi
+
+    echo ""
+    echo "4) Now add client servers to your fleet (enter SSH aliases from ~/.ssh/config)."
+    while true; do
+        local next_host=""
+        read -r -p "   Add server SSH alias (or press Enter to finish): " next_host
+        next_host="$(echo "$next_host" | tr -d '[:space:]')"
+        [ -z "$next_host" ] && break
+        if ! [[ "$next_host" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "   Invalid SSH host alias '${next_host}', skipping."
+            continue
+        fi
+        if cmd_onboard "$next_host"; then
+            case " $hosts_list " in
+                *" $next_host "*) ;;
+                *) hosts_list="${hosts_list:+${hosts_list} }${next_host}" ;;
+            esac
+        fi
+    done
+
+    (
+        umask 077
+        cat > "$ENV_FILE" <<EOF
+HUB_SSH="${HUB_SSH}"
+HUB_BIND="${HUB_BIND}"
+LOCAL_PORT="${LOCAL_PORT:-8790}"
+FLEET_HOSTS="${hosts_list}"
+EOF
+    )
+    chmod 600 "$ENV_FILE"
+    echo ""
+    echo "Fleet setup complete! Saved config to ${ENV_FILE}"
+    echo "  Live Web UI:  $(basename "$0") web"
+    echo "  CLI Status:   $(basename "$0") status"
+    echo "  Add more:     $(basename "$0") onboard <ssh-alias>"
+}
+
 usage() {
     cat <<EOF
 Sentinel-Monitor Fleet Control Helper
 
 Usage:
+  $(basename "$0") init                  Interactive step-by-step Fleet Hub + nodes setup wizard
   $(basename "$0") status                Show live Fleet node table from Hub
   $(basename "$0") web                   Open live auto-refreshing Fleet dashboard in browser
   $(basename "$0") open [output.html]    Save static Fleet HTML snapshot and open in browser
@@ -1062,6 +1213,7 @@ cmd="${1:-help}"
 shift || true
 
 case "$cmd" in
+    init|setup) cmd_init ;;
     status|nodes) cmd_status ;;
     web|live) cmd_web ;;
     open|report) cmd_open "$@" ;;

@@ -1185,6 +1185,7 @@ impl Storage {
                     eol_findings: Vec::new(),
                     endpoints: Vec::new(),
                     databases: Vec::new(),
+                    listening_ports: Vec::new(),
                     security_unchanged: false,
                     security_scan_completed: r.get::<_, i64>(21)? != 0,
                 })
@@ -2446,6 +2447,7 @@ mod tests {
             eol_findings: vec![],
             endpoints: vec![],
             databases: vec![],
+            listening_ports: vec![],
             security_unchanged: false,
             security_scan_completed: true,
         };

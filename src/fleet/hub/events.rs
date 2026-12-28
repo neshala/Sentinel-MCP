@@ -300,6 +300,7 @@ mod tests {
             eol_findings: vec![],
             endpoints: vec![],
             databases: vec![],
+            listening_ports: vec![],
             security_unchanged: false,
             security_scan_completed: true,
         }

@@ -34,7 +34,7 @@ sentinel-monitor report -o report.html            # generate a standalone HTML s
 Install binary + enable persistent non-root `systemd --user` daemon in one line:
 
 ```bash
-SENTINEL_SERVICE=1 curl -fsSL https://raw.githubusercontent.com/neshala/sentinel-monitor/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/neshala/sentinel-monitor/main/scripts/install.sh | SENTINEL_SERVICE=1 sh
 ```
 
 #### Run 24/7 as a Non-Root Background Daemon
@@ -43,7 +43,7 @@ If you already installed the binary and want Sentinel-Monitor to run continuousl
 
 - **Option 1: `systemd --user` (recommended):**
   ```bash
-  SENTINEL_SERVICE=1 curl -fsSL https://raw.githubusercontent.com/neshala/sentinel-monitor/main/scripts/install.sh | sh
+  curl -fsSL https://raw.githubusercontent.com/neshala/sentinel-monitor/main/scripts/install.sh | SENTINEL_SERVICE=1 sh
   systemctl --user status sentinel-monitor
   journalctl --user -u sentinel-monitor -f
   ```
@@ -357,6 +357,7 @@ FLEET_HOSTS="my-hub-host web01 web02 db01"
 Then run:
 
 ```bash
+./scripts/sentinel-fleet.sh init            # Interactive step-by-step Fleet Hub + nodes setup wizard
 ./scripts/sentinel-fleet.sh status          # Live fleet table in terminal
 ./scripts/sentinel-fleet.sh web             # Open live 30s auto-refreshing dashboard via loopback proxy
 ./scripts/sentinel-fleet.sh all-start       # Start Hub + all agents

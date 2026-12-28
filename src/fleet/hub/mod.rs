@@ -1180,6 +1180,26 @@ fn parse_export_query(uri: &Uri) -> (String, Option<Vec<String>>, Option<String>
     (format, hosts, theme)
 }
 
+fn sanitize_export_prefix(raw: &str) -> String {
+    let short = raw.trim().split('.').next().unwrap_or(raw.trim());
+    let cleaned: String = short
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('-');
+    if trimmed.is_empty() {
+        "sentinel".to_string()
+    } else {
+        trimmed.chars().take(40).collect()
+    }
+}
+
 async fn handle_fleet_export(State(state): State<ReadState>, uri: Uri) -> Response {
     let (format, host_filter, theme) = parse_export_query(&uri);
     let storage = state.storage.clone();
@@ -1202,6 +1222,19 @@ async fn handle_fleet_export(State(state): State<ReadState>, uri: Uri) -> Respon
     .await
     .unwrap_or_default();
 
+    let hub_host = sysinfo::System::host_name().unwrap_or_else(|| "sentinel".to_string());
+    let file_prefix = if nodes.len() == 1 {
+        format!(
+            "{}-report-{stamp}",
+            sanitize_export_prefix(&nodes[0].hostname)
+        )
+    } else {
+        format!(
+            "{}-fleet-report-{scope}-{stamp}",
+            sanitize_export_prefix(&hub_host)
+        )
+    };
+
     if format == "json" {
         let now = Utc::now().timestamp();
         let online = nodes
@@ -1223,8 +1256,7 @@ async fn handle_fleet_export(State(state): State<ReadState>, uri: Uri) -> Respon
             "nodes": nodes,
         }))
         .unwrap_or_else(|_| "{}".to_string());
-        let disposition =
-            format!("attachment; filename=\"sentinel-fleet-report-{scope}-{stamp}.json\"");
+        let disposition = format!("attachment; filename=\"{file_prefix}.json\"");
         return (
             [
                 (
@@ -1247,8 +1279,7 @@ async fn handle_fleet_export(State(state): State<ReadState>, uri: Uri) -> Respon
     })
     .await
     .unwrap_or_default();
-    let disposition =
-        format!("attachment; filename=\"sentinel-fleet-report-{scope}-{stamp}.html\"");
+    let disposition = format!("attachment; filename=\"{file_prefix}.html\"");
     (
         [
             (
@@ -1402,6 +1433,7 @@ mod tests {
             }],
             endpoints: vec![],
             databases: vec![],
+            listening_ports: vec![],
             security_unchanged: false,
             security_scan_completed: true,
         };
@@ -1643,7 +1675,7 @@ mod tests {
             .unwrap()
             .to_str()
             .unwrap()
-            .contains("sentinel-fleet-report-selected-"));
+            .contains("web-node-01-report-"));
         let export_json: serde_json::Value = export_json_resp.json().await.unwrap();
         assert_eq!(export_json["node_count"], 1);
         assert_eq!(export_json["nodes"][0]["hostname"], "web-node-01");

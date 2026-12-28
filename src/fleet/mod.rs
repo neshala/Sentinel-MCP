@@ -95,6 +95,7 @@ pub fn build_node_report_with_scan_state(
         eol_findings: eol_findings.to_vec(),
         endpoints: endpoints.to_vec(),
         databases: databases.to_vec(),
+        listening_ports: snapshot.listening_ports.iter().take(100).cloned().collect(),
         security_unchanged: false,
         security_scan_completed,
     }

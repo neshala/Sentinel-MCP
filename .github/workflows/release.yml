@@ -86,9 +86,47 @@ jobs:
           path: dist/sentinel-monitor-${{ matrix.target }}.tar.gz
           if-no-files-found: error
 
+  distro-smoke-test:
+    name: Distro Smoke Test (${{ matrix.distro }})
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        distro:
+          - debian:12-slim
+          - ubuntu:24.04
+          - alpine:3.21
+          - fedora:41
+          - rockylinux:9-minimal
+    steps:
+      - name: Download x86_64 static archive
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: sentinel-monitor-x86_64-unknown-linux-musl
+          path: smoke
+
+      - name: Run non-root smoke test in ${{ matrix.distro }}
+        run: |
+          tar -xzf smoke/sentinel-monitor-x86_64-unknown-linux-musl.tar.gz -C smoke
+          chmod 755 smoke/sentinel-monitor
+          docker run --rm --user 1000:1000 \
+            -e HOME=/tmp \
+            -e SENTINEL_NO_UPDATE_CHECK=1 \
+            -v "$PWD/smoke:/opt/sentinel:ro" \
+            "${{ matrix.distro }}" \
+            /bin/sh -eu -c '
+              /opt/sentinel/sentinel-monitor --version
+              /opt/sentinel/sentinel-monitor --config /opt/sentinel/config.example.toml check-config
+              out=$(/opt/sentinel/sentinel-monitor status --json)
+              echo "$out" | grep -q "\"hostname\""
+              echo "$out" | grep -q "\"cpu_usage_percent\""
+              echo "Non-root smoke test passed on ${{ matrix.distro }}!"
+            '
+
   release:
     name: Package Checksums & Publish Release
-    needs: build
+    needs: [build, distro-smoke-test]
     runs-on: ubuntu-latest
     permissions:
       contents: write
