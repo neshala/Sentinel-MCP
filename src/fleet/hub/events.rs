@@ -15,28 +15,70 @@ fn format_cve_alert_line(c: &CveFinding) -> String {
     }
 }
 
+/// Extract canonical advisory keys for a node report so the Hub can persist them in
+/// `fleet_seen_advisories` and never re-alert on previously seen CVEs/KEVs/EOLs after
+/// transient NVD rate-limits or node restarts.
+pub(super) fn collect_advisory_keys(report: &FleetNodeReport) -> Vec<String> {
+    let mut keys = Vec::with_capacity(report.top_cves.len() + report.eol_findings.len());
+    for c in &report.top_cves {
+        if c.in_kev {
+            keys.push(format!("kev:{}", c.cve_id));
+        }
+        let sev = c.severity.to_ascii_uppercase();
+        if sev == "CRITICAL" || sev == "HIGH" {
+            keys.push(format!("cve:{}:{}", sev, c.cve_id));
+        }
+    }
+    for e in &report.eol_findings {
+        if e.status.is_issue() {
+            keys.push(format!("eol:{}:{}", e.product, e.status.as_str()));
+        }
+    }
+    keys
+}
+
 /// Compare an incoming `FleetNodeReport` against the previously stored report for the same host
 /// and emit deduplicated fleet alert events for newly discovered KEVs, Critical/High CVEs, EOL
 /// transitions, or service outages.
+#[cfg(test)]
 pub(super) fn detect_fleet_events(
     prev: Option<&FleetNodeReport>,
     curr: &FleetNodeReport,
     now: i64,
+) -> Vec<FleetAlertEvent> {
+    detect_fleet_events_with_seen(prev, curr, now, None)
+}
+
+/// Like `detect_fleet_events`, but additionally filters security findings against a persistent
+/// set of genuinely unseen advisory keys (`unseen_keys`) and consolidates all newly discovered
+/// security advisories for a host into at most ONE alert event per scan to prevent alert storms.
+pub(super) fn detect_fleet_events_with_seen(
+    prev: Option<&FleetNodeReport>,
+    curr: &FleetNodeReport,
+    now: i64,
+    unseen_keys: Option<&HashSet<String>>,
 ) -> Vec<FleetAlertEvent> {
     let Some(old) = prev else {
         return Vec::new();
     };
     let mut events = Vec::new();
 
-    // When a newly onboarded node completes its first security scan (`false -> true`),
-    // treat that transition as baseline establishment for CVE/KEV/EOL rather than firing
-    // a false-positive alert storm for every pre-existing finding on the host.
-    // Also short-circuit when the agent sent a delta heartbeat (`security_unchanged = true`)
-    // to avoid allocating CVE/EOL HashSets when nothing changed.
-    let skip_security_diff =
-        curr.security_unchanged || (!old.security_scan_completed && curr.security_scan_completed);
+    // When a newly onboarded node completes its first security scan (`false -> true`), or
+    // transitions from local/offline to its first Hub-side scan (`None -> Some("hub")`),
+    // treat that transition as baseline establishment rather than firing an alert storm.
+    // Also short-circuit when the agent sent a delta heartbeat (`security_unchanged = true`).
+    let first_hub_scan_baseline =
+        old.scan_source.is_none() && curr.scan_source.as_deref() == Some("hub");
+    let skip_security_diff = curr.security_unchanged
+        || (!old.security_scan_completed && curr.security_scan_completed)
+        || first_hub_scan_baseline;
 
     if !skip_security_diff {
+        let is_unseen = |key: String| match unseen_keys {
+            Some(set) => set.contains(&key),
+            None => true,
+        };
+
         let old_kevs: HashSet<&str> = old
             .top_cves
             .iter()
@@ -46,29 +88,12 @@ pub(super) fn detect_fleet_events(
         let new_kevs: Vec<_> = curr
             .top_cves
             .iter()
-            .filter(|c| c.in_kev && !old_kevs.contains(c.cve_id.as_str()))
+            .filter(|c| {
+                c.in_kev
+                    && !old_kevs.contains(c.cve_id.as_str())
+                    && is_unseen(format!("kev:{}", c.cve_id))
+            })
             .collect();
-        if !new_kevs.is_empty() {
-            let preview: Vec<String> = new_kevs
-                .iter()
-                .take(3)
-                .map(|c| format_cve_alert_line(c))
-                .collect();
-            let extra = if new_kevs.len() > 3 {
-                format!(" (+{} more)", new_kevs.len() - 3)
-            } else {
-                String::new()
-            };
-            events.push(FleetAlertEvent {
-                id: 0,
-                created_at: now,
-                hostname: curr.hostname.clone(),
-                severity: "critical".to_string(),
-                category: "kev".to_string(),
-                title: format!("New CISA KEV ({}) on {}", new_kevs.len(), curr.hostname),
-                summary: format!("Actively exploited: {}{}", preview.join(" | "), extra),
-            });
-        }
 
         let old_crits: HashSet<&str> = old
             .top_cves
@@ -83,33 +108,9 @@ pub(super) fn detect_fleet_events(
                 !c.in_kev
                     && c.severity.eq_ignore_ascii_case("CRITICAL")
                     && !old_crits.contains(c.cve_id.as_str())
+                    && is_unseen(format!("cve:CRITICAL:{}", c.cve_id))
             })
             .collect();
-        if !new_crits.is_empty() {
-            let preview: Vec<String> = new_crits
-                .iter()
-                .take(3)
-                .map(|c| format_cve_alert_line(c))
-                .collect();
-            let extra = if new_crits.len() > 3 {
-                format!(" (+{} more)", new_crits.len() - 3)
-            } else {
-                String::new()
-            };
-            events.push(FleetAlertEvent {
-                id: 0,
-                created_at: now,
-                hostname: curr.hostname.clone(),
-                severity: "critical".to_string(),
-                category: "cve".to_string(),
-                title: format!(
-                    "New CRITICAL CVE ({}) on {}",
-                    new_crits.len(),
-                    curr.hostname
-                ),
-                summary: format!("{}{}", preview.join(" | "), extra),
-            });
-        }
 
         let old_highs: HashSet<&str> = old
             .top_cves
@@ -124,29 +125,9 @@ pub(super) fn detect_fleet_events(
                 !c.in_kev
                     && c.severity.eq_ignore_ascii_case("HIGH")
                     && !old_highs.contains(c.cve_id.as_str())
+                    && is_unseen(format!("cve:HIGH:{}", c.cve_id))
             })
             .collect();
-        if !new_highs.is_empty() {
-            let preview: Vec<String> = new_highs
-                .iter()
-                .take(3)
-                .map(|c| format_cve_alert_line(c))
-                .collect();
-            let extra = if new_highs.len() > 3 {
-                format!(" (+{} more)", new_highs.len() - 3)
-            } else {
-                String::new()
-            };
-            events.push(FleetAlertEvent {
-                id: 0,
-                created_at: now,
-                hostname: curr.hostname.clone(),
-                severity: "high".to_string(),
-                category: "cve".to_string(),
-                title: format!("New HIGH CVE ({}) on {}", new_highs.len(), curr.hostname),
-                summary: format!("{}{}", preview.join(" | "), extra),
-            });
-        }
 
         let old_eols: HashSet<(&str, &str)> = old
             .eol_findings
@@ -158,54 +139,109 @@ pub(super) fn detect_fleet_events(
             .eol_findings
             .iter()
             .filter(|e| {
-                e.status.is_issue() && !old_eols.contains(&(e.product.as_str(), e.status.as_str()))
+                e.status.is_issue()
+                    && !old_eols.contains(&(e.product.as_str(), e.status.as_str()))
+                    && is_unseen(format!("eol:{}:{}", e.product, e.status.as_str()))
             })
             .collect();
-        if !new_eols.is_empty() {
-            let preview: Vec<String> = new_eols
-                .iter()
-                .take(3)
-                .map(|e| {
-                    let mut meta = Vec::new();
-                    if let Some(ref latest) = e.latest_in_cycle {
-                        meta.push(format!("latest in cycle: {latest}"));
-                    }
-                    if let Some(ref overall) = e.latest_overall {
-                        if e.latest_in_cycle.as_deref() != Some(overall.as_str()) {
-                            meta.push(format!("latest overall: {overall}"));
-                        }
-                    }
-                    if let Some(ref eol) = e.eol_date {
-                        meta.push(format!("eol: {eol}"));
-                    }
-                    let extra_meta = if meta.is_empty() {
-                        String::new()
-                    } else {
-                        format!("; {}", meta.join(", "))
-                    };
-                    format!(
-                        "{} {} ({}{}) [https://endoflife.date/{}]",
-                        e.product,
-                        e.installed_version,
-                        e.status.as_str(),
-                        extra_meta,
-                        e.product
-                    )
-                })
-                .collect();
-            let extra = if new_eols.len() > 3 {
-                format!(" (+{} more)", new_eols.len() - 3)
+
+        // Consolidate all newly discovered security advisories for this host into ONE alert
+        // per scan so webhooks/chat channels are never flooded with 4 separate notifications.
+        if !new_kevs.is_empty()
+            || !new_crits.is_empty()
+            || !new_highs.is_empty()
+            || !new_eols.is_empty()
+        {
+            let mut title_parts = Vec::new();
+            let mut summary_parts = Vec::new();
+
+            if !new_kevs.is_empty() {
+                title_parts.push(format!("{} CISA KEV", new_kevs.len()));
+                let preview: Vec<String> = new_kevs
+                    .iter()
+                    .take(2)
+                    .map(|c| format_cve_alert_line(c))
+                    .collect();
+                let extra = if new_kevs.len() > 2 {
+                    format!(" (+{} more)", new_kevs.len() - 2)
+                } else {
+                    String::new()
+                };
+                summary_parts.push(format!("KEV: {}{}", preview.join(" | "), extra));
+            }
+            if !new_crits.is_empty() {
+                title_parts.push(format!("{} CRITICAL", new_crits.len()));
+                let preview: Vec<String> = new_crits
+                    .iter()
+                    .take(2)
+                    .map(|c| format_cve_alert_line(c))
+                    .collect();
+                let extra = if new_crits.len() > 2 {
+                    format!(" (+{} more)", new_crits.len() - 2)
+                } else {
+                    String::new()
+                };
+                summary_parts.push(format!("CRITICAL: {}{}", preview.join(" | "), extra));
+            }
+            if !new_highs.is_empty() {
+                title_parts.push(format!("{} HIGH", new_highs.len()));
+                let preview: Vec<String> = new_highs
+                    .iter()
+                    .take(2)
+                    .map(|c| format_cve_alert_line(c))
+                    .collect();
+                let extra = if new_highs.len() > 2 {
+                    format!(" (+{} more)", new_highs.len() - 2)
+                } else {
+                    String::new()
+                };
+                summary_parts.push(format!("HIGH: {}{}", preview.join(" | "), extra));
+            }
+            if !new_eols.is_empty() {
+                title_parts.push(format!("{} EOL/Outdated", new_eols.len()));
+                let preview: Vec<String> = new_eols
+                    .iter()
+                    .take(2)
+                    .map(|e| {
+                        format!(
+                            "{} {} ({}) [https://endoflife.date/{}]",
+                            e.product,
+                            e.installed_version,
+                            e.status.as_str(),
+                            e.product
+                        )
+                    })
+                    .collect();
+                let extra = if new_eols.len() > 2 {
+                    format!(" (+{} more)", new_eols.len() - 2)
+                } else {
+                    String::new()
+                };
+                summary_parts.push(format!("EOL: {}{}", preview.join(" | "), extra));
+            }
+
+            let (severity, category) = if !new_kevs.is_empty() {
+                ("critical", "kev")
+            } else if !new_crits.is_empty() {
+                ("critical", "cve")
+            } else if !new_highs.is_empty() {
+                ("high", "cve")
             } else {
-                String::new()
+                ("warning", "eol")
             };
+
             events.push(FleetAlertEvent {
                 id: 0,
                 created_at: now,
                 hostname: curr.hostname.clone(),
-                severity: "warning".to_string(),
-                category: "eol".to_string(),
-                title: format!("New EOL / Outdated issue on {}", curr.hostname),
-                summary: format!("{}{}", preview.join(" | "), extra),
+                severity: severity.to_string(),
+                category: category.to_string(),
+                title: format!(
+                    "New security findings ({}) on {}",
+                    title_parts.join(", "),
+                    curr.hostname
+                ),
+                summary: summary_parts.join(" ; "),
             });
         }
     }
@@ -374,22 +410,28 @@ mod tests {
         });
 
         let events = detect_fleet_events(Some(&old), &curr, 2_000);
-        assert_eq!(events.len(), 6);
-        assert!(events
+        // All newly discovered security advisories (KEV, CRITICAL, HIGH, EOL) are consolidated
+        // into ONE security alert per host per scan, plus separate endpoint/database outages.
+        assert_eq!(events.len(), 3);
+        let sec = events
             .iter()
-            .any(|e| e.category == "kev" && e.summary.contains("CVE-2026-1000")));
-        assert!(events.iter().any(|e| e.category == "cve"
-            && e.severity == "critical"
-            && e.summary.contains("CVE-2026-2000")
-            && !e.summary.contains("CVE-2026-1000")));
-        assert!(events.iter().any(|e| e.category == "cve"
-            && e.severity == "high"
-            && e.summary.contains("CVE-2026-3000")));
-        assert!(events
-            .iter()
-            .any(|e| e.category == "eol" && e.summary.contains("php 8.1.18")));
+            .find(|e| e.category == "kev" && e.severity == "critical")
+            .expect("consolidated security event");
+        assert!(sec.summary.contains("CVE-2026-1000"));
+        assert!(sec.summary.contains("CVE-2026-2000"));
+        assert!(sec.summary.contains("CVE-2026-3000"));
+        assert!(sec.summary.contains("php 8.1.18"));
         assert!(events.iter().any(|e| e.category == "endpoint"));
         assert!(events.iter().any(|e| e.category == "database"));
+
+        // Passing an empty unseen_keys set suppresses already-seen advisories (anti-flap).
+        let empty_unseen = HashSet::new();
+        let suppressed =
+            detect_fleet_events_with_seen(Some(&old), &curr, 2_000, Some(&empty_unseen));
+        assert_eq!(suppressed.len(), 2);
+        assert!(!suppressed
+            .iter()
+            .any(|e| matches!(e.category.as_str(), "kev" | "cve" | "eol")));
     }
 
     #[test]

@@ -176,6 +176,11 @@ impl TuiApp {
         self.security_scan_completed = storage.last_security_scan_at().ok().flatten().is_some()
             || !self.cve_findings.is_empty()
             || !self.eol_findings.is_empty();
+        if let Ok(persisted_err) = storage.last_scan_error() {
+            if self.last_scan_error.is_none() || persisted_err.is_some() {
+                self.last_scan_error = persisted_err;
+            }
+        }
         self.recent_alerts = storage.recent_alerts(100).unwrap_or_default();
     }
 

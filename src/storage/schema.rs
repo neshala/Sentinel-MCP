@@ -163,6 +163,13 @@ CREATE TABLE IF NOT EXISTS fleet_node_history (
 CREATE INDEX IF NOT EXISTS idx_fleet_node_history_ts
     ON fleet_node_history (ts);
 
+CREATE TABLE IF NOT EXISTS fleet_seen_advisories (
+    hostname TEXT NOT NULL,
+    advisory_key TEXT NOT NULL,
+    first_seen_at INTEGER NOT NULL,
+    PRIMARY KEY (hostname, advisory_key)
+);
+
 CREATE TABLE IF NOT EXISTS app_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL

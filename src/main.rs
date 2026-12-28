@@ -216,10 +216,19 @@ async fn cmd_scan(path: &Path, explicit: bool, json: bool) -> Result<()> {
         return Ok(());
     }
 
-    println!(
-        "Sentinel-Monitor Security Scan Complete ({}ms)",
-        report.duration_ms
-    );
+    if let Some(ref err) = report.scan_error {
+        eprintln!("ERROR: {err}");
+        println!(
+            "Sentinel-Monitor Security Scan INCOMPLETE / FEED ERROR ({}ms)",
+            report.duration_ms
+        );
+        println!("  Scan error:           {err}");
+    } else {
+        println!(
+            "Sentinel-Monitor Security Scan Complete ({}ms)",
+            report.duration_ms
+        );
+    }
     println!("  Inventory packages:   {}", report.inventory_packages);
     println!("  Total CVE findings:   {}", report.total_findings);
     println!("  Newly discovered:     {}", report.newly_discovered.len());

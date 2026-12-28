@@ -2,6 +2,19 @@
 
 All notable changes to Sentinel-Monitor are documented in this file.
 
+## [0.6.17] - 2026-12-28
+
+### Fixed
+- **Eliminated Duplicate & Flapping Fleet Alert Storms:** Added persistent per-host advisory memory (`fleet_seen_advisories` in SQLite) so CVEs, CISA KEVs, and EOL issues never re-alert after transient NVD 2.0 rate limits, node restarts, or Hub-side rescans. First-time Hub-side scans (`None -> Some("hub")`) now seed baseline advisories without firing an alert flood.
+- **Consolidated Security Alerts (1 per Host per Scan):** Combined newly discovered KEV, CRITICAL, HIGH, and EOL findings for a host into a single readable alert notification instead of firing up to 4 separate webhooks per scan.
+- **Explicit External Feed Error Reporting Across CLI, TUI & Web UI:** Tracked every external feed (`CISA KEV`, `OSV.dev`, `endoflife.date`, `NVD 2.0`), persisted `last_scan_error` in SQLite `app_meta`, printed `ERROR:` to `stderr` in `sentinel-monitor scan`, displayed error panels in TUI Overview/Security/EOL tabs, and showed `Feed Error` / `Err` indicators in the Fleet Web UI.
+
+### Security & Performance
+- **Serialized Hub-Side Offline Scans (`Semaphore(1)` + In-Flight Guard):** Prevents concurrent offline node rescans on the Hub from hammering NVD 2.0 concurrently and triggering HTTP 429 throttling.
+- **Strict OS Slug Validation:** Validated `offline_os_target` product and version slugs against a strict allowlist before querying `endoflife.date`.
+- **Native Slack & Discord Webhook Test Support:** Updated `scripts/sentinel-fleet.sh` `_handle_webhook_test` to send native `{"text": ...}` (Slack) and `{"content": ...}` (Discord) test payloads matching `src/alerts/channels.rs`.
+- **Bounded Alert & Event Retention:** Added `alert_history` and `fleet_events` cleanup to `Storage::prune_before()`.
+
 ## [0.6.16] - 2026-12-28
 
 ### Fixed

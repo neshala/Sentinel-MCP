@@ -540,6 +540,28 @@ fn render_security(frame: &mut Frame, area: Rect, app: &TuiApp) {
 }
 
 fn render_eol(frame: &mut Frame, area: Rect, app: &TuiApp) {
+    if app.eol_findings.is_empty() {
+        if let Some(ref err) = app.last_scan_error {
+            let offline_box = Paragraph::new(vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    format!("  Security/EOL feed error: {err}"),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )),
+                Line::from(
+                    "  Lifecycle status could not be verified. Check internet/DNS or press 's' to retry.",
+                ),
+            ])
+            .wrap(Wrap { trim: true })
+            .block(
+                Block::default()
+                    .title(" OS & Runtime Lifecycle (endoflife.date) [OFFLINE / ERROR] ")
+                    .borders(Borders::ALL),
+            );
+            frame.render_widget(offline_box, area);
+            return;
+        }
+    }
     if app.eol_findings.is_empty() && app.scan_in_progress {
         let loading = Paragraph::new(vec![
             Line::from(""),

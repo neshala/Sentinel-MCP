@@ -3,7 +3,7 @@ mod html;
 
 pub use html::{render_fleet_export_html, render_fleet_html, render_fleet_node_html};
 
-use events::detect_fleet_events;
+use events::{collect_advisory_keys, detect_fleet_events_with_seen};
 use html::{FLEET_OVERVIEW_SCRIPT, NODE_REPORT_SCRIPT, THEME_INIT_SCRIPT};
 
 use std::collections::HashMap;
@@ -144,6 +144,8 @@ struct IngestState {
     last_node_ts: Arc<Mutex<HashMap<String, i64>>>,
     last_hub_scan: Arc<Mutex<HashMap<String, i64>>>,
     offline_inventories: Arc<Mutex<HashMap<String, OfflineInventoryEntry>>>,
+    in_flight_hub_scans: Arc<Mutex<std::collections::HashSet<String>>>,
+    hub_scan_sem: Arc<tokio::sync::Semaphore>,
     hub_scan_client: reqwest::Client,
     alerts: Option<Arc<AlertEngine>>,
 }
@@ -530,6 +532,8 @@ pub fn build_hub_router_with_alerts(
         last_node_ts: Arc::new(Mutex::new(HashMap::new())),
         last_hub_scan: Arc::new(Mutex::new(HashMap::new())),
         offline_inventories: Arc::new(Mutex::new(HashMap::new())),
+        in_flight_hub_scans: Arc::new(Mutex::new(std::collections::HashSet::new())),
+        hub_scan_sem: Arc::new(tokio::sync::Semaphore::new(1)),
         hub_scan_client,
         alerts,
     };
@@ -798,6 +802,8 @@ async fn handle_ingest(
     let last_node_ts = state.last_node_ts.clone();
     let last_hub_scan = state.last_hub_scan.clone();
     let offline_inventories = state.offline_inventories.clone();
+    let in_flight_hub_scans = state.in_flight_hub_scans.clone();
+    let hub_scan_sem = state.hub_scan_sem.clone();
     let hub_scan_client = state.hub_scan_client.clone();
     let alerts_engine = state.alerts.clone();
     let storage_for_hub_scan = state.storage.clone();
@@ -908,7 +914,20 @@ async fn handle_ingest(
                         }
                     }
                 }
-                let events = detect_fleet_events(prev.as_ref(), &report, now);
+                let is_baseline = prev.is_none()
+                    || prev.as_ref().is_some_and(|p| {
+                        !p.security_scan_completed && report.security_scan_completed
+                    });
+                let unseen = if !report.security_unchanged && report.scan_error.is_none() {
+                    let keys = collect_advisory_keys(&report);
+                    storage
+                        .filter_new_fleet_advisories(&hostname, &keys, now, is_baseline)
+                        .ok()
+                } else {
+                    None
+                };
+                let events =
+                    detect_fleet_events_with_seen(prev.as_ref(), &report, now, unseen.as_ref());
                 if !events.is_empty() {
                     let _ = storage.insert_fleet_events(&events);
                     if let Some(ref engine) = alerts_engine {
@@ -979,6 +998,8 @@ async fn handle_ingest(
                 hub_scan_client,
                 storage_for_hub_scan,
                 alerts_for_hub_scan,
+                hub_scan_sem,
+                in_flight_hub_scans,
                 target_host,
                 inv,
                 os_target,
@@ -990,15 +1011,26 @@ async fn handle_ingest(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_hub_side_scan(
     hub_scan_client: reqwest::Client,
     storage: Storage,
     alerts: Option<Arc<AlertEngine>>,
+    hub_scan_sem: Arc<tokio::sync::Semaphore>,
+    in_flight_hub_scans: Arc<Mutex<std::collections::HashSet<String>>>,
     target_host: String,
     inv: Vec<crate::models::InventoryPackage>,
     os_target: Option<(String, String)>,
 ) {
+    let inserted = in_flight_hub_scans
+        .lock()
+        .map(|mut set| set.insert(target_host.clone()))
+        .unwrap_or(false);
+    if !inserted {
+        return;
+    }
     tokio::spawn(async move {
+        let _permit = hub_scan_sem.acquire_owned().await.ok();
         info!(hostname = %target_host, packages = inv.len(), "starting Hub-side CVE/EOL scan for offline node");
         let scan_now = Utc::now().timestamp();
         match crate::security::scan_remote_inventory_for_hub(
@@ -1048,7 +1080,17 @@ fn spawn_hub_side_scan(
                         if let Ok((true, _)) =
                             st.upsert_fleet_node_with_history(&node, Some(scan_now), false)
                         {
-                            let events = detect_fleet_events(Some(&prev), &node, scan_now);
+                            let is_baseline = prev.scan_source.is_none();
+                            let keys = collect_advisory_keys(&node);
+                            let unseen = st
+                                .filter_new_fleet_advisories(&host_bg, &keys, scan_now, is_baseline)
+                                .ok();
+                            let events = detect_fleet_events_with_seen(
+                                Some(&prev),
+                                &node,
+                                scan_now,
+                                unseen.as_ref(),
+                            );
                             if !events.is_empty() {
                                 let _ = st.insert_fleet_events(&events);
                                 if let Some(ref engine) = alerts_bg {
@@ -1073,6 +1115,9 @@ fn spawn_hub_side_scan(
             Err(err) => {
                 warn!(hostname = %target_host, error = %err, "Hub-side scan for offline node failed");
             }
+        }
+        if let Ok(mut set) = in_flight_hub_scans.lock() {
+            set.remove(&target_host);
         }
     });
 }
@@ -1128,6 +1173,8 @@ async fn handle_hub_rescan(
             state.hub_scan_client.clone(),
             state.storage.clone(),
             state.alerts.clone(),
+            state.hub_scan_sem.clone(),
+            state.in_flight_hub_scans.clone(),
             host,
             inv,
             os,
@@ -1855,18 +1902,14 @@ mod tests {
         let events = alerts_resp["events"].as_array().unwrap();
         assert_eq!(
             events.len(),
-            2,
-            "expected 1 new KEV + 1 new CRITICAL CVE event"
+            1,
+            "expected 1 consolidated security event containing both new KEV and CRITICAL CVE"
         );
-        assert!(events
-            .iter()
-            .any(|e| e["category"] == "kev"
-                && e["summary"].as_str().unwrap().contains("CVE-2026-99999")));
-        assert!(events
-            .iter()
-            .any(|e| e["category"] == "cve"
-                && e["summary"].as_str().unwrap().contains("CVE-2026-88888")));
-        assert!(alerts_resp["latest_event_id"].as_i64().unwrap() >= 2);
+        let summary = events[0]["summary"].as_str().unwrap();
+        assert_eq!(events[0]["category"], "kev");
+        assert!(summary.contains("CVE-2026-99999"));
+        assert!(summary.contains("CVE-2026-88888"));
+        assert!(alerts_resp["latest_event_id"].as_i64().unwrap() >= 1);
 
         // 3b. Query per-node JSON and per-node full HTML detail report
         let node_json: serde_json::Value = client

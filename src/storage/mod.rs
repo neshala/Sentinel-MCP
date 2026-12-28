@@ -336,6 +336,14 @@ impl Storage {
             "DELETE FROM database_checks WHERE recorded_at < ?1",
             params![cutoff_unix_secs],
         )?;
+        let _ = tx.execute(
+            "DELETE FROM alert_history WHERE recorded_at < ?1",
+            params![cutoff_unix_secs],
+        )?;
+        let _ = tx.execute(
+            "DELETE FROM fleet_events WHERE created_at < ?1",
+            params![cutoff_unix_secs],
+        )?;
         tx.commit()?;
         if snapshots_deleted > 0 || endpoints_deleted > 0 {
             let _ = conn
@@ -1679,6 +1687,83 @@ impl Storage {
                 .optional()?;
             Ok(raw.and_then(|v| v.parse::<i64>().ok()))
         })
+    }
+
+    /// Persist or clear the latest security scan feed error in `app_meta` so CLI, TUI,
+    /// and HTML reports always surface unreachable external feeds across restarts.
+    pub fn set_last_scan_error(&self, err: Option<&str>) -> Result<(), StorageError> {
+        let conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+        match err {
+            Some(msg) if !msg.trim().is_empty() => {
+                conn.execute(
+                    "INSERT INTO app_meta (key, value) VALUES ('last_scan_error', ?1) \
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![msg.trim()],
+                )?;
+            }
+            _ => {
+                conn.execute("DELETE FROM app_meta WHERE key = 'last_scan_error'", [])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Return the latest persisted security scan feed error, if any.
+    pub fn last_scan_error(&self) -> Result<Option<String>, StorageError> {
+        self.with_reader(|conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM app_meta WHERE key = 'last_scan_error'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(raw.filter(|s| !s.trim().is_empty()))
+        })
+    }
+
+    /// Record all seen CVE/EOL advisory keys for `hostname` in `fleet_seen_advisories` and
+    /// return ONLY the keys that had never been recorded before for that host.
+    ///
+    /// When `seed_only` is true or the host has no prior rows in `fleet_seen_advisories`,
+    /// all keys are seeded as the host's baseline and an empty set is returned so existing
+    /// findings never trigger an alert storm.
+    pub fn filter_new_fleet_advisories(
+        &self,
+        hostname: &str,
+        keys: &[String],
+        now: i64,
+        seed_only: bool,
+    ) -> Result<std::collections::HashSet<String>, StorageError> {
+        use std::collections::HashSet;
+        if keys.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let mut conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let had_existing: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM fleet_seen_advisories WHERE hostname = ?1 LIMIT 1)",
+                params![hostname],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|v| v != 0)?;
+
+        let mut newly_seen = HashSet::new();
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO fleet_seen_advisories (hostname, advisory_key, first_seen_at) \
+                 VALUES (?1, ?2, ?3)",
+            )?;
+            for key in keys {
+                let inserted = stmt.execute(params![hostname, key, now])?;
+                if inserted > 0 && had_existing && !seed_only {
+                    newly_seen.insert(key.clone());
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(newly_seen)
     }
 
     /// Query historical fleet aggregate points since `since_ts` (ascending by timestamp).

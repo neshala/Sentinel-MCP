@@ -309,17 +309,39 @@ impl SecurityScanner {
             Err(err) => (Vec::new(), Some(err)),
         };
 
-        // Detect offline / no-DNS / air-gapped hosts so we NEVER silently report C:0 H:0
-        // when external CVE/EOL feeds could not be reached.
-        let external_feeds_unreachable = osv_err.is_some()
-            || (kev_ids.is_empty()
-                && eol_results.is_empty()
-                && (!eol_targets.is_empty() || !nvd::collect_nvd_targets(&inv).is_empty()));
+        // Track every external feed that failed to fetch so CLI, TUI, and Web UI always
+        // surface feed errors instead of silently presenting incomplete or 0-CVE results.
+        let mut failed_feeds: Vec<&'static str> = Vec::new();
+        if kev_ids.is_empty() {
+            failed_feeds.push("CISA KEV");
+        }
+        if osv_err.is_some() {
+            failed_feeds.push("OSV.dev");
+        }
+        if self.config.security.check_eol && !eol_targets.is_empty() && eol_results.is_empty() {
+            failed_feeds.push("endoflife.date");
+        }
+        let nvd_targets_present =
+            self.config.security.check_nvd && !nvd::collect_nvd_targets(&inv).is_empty();
+        if nvd_targets_present && nvd_findings.is_empty() && kev_ids.is_empty() {
+            failed_feeds.push("NVD 2.0");
+        }
+
+        let external_feeds_unreachable = !failed_feeds.is_empty();
 
         let scan_error = if external_feeds_unreachable {
-            let reason = osv_err.unwrap_or_else(|| {
-                "Unable to reach external CVE/EOL feeds (no internet or DNS)".to_string()
-            });
+            let reason = if let Some(ref err) = osv_err {
+                format!(
+                    "Failed to fetch external security feeds ({}): {}",
+                    failed_feeds.join(", "),
+                    err
+                )
+            } else {
+                format!(
+                    "Failed to fetch external security feeds: {} (check internet/DNS or upstream rate limits)",
+                    failed_feeds.join(", ")
+                )
+            };
             let mut compact_inv: Vec<InventoryPackage> = inv
                 .iter()
                 .filter(|p| p.ecosystem == "Runtime")
@@ -342,7 +364,7 @@ impl SecurityScanner {
                     os_target,
                 });
             }
-            tracing::warn!(error = %reason, "host appears offline/air-gapped; flagging scan_error for Hub-side scanning");
+            tracing::warn!(error = %reason, "external security feed fetch failed; flagging scan_error");
             Some(reason)
         } else {
             if let Ok(mut guard) = self.last_offline.lock() {
@@ -367,6 +389,7 @@ impl SecurityScanner {
         let eol_for_db = eol_results.clone();
         let check_eol = self.config.security.check_eol;
         let mark_complete = scan_error.is_none();
+        let scan_error_for_db = scan_error.clone();
 
         let newly_discovered = tokio::task::spawn_blocking(move || {
             let newly = storage_for_db
@@ -380,6 +403,7 @@ impl SecurityScanner {
             if mark_complete {
                 let _ = storage_for_db.set_last_security_scan_at(now_secs);
             }
+            let _ = storage_for_db.set_last_scan_error(scan_error_for_db.as_deref());
             Ok::<_, SecurityScanError>(newly)
         })
         .await
@@ -465,7 +489,21 @@ pub async fn scan_remote_inventory_for_hub(
     let mut eol_targets: Vec<eol::EolTarget> = Vec::new();
     let mut seen_products = std::collections::HashSet::new();
     if let Some((prod, ver)) = os_target {
-        if !prod.is_empty() && !ver.is_empty() && seen_products.insert(prod.clone()) {
+        let valid_prod = !prod.is_empty()
+            && prod.len() <= 32
+            && prod
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+            && prod
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphanumeric());
+        let valid_ver = !ver.is_empty()
+            && ver.len() <= 32
+            && ver.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_' || b == b'+'
+            });
+        if valid_prod && valid_ver && seen_products.insert(prod.clone()) {
             eol_targets.push(eol::EolTarget {
                 product: prod.clone(),
                 installed_version: ver.clone(),

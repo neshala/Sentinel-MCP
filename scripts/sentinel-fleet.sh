@@ -621,16 +621,27 @@ class LoopbackProxy(http.server.BaseHTTPRequestHandler):
             self._send_json(400, {"ok": False, "error": "Invalid webhook destination host"})
             return
 
-        payload = {
-            "event_id": str(uuid.uuid4()),
-            "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "server": host or HUB_SSH or "sentinel-monitor",
-            "category": "info",
-            "severity": "info",
-            "title": f"Sentinel-Monitor Webhook Test ({name})",
-            "summary": f"Test notification sent from Sentinel-Monitor Web UI for webhook '{name}'.",
-            "details": {"test": True, "webhook": name},
-        }
+        lower_url = url.lower()
+        srv = host or HUB_SSH or "sentinel-monitor"
+        if "hooks.slack.com/" in lower_url:
+            payload = {
+                "text": f"*[INFO]* Sentinel-Monitor Webhook Test ({name}) (`{srv}`)\nTest notification sent from Sentinel-Monitor Web UI."
+            }
+        elif "discord.com/api/webhooks/" in lower_url or "discordapp.com/api/webhooks/" in lower_url:
+            payload = {
+                "content": f"**[INFO]** Sentinel-Monitor Webhook Test ({name}) (`{srv}`)\nTest notification sent from Sentinel-Monitor Web UI."
+            }
+        else:
+            payload = {
+                "event_id": str(uuid.uuid4()),
+                "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "server": srv,
+                "category": "info",
+                "severity": "info",
+                "title": f"Sentinel-Monitor Webhook Test ({name})",
+                "summary": f"Test notification sent from Sentinel-Monitor Web UI for webhook '{name}'.",
+                "details": {"test": True, "webhook": name},
+            }
         raw = json.dumps(payload).encode("utf-8")
         host_hdr = parsed.netloc
         headers = {

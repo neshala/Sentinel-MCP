@@ -2470,7 +2470,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
 
     const tdCves = document.createElement('td');
     if (scanErr && crit === 0 && high === 0 && kev === 0) {
-      const chip = makeChip('chip-warn', 'Offline');
+      const chip = makeChip('chip-warn', 'Feed Error');
       chip.title = scanErr;
       tdCves.appendChild(chip);
     } else if (isScanning) {
@@ -2478,7 +2478,9 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     } else {
       const grid = document.createElement('span');
       grid.className = 'cve-grid';
-      if (scanSrc === 'hub') {
+      if (scanErr) {
+        grid.title = `Partial scan warning: ${scanErr}`;
+      } else if (scanSrc === 'hub') {
         grid.title = 'Scanned by Fleet Hub on behalf of offline node';
       }
       grid.appendChild(
@@ -2487,11 +2489,15 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
           : makeSlot('C:0', 'cve-zero')
       );
       grid.appendChild(makeSlot(`H:${high}`, high === 0 ? 'cve-zero' : ''));
-      grid.appendChild(
-        kev > 0
-          ? makeSlot(makeChip('chip-kev', `KEV ${kev}`))
-          : makeSlot('', 'cve-zero')
-      );
+      if (kev > 0) {
+        grid.appendChild(makeSlot(makeChip('chip-kev', `KEV ${kev}`)));
+      } else if (scanErr) {
+        const warnChip = makeChip('chip-warn', 'Err');
+        warnChip.title = scanErr;
+        grid.appendChild(makeSlot(warnChip));
+      } else {
+        grid.appendChild(makeSlot('', 'cve-zero'));
+      }
       tdCves.appendChild(grid);
     }
     tr.appendChild(tdCves);
@@ -3730,7 +3736,7 @@ dialog.settings-modal::backdrop {{ background: rgba(0, 0, 0, 0.55); }}
             && n.kev_cves == 0
         {
             format!(
-                "<td><span class=\"chip chip-warn\" title=\"{}\">Offline</span></td>",
+                "<td><span class=\"chip chip-warn\" title=\"{}\">Feed Error</span></td>",
                 escape_html(
                     n.scan_error
                         .as_deref()
@@ -3740,12 +3746,35 @@ dialog.settings-modal::backdrop {{ background: rgba(0, 0, 0, 0.55); }}
         } else if is_scanning {
             "<td><span class=\"chip chip-scan\">Scanning...</span></td>".to_string()
         } else {
-            let hub_title = if n.scan_source.as_deref() == Some("hub") {
-                " title=\"Scanned by Fleet Hub on behalf of offline node\""
+            let hub_title = if has_scan_error {
+                format!(
+                    " title=\"Partial scan warning: {}\"",
+                    escape_html(
+                        n.scan_error
+                            .as_deref()
+                            .unwrap_or("Security feeds unreachable")
+                    )
+                )
+            } else if n.scan_source.as_deref() == Some("hub") {
+                " title=\"Scanned by Fleet Hub on behalf of offline node\"".to_string()
             } else {
-                ""
+                String::new()
             };
-            format!("<td><span class=\"cve-grid\"{hub_title}>{crit_slot}{high_slot}{kev_slot}</span></td>")
+            let third_slot = if n.kev_cves > 0 {
+                kev_slot
+            } else if has_scan_error {
+                format!(
+                    "<span class=\"cve-slot\"><span class=\"chip chip-warn\" title=\"{}\">Err</span></span>",
+                    escape_html(
+                        n.scan_error
+                            .as_deref()
+                            .unwrap_or("Security feeds unreachable")
+                    )
+                )
+            } else {
+                kev_slot
+            };
+            format!("<td><span class=\"cve-grid\"{hub_title}>{crit_slot}{high_slot}{third_slot}</span></td>")
         };
         let eol_cell = if has_scan_error && n.eol_issues == 0 {
             format!(
