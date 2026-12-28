@@ -109,4 +109,20 @@ pub enum Command {
         #[arg(long)]
         check: bool,
     },
+
+    /// Alerting utilities (e.g. `sentinel-monitor alert test`)
+    Alert {
+        #[command(subcommand)]
+        action: AlertCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AlertCommand {
+    /// Send a test alert to all enabled Telegram and webhook channels in config.toml
+    Test {
+        /// Optionally test only a specific channel ("telegram" or a webhook name)
+        #[arg(long)]
+        channel: Option<String>,
+    },
 }

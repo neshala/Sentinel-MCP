@@ -11,7 +11,7 @@ use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 use sentinel_monitor::alerts::AlertEngine;
-use sentinel_monitor::cli::{Cli, Command};
+use sentinel_monitor::cli::{AlertCommand, Cli, Command};
 use sentinel_monitor::collector::Collector;
 use sentinel_monitor::config::{Config, McpTransport};
 use sentinel_monitor::fleet;
@@ -63,7 +63,89 @@ async fn main() -> Result<()> {
         Command::Update { check } => sentinel_monitor::updater::run_cli_update(check)
             .await
             .map_err(|e| anyhow::anyhow!(e)),
+        Command::Alert { action } => match action {
+            AlertCommand::Test { channel } => {
+                cmd_alert_test(&config_path, explicit_config, channel.as_deref()).await
+            }
+        },
     }
+}
+
+async fn cmd_alert_test(path: &Path, explicit: bool, channel_filter: Option<&str>) -> Result<()> {
+    let cfg = load_config_or_default(path, explicit)?;
+    let hostname = cfg.effective_hostname();
+    let client = reqwest::Client::builder()
+        .use_preconfigured_tls(sentinel_monitor::tls_client_config())
+        .user_agent(concat!("sentinel-monitor/", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("failed to initialize HTTP client for alert test")?;
+
+    let payload = sentinel_monitor::models::AlertPayload {
+        event_id: uuid::Uuid::new_v4().to_string(),
+        timestamp: Utc::now().to_rfc3339(),
+        server: hostname.clone(),
+        category: sentinel_monitor::models::AlertCategory::Metric,
+        severity: sentinel_monitor::config::AlertSeverity::Warning,
+        title: format!("Sentinel-Monitor CLI Alert Test ({hostname})"),
+        summary: format!(
+            "Test notification triggered via `sentinel-monitor alert test` on {hostname}."
+        ),
+        details: serde_json::json!({
+            "test": true,
+            "source": "cli",
+            "version": env!("CARGO_PKG_VERSION"),
+        }),
+    };
+
+    let filter = channel_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let mut attempted = 0usize;
+    let mut failed = 0usize;
+
+    if let Some(ref tg) = cfg.alerts.telegram {
+        let matches = filter.as_deref().is_none_or(|f| f == "telegram");
+        if tg.enabled && matches {
+            attempted += 1;
+            match sentinel_monitor::alerts::channels::send_telegram(&client, tg, &payload).await {
+                Ok(()) => println!("[OK]   telegram"),
+                Err(err) => {
+                    failed += 1;
+                    eprintln!("[FAIL] telegram: {err}");
+                }
+            }
+        }
+    }
+
+    for wh in &cfg.alerts.webhooks {
+        let matches = filter
+            .as_deref()
+            .is_none_or(|f| f == wh.name.to_ascii_lowercase());
+        if wh.enabled && matches {
+            attempted += 1;
+            match sentinel_monitor::alerts::channels::send_webhook(&client, wh, &payload).await {
+                Ok(()) => println!("[OK]   webhook:{}", wh.name),
+                Err(err) => {
+                    failed += 1;
+                    eprintln!("[FAIL] webhook:{}: {err}", wh.name);
+                }
+            }
+        }
+    }
+
+    if attempted == 0 {
+        anyhow::bail!(
+            "no enabled alert channels matched (check [alerts.telegram] / [[alerts.webhooks]] in {})",
+            path.display()
+        );
+    }
+    if failed > 0 {
+        anyhow::bail!("{failed} of {attempted} alert channel(s) failed");
+    }
+    println!("All {attempted} alert channel(s) delivered successfully.");
+    Ok(())
 }
 
 fn init_tracing() {
@@ -792,7 +874,9 @@ async fn cmd_run(path: &Path) -> Result<()> {
                             };
 
                             if let Some(off) = offline {
-                                report.scan_error = Some(off.error);
+                                if !off.error.is_empty() {
+                                    report.scan_error = Some(off.error);
+                                }
                                 if now_ts.saturating_sub(last_offline_inv_sent_at) >= 1800 {
                                     report.offline_inventory = off.inventory;
                                     report.offline_os_target = off.os_target;
@@ -806,7 +890,7 @@ async fn cmd_run(path: &Path) -> Result<()> {
                             {
                                 warn!(error = %err, "failed to push fleet node report to hub");
                             } else {
-                                if report.scan_error.is_some() && !report.offline_inventory.is_empty() {
+                                if !report.offline_inventory.is_empty() {
                                     last_offline_inv_sent_at = now_ts;
                                 } else if scan_done && report.scan_error.is_none() {
                                     if let Some(fp) = fp_opt {

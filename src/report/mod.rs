@@ -799,9 +799,18 @@ code {{
             } else {
                 format!("<code>{}</code>", escape_html(&f.cve_id))
             };
+            let ver_html = if let Some(ref fix) = f.fixed_version {
+                format!(
+                    "<code>{}</code><div class=\"muted\">fix: {}</div>",
+                    escape_html(&f.package_version),
+                    escape_html(fix)
+                )
+            } else {
+                format!("<code>{}</code>", escape_html(&f.package_version))
+            };
             let _ = writeln!(
                 html,
-                "<tr data-sev=\"{sev}\" data-kev=\"{kev}\"><td><span class=\"badge {sev_class}\">{sev}</span>{kev_badge}{ai_badge}</td><td class=\"advisory-cell\">{id_html}</td><td><code>{pkg}</code></td><td><code>{ver}</code></td><td>{eco}</td><td>{summary}</td></tr>",
+                "<tr data-sev=\"{sev}\" data-kev=\"{kev}\"><td><span class=\"badge {sev_class}\">{sev}</span>{kev_badge}{ai_badge}</td><td class=\"advisory-cell\">{id_html}</td><td><code>{pkg}</code></td><td>{ver_html}</td><td>{eco}</td><td>{summary}</td></tr>",
                 sev = escape_html(&sev_upper),
                 kev = if f.in_kev { "1" } else { "0" },
                 sev_class = sev_class,
@@ -809,7 +818,7 @@ code {{
                 ai_badge = ai_badge,
                 id_html = id_html,
                 pkg = escape_html(&f.package_name),
-                ver = escape_html(&f.package_version),
+                ver_html = ver_html,
                 eco = escape_html(&f.ecosystem),
                 summary = escape_html(&f.summary),
             );
@@ -1112,6 +1121,7 @@ mod tests {
                 cve_id: "FEDORA-2026-TEST".to_string(),
                 package_name: "grub2".to_string(),
                 package_version: "2.12".to_string(),
+                fixed_version: None,
                 ecosystem: "Fedora".to_string(),
                 severity: "HIGH".to_string(),
                 in_kev: false,

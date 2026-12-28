@@ -1,0 +1,95 @@
+# Quick local Fleet Hub demo (1 Hub + 2 non-root agent containers).
+# Run:
+#   cd examples/docker-demo && docker compose up
+# Then open:
+#   http://127.0.0.1:8790/report  (Authorization: Bearer demo-read-token)
+# Or test via curl:
+#   curl -H "Authorization: Bearer demo-read-token" http://127.0.0.1:8790/api/v1/nodes
+
+services:
+  hub:
+    image: alpine:3.21
+    hostname: fleet-hub-demo
+    ports:
+      - "127.0.0.1:8790:8790"
+    command:
+      - /bin/sh
+      - -c
+      - |
+        apk add --no-cache curl tar ca-certificates >/dev/null
+        curl -fsSL https://raw.githubusercontent.com/neshala/sentinel-monitor/main/scripts/install.sh | sh
+        mkdir -p /tmp/sentinel
+        cat > /tmp/sentinel/hub.toml <<'EOF'
+        [server]
+        hostname = "fleet-hub-demo"
+        sqlite_path = "/tmp/sentinel/fleet-hub.db"
+        auto_update = false
+
+        [fleet]
+        hub_bind_address = "0.0.0.0:8790"
+        hub_bearer_token = "demo-read-token"
+        hub_ingest_token = "demo-ingest-token"
+        hub_hmac_secret = "demo-hmac-secret"
+        stale_after_secs = 300
+        EOF
+        exec /root/.local/bin/sentinel-monitor --config /tmp/sentinel/hub.toml hub
+
+  web-01:
+    image: debian:12-slim
+    hostname: web-01.demo.local
+    depends_on:
+      - hub
+    command:
+      - /bin/sh
+      - -c
+      - |
+        apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null
+        curl -fsSL https://raw.githubusercontent.com/neshala/sentinel-monitor/main/scripts/install.sh | sh
+        mkdir -p /tmp/sentinel
+        cat > /tmp/sentinel/config.toml <<'EOF'
+        [server]
+        hostname = "web-01.demo.local"
+        tags = ["demo", "web"]
+        sqlite_path = "/tmp/sentinel/agent.db"
+        auto_update = false
+
+        [fleet]
+        push_enabled = true
+        scan_via_hub = true
+        hub_url = "http://hub:8790/api/v1/ingest"
+        hub_token = "demo-ingest-token"
+        hmac_secret = "demo-hmac-secret"
+        push_interval_secs = 15
+        EOF
+        sleep 5
+        exec /root/.local/bin/sentinel-monitor --config /tmp/sentinel/config.toml run
+
+  db-01:
+    image: alpine:3.21
+    hostname: db-01.demo.local
+    depends_on:
+      - hub
+    command:
+      - /bin/sh
+      - -c
+      - |
+        apk add --no-cache curl tar ca-certificates >/dev/null
+        curl -fsSL https://raw.githubusercontent.com/neshala/sentinel-monitor/main/scripts/install.sh | sh
+        mkdir -p /tmp/sentinel
+        cat > /tmp/sentinel/config.toml <<'EOF'
+        [server]
+        hostname = "db-01.demo.local"
+        tags = ["demo", "db"]
+        sqlite_path = "/tmp/sentinel/agent.db"
+        auto_update = false
+
+        [fleet]
+        push_enabled = true
+        scan_via_hub = true
+        hub_url = "http://hub:8790/api/v1/ingest"
+        hub_token = "demo-ingest-token"
+        hmac_secret = "demo-hmac-secret"
+        push_interval_secs = 15
+        EOF
+        sleep 5
+        exec /root/.local/bin/sentinel-monitor --config /tmp/sentinel/config.toml run

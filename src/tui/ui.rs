@@ -438,7 +438,10 @@ fn render_security(frame: &mut Frame, area: Rect, app: &TuiApp) {
                 Cell::from(sev_label).style(severity_style(&sev)),
                 Cell::from(f.cve_id.clone()),
                 Cell::from(f.package_name.clone()),
-                Cell::from(f.package_version.clone()),
+                Cell::from(match f.fixed_version {
+                    Some(ref fix) => format!("{} -> {}", f.package_version, fix),
+                    None => f.package_version.clone(),
+                }),
                 Cell::from(f.ecosystem.clone()),
                 Cell::from(f.summary.clone()),
             ])

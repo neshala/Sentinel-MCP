@@ -107,6 +107,7 @@ pub fn parse_apt_simulated_upgrade(
             cve_id: advisory_id,
             package_name: pkg_name.to_string(),
             package_version: old_version.to_string(),
+            fixed_version: Some(new_version.to_string()),
             ecosystem: ecosystem.to_string(),
             severity: "HIGH".to_string(),
             in_kev: false,

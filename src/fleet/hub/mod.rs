@@ -541,20 +541,12 @@ pub fn build_hub_router_with_alerts(
     let ingest_routes = Router::new()
         .route("/api/v1/ingest", post(handle_ingest))
         .route("/api/v1/hub-rescan", post(handle_hub_rescan))
-        .with_state(ingest_state)
-        .layer(DefaultBodyLimit::max(MAX_INGEST_BODY_BYTES))
-        .layer(middleware::from_fn_with_state(
-            ingest_auth.clone(),
-            hub_auth_middleware,
-        ));
-
-    // Destructive node management is separated from read-only dashboard/MCP Bearer tokens.
-    let admin_routes = Router::new()
         .route(
             "/api/v1/nodes/{hostname}",
             axum::routing::delete(handle_delete_node),
         )
-        .with_state(read_state.clone())
+        .with_state(ingest_state)
+        .layer(DefaultBodyLimit::max(MAX_INGEST_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
             ingest_auth,
             hub_auth_middleware,
@@ -587,7 +579,6 @@ pub fn build_hub_router_with_alerts(
     Router::new()
         .route("/healthz", get(|| async { StatusCode::OK }))
         .merge(ingest_routes)
-        .merge(admin_routes)
         .merge(read_routes)
         .layer(middleware::from_fn_with_state(
             csp,
@@ -1149,8 +1140,25 @@ struct HubRescanRequest {
 
 async fn handle_hub_rescan(
     State(state): State<IngestState>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> (StatusCode, Json<serde_json::Value>) {
+    if let Some(ref secret) = state.hmac_secret {
+        let provided = headers
+            .get("x-sentinel-signature-256")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let expected = compute_hmac_signature(secret, &body);
+        let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+        let expected_tag = hmac::sign(&key, expected.as_bytes());
+        if hmac::verify(&key, provided.as_bytes(), expected_tag.as_ref()).is_err() {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "ok": false, "error": "Invalid or missing HMAC signature" })),
+            );
+        }
+    }
+
     let req: HubRescanRequest = if body.is_empty() {
         HubRescanRequest::default()
     } else {
@@ -1181,11 +1189,27 @@ async fn handle_hub_rescan(
         })
         .unwrap_or_default();
 
+    const MIN_MANUAL_HUB_RESCAN_COOLDOWN_SECS: i64 = 30;
     let now = Utc::now().timestamp();
     let mut queued_hosts = Vec::with_capacity(jobs.len());
+    let mut skipped_cooldown = Vec::new();
     for (host, (inv, os)) in jobs {
-        if let Ok(mut ts_map) = state.last_hub_scan.lock() {
-            ts_map.insert(host.clone(), now);
+        let cooled_down = state
+            .last_hub_scan
+            .lock()
+            .map(|mut ts_map| {
+                let last = ts_map.get(&host).copied().unwrap_or(0);
+                if now.saturating_sub(last) < MIN_MANUAL_HUB_RESCAN_COOLDOWN_SECS {
+                    false
+                } else {
+                    ts_map.insert(host.clone(), now);
+                    true
+                }
+            })
+            .unwrap_or(true);
+        if !cooled_down {
+            skipped_cooldown.push(host);
+            continue;
         }
         queued_hosts.push(host.clone());
         spawn_hub_side_scan(
@@ -1206,7 +1230,10 @@ async fn handle_hub_rescan(
             "ok": true,
             "queued": queued_hosts.len(),
             "hosts": queued_hosts,
-            "message": if queued_hosts.is_empty() {
+            "skipped_cooldown": skipped_cooldown,
+            "message": if queued_hosts.is_empty() && !skipped_cooldown.is_empty() {
+                "Hub rescan recently triggered (30s per-host cooldown active)."
+            } else if queued_hosts.is_empty() {
                 "No offline/air-gapped nodes with cached inventory on the Hub yet."
             } else {
                 "Triggered immediate Hub-side CVE & EOL rescan for offline nodes."
@@ -1308,16 +1335,42 @@ async fn handle_get_node(
 }
 
 async fn handle_delete_node(
-    State(state): State<ReadState>,
+    State(state): State<IngestState>,
+    headers: HeaderMap,
     AxumPath(hostname): AxumPath<String>,
 ) -> Response {
     if !is_valid_hostname(&hostname) {
         return StatusCode::BAD_REQUEST.into_response();
     }
+    if let Some(ref secret) = state.hmac_secret {
+        let provided = headers
+            .get("x-sentinel-signature-256")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let msg = format!("DELETE:/api/v1/nodes/{hostname}");
+        let expected = compute_hmac_signature(secret, msg.as_bytes());
+        let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+        let expected_tag = hmac::sign(&key, expected.as_bytes());
+        if hmac::verify(&key, provided.as_bytes(), expected_tag.as_ref()).is_err() {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+    }
     let storage = state.storage.clone();
     let target = hostname.clone();
     match tokio::task::spawn_blocking(move || storage.delete_fleet_node(&target)).await {
         Ok(Ok(true)) => {
+            if let Ok(mut map) = state.offline_inventories.lock() {
+                map.remove(&hostname);
+            }
+            if let Ok(mut map) = state.last_hub_scan.lock() {
+                map.remove(&hostname);
+            }
+            if let Ok(mut map) = state.last_node_ts.lock() {
+                map.remove(&hostname);
+            }
+            if let Ok(mut set) = state.in_flight_hub_scans.lock() {
+                set.remove(&hostname);
+            }
             info!(hostname = %hostname, "removed node from fleet hub");
             Json(json!({ "ok": true, "deleted": hostname })).into_response()
         }
@@ -1753,6 +1806,7 @@ mod tests {
                 cve_id: "CVE-2024-38474".to_string(),
                 package_name: "httpd".to_string(),
                 package_version: "2.4.55".to_string(),
+                fixed_version: None,
                 ecosystem: "NVD/Runtime".to_string(),
                 severity: "CRITICAL".to_string(),
                 in_kev: true,
@@ -1885,6 +1939,7 @@ mod tests {
             cve_id: "CVE-2026-99999".to_string(),
             package_name: "openssl".to_string(),
             package_version: "3.0.1".to_string(),
+            fixed_version: None,
             ecosystem: "NVD/Runtime".to_string(),
             severity: "CRITICAL".to_string(),
             in_kev: true,
@@ -1897,6 +1952,7 @@ mod tests {
             cve_id: "CVE-2026-88888".to_string(),
             package_name: "php".to_string(),
             package_version: "8.1.18".to_string(),
+            fixed_version: None,
             ecosystem: "NVD/Runtime".to_string(),
             severity: "CRITICAL".to_string(),
             in_kev: false,
@@ -2142,7 +2198,8 @@ mod tests {
             );
         }
 
-        // Verify DELETE /api/v1/nodes/{hostname} rejects read-only bearer token and accepts ingest/admin token
+        // Verify DELETE /api/v1/nodes/{hostname} rejects read-only bearer token, rejects
+        // unsigned admin requests when HMAC is configured, and accepts HMAC-signed admin requests.
         let del_ro = client
             .delete(format!("http://{addr}/api/v1/nodes/web-node-01"))
             .header("Authorization", "Bearer hub-read-token")
@@ -2151,9 +2208,20 @@ mod tests {
             .unwrap();
         assert_eq!(del_ro.status(), StatusCode::UNAUTHORIZED);
 
+        let del_unsigned = client
+            .delete(format!("http://{addr}/api/v1/nodes/web-node-01"))
+            .header("Authorization", "Bearer hub-ingest-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_unsigned.status(), StatusCode::UNAUTHORIZED);
+
+        let del_sig =
+            compute_hmac_signature("shared-hmac-secret", b"DELETE:/api/v1/nodes/web-node-01");
         let del_admin = client
             .delete(format!("http://{addr}/api/v1/nodes/web-node-01"))
             .header("Authorization", "Bearer hub-ingest-token")
+            .header("X-Sentinel-Signature-256", del_sig)
             .send()
             .await
             .unwrap();

@@ -2,6 +2,21 @@
 
 All notable changes to Sentinel-Monitor are documented in this file.
 
+## [0.6.19] - 2026-12-28
+
+### Added
+- **Opt-In Hub-Delegated Scanning (`fleet.scan_via_hub = true`):** Fleet agents sharing an outbound NAT IP (or running without internet access) can optionally delegate all external CVE/EOL lookups to the central Fleet Hub and its shared CPE cache. Defaults to `false` so standalone non-Hub deployments remain 100% independent.
+- **`Fixed in` Versions on CVE Findings:** Extracts patched/fixed versions from OSV.dev and APT advisories, persists `fixed_version` in SQLite `cve_cache` (with automatic schema migration), and surfaces it in Fleet Node Detail HTML, Single-Host Reports, TUI, and alert summaries.
+- **CLI Alert Test Command (`sentinel-monitor alert test [--channel <name>]`):** Send a real test notification to configured Telegram and webhook channels (including native Slack/Discord formatting and HMAC signing) directly from the terminal.
+- **Endpoints & SSL Expiry GUI Editor + Automatic Hub SSL Expiry Alerts:** Manage `[[endpoints]]` checks and `tls_warn_days` from the Settings GUI modal, and receive automatic deduplicated Fleet Hub alerts when any monitored TLS/SSL certificate is expiring (<= 14d) or expired.
+- **Alert Recovery Notifications:** Emits `info` recovery events when failing endpoints or databases return to healthy.
+- **Quick Local Docker Compose Fleet Demo (`examples/docker-demo/docker-compose.yml`):** Spin up a live 1-Hub + 2-node demo locally in seconds.
+
+### Fixed & Security
+- **Patched CVE Cleanup (`cve_cache`):** Automatically purges resolved/patched CVEs from `cve_cache` after every complete, error-free security scan.
+- **HMAC & Cooldown Hardening on Hub Admin Routes:** Enforces `X-Sentinel-Signature-256` verification (when `hub_hmac_secret` is configured) on `POST /api/v1/hub-rescan` and `DELETE /api/v1/nodes/{hostname}`, adds a 30s per-host manual rescan cooldown, and cleans up deleted hosts from all in-memory Hub maps and `fleet_seen_advisories`.
+- **Web UI JS Feedback Fixes:** Fixed `showErrorBanner` -> `showError` and `refreshAlerts` -> `fetchAlerts` in the Fleet Dashboard script, and pre-serialized full Fleet ingest payloads outside the SQLite writer lock.
+
 ## [0.6.18] - 2026-12-28
 
 ### Fixed

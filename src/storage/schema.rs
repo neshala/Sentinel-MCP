@@ -79,6 +79,7 @@ CREATE TABLE IF NOT EXISTS cve_cache (
     cve_id TEXT NOT NULL,
     package_name TEXT NOT NULL,
     package_version TEXT NOT NULL,
+    fixed_version TEXT,
     ecosystem TEXT NOT NULL,
     severity TEXT NOT NULL,
     severity_rank INTEGER NOT NULL DEFAULT 5,

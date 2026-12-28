@@ -161,6 +161,7 @@ pub fn parse_dnf_advisory_output(
             cve_id: advisory_id.to_string(),
             package_name: pkg_name,
             package_version: pkg_version,
+            fixed_version: None,
             ecosystem: ecosystem.to_string(),
             severity,
             in_kev,

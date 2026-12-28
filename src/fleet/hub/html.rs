@@ -1088,7 +1088,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
         for (const delay of [2500, 10000, 25000]) {
           window.setTimeout(() => {
             void refreshNodes(false);
-            void refreshAlerts();
+            void fetchAlerts();
             void fetchHistory();
           }, delay);
         }
@@ -1226,6 +1226,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       group: 'Fleet Hub Push',
       fields: [
         { section: 'fleet', key: 'push_enabled', label: 'Push reports to Hub', type: 'bool', def: 'true' },
+        { section: 'fleet', key: 'scan_via_hub', label: 'Delegate CVE/EOL scans to Hub', type: 'bool', def: 'false' },
         { section: 'fleet', key: 'hub_url', label: 'Hub ingest URL', type: 'text', def: '' },
         { section: 'fleet', key: 'push_interval_secs', label: 'Push interval (s)', type: 'number', def: '60' },
       ],
@@ -1690,7 +1691,157 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     whFs.append(whList, addWhBtn);
     frag.appendChild(whFs);
 
+    // Interactive Endpoints & SSL Certificate Expiry Checks ([[endpoints]]) for agents
+    if (kind !== 'hub') {
+      const epFs = document.createElement('fieldset');
+      epFs.className = 'gui-group';
+      const epLeg = document.createElement('legend');
+      epLeg.textContent = 'Endpoints & SSL Certificate Expiry Checks ([[endpoints]])';
+      epFs.appendChild(epLeg);
+      const epList = document.createElement('div');
+      epList.id = 'gui-endpoints-list';
+      epList.className = 'gui-webhooks-list';
+      for (const ep of parseEndpointsFromToml(toml)) {
+        renderEndpointCard(ep, epList);
+      }
+      const addEpBtn = document.createElement('button');
+      addEpBtn.type = 'button';
+      addEpBtn.className = 'ctrl-btn';
+      addEpBtn.textContent = '+ Add Endpoint / SSL Check';
+      addEpBtn.addEventListener('click', () => {
+        settingsDirty = true;
+        renderEndpointCard({
+          name: 'main-site',
+          kind: 'http',
+          target: 'https://example.com',
+          timeout_secs: 5,
+          tls_warn_days: 14,
+        }, epList);
+      });
+      epFs.append(epList, addEpBtn);
+      frag.appendChild(epFs);
+    }
+
     settingsGuiForm.replaceChildren(frag);
+  }
+
+  function parseEndpointsFromToml(toml) {
+    const lines = String(toml || '').split(/\r?\n/);
+    const items = [];
+    let cur = null;
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (/^\[\[\s*endpoints\s*\]\]$/.test(trimmed)) {
+        cur = { name: '', kind: 'http', target: '', timeout_secs: 5, tls_warn_days: 14 };
+        items.push(cur);
+        continue;
+      }
+      if (/^\[/.test(trimmed)) {
+        cur = null;
+        continue;
+      }
+      if (!cur || !trimmed || trimmed.startsWith('#')) continue;
+      const m = trimmed.match(/^([A-Za-z0-9_]+)\s*=\s*(.+)$/);
+      if (!m) continue;
+      const k = m[1];
+      const v = m[2].trim();
+      if (k === 'name') cur.name = decodeTomlString(v);
+      else if (k === 'kind') cur.kind = decodeTomlString(v).toLowerCase() || 'http';
+      else if (k === 'target' || k === 'url') cur.target = decodeTomlString(v);
+      else if (k === 'timeout_secs') cur.timeout_secs = Math.max(1, parseNonNegInt(v, 5));
+      else if (k === 'tls_warn_days') cur.tls_warn_days = parseNonNegInt(v, 14);
+    }
+    return items;
+  }
+
+  function renderEndpointCard(ep, container) {
+    const card = document.createElement('div');
+    card.className = 'gui-webhook-card gui-endpoint-card';
+    const top = document.createElement('div');
+    top.className = 'gui-webhook-top';
+    const lbl = document.createElement('strong');
+    lbl.textContent = ep.name || 'New Endpoint / SSL Check';
+    const rmBtn = document.createElement('button');
+    rmBtn.type = 'button';
+    rmBtn.className = 'ctrl-btn';
+    rmBtn.textContent = 'Remove';
+    rmBtn.addEventListener('click', () => {
+      settingsDirty = true;
+      card.remove();
+    });
+    top.append(lbl, rmBtn);
+    card.appendChild(top);
+
+    const grid = document.createElement('div');
+    grid.className = 'gui-grid';
+    const fields = [
+      ['name', 'Check name', 'text', ep.name || '', 'e.g. prod-https'],
+      ['kind', 'Probe type', 'select', ep.kind || 'http', '', ['http', 'tcp']],
+      ['target', 'URL or host:port', 'text', ep.target || '', 'https://example.com'],
+      ['tls_warn_days', 'SSL alert days before expiry', 'number', String(ep.tls_warn_days ?? 14), '14'],
+      ['timeout_secs', 'Timeout (s)', 'number', String(ep.timeout_secs ?? 5), '5'],
+    ];
+    for (const [key, lblText, ftype, val, ph, opts] of fields) {
+      const wrap = document.createElement('label');
+      wrap.className = 'gui-field';
+      const sp = document.createElement('span');
+      sp.className = 'gui-label';
+      sp.textContent = lblText;
+      wrap.appendChild(sp);
+      if (ftype === 'select') {
+        const sel = document.createElement('select');
+        sel.className = 'gui-input';
+        sel.dataset.epField = key;
+        for (const optVal of (opts || [])) {
+          const opt = document.createElement('option');
+          opt.value = optVal;
+          opt.textContent = optVal.toUpperCase();
+          if (optVal === val) opt.selected = true;
+          sel.appendChild(opt);
+        }
+        wrap.appendChild(sel);
+      } else {
+        const inp = document.createElement('input');
+        inp.className = 'gui-input';
+        inp.type = ftype;
+        inp.value = val;
+        if (ph) inp.placeholder = ph;
+        inp.dataset.epField = key;
+        wrap.appendChild(inp);
+      }
+      grid.appendChild(wrap);
+    }
+    card.appendChild(grid);
+    container.appendChild(card);
+  }
+
+  function replaceEndpointsInToml(toml, endpoints) {
+    const lines = String(toml || '').split(/\r?\n/);
+    const kept = [];
+    let skipping = false;
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (/^\[\[\s*endpoints\s*\]\]$/.test(trimmed)) {
+        skipping = true;
+        continue;
+      }
+      if (/^\[/.test(trimmed)) {
+        skipping = false;
+      }
+      if (!skipping) kept.push(line);
+    }
+    while (kept.length > 0 && kept[kept.length - 1].trim() === '') kept.pop();
+    for (const ep of endpoints) {
+      if (!ep.target) continue;
+      kept.push('');
+      kept.push('[[endpoints]]');
+      kept.push(`name = ${JSON.stringify(ep.name || 'endpoint')}`);
+      kept.push(`kind = ${JSON.stringify(ep.kind || 'http')}`);
+      kept.push(`target = ${JSON.stringify(ep.target)}`);
+      kept.push(`timeout_secs = ${Math.max(1, parseNonNegInt(ep.timeout_secs, 5))}`);
+      kept.push(`tls_warn_days = ${parseNonNegInt(ep.tls_warn_days, 14)}`);
+    }
+    return `${kept.join('\n')}\n`;
   }
 
   function applyGuiFormToToml() {
@@ -1728,6 +1879,21 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       });
     }
     toml = replaceWebhooksInToml(toml, hooks);
+    if (activeSettingsTarget.kind !== 'hub') {
+      const epCards = settingsGuiForm.querySelectorAll('.gui-endpoint-card');
+      const eps = [];
+      for (const card of epCards) {
+        const get = (k) => card.querySelector(`[data-ep-field="${k}"]`);
+        eps.push({
+          name: (get('name')?.value || '').trim(),
+          kind: (get('kind')?.value || 'http').toLowerCase(),
+          target: (get('target')?.value || '').trim(),
+          tls_warn_days: parseNonNegInt(get('tls_warn_days')?.value, 14),
+          timeout_secs: Math.max(1, parseNonNegInt(get('timeout_secs')?.value, 5)),
+        });
+      }
+      toml = replaceEndpointsInToml(toml, eps);
+    }
     settingsEditor.value = toml;
   }
 
@@ -2156,7 +2322,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
           const err = await resp.json();
           if (err && err.error) msg = err.error;
         } catch (_e) {}
-        showErrorBanner(msg);
+        showError(msg);
         if (btn) btn.disabled = false;
         return;
       }
@@ -2166,7 +2332,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       await refreshNodes(false);
       void fetchHistory();
     } catch (_e) {
-      showErrorBanner(`Network error removing ${hostname}`);
+      showError(`Network error removing ${hostname}`);
       if (btn) btn.disabled = false;
     }
   }
@@ -4302,9 +4468,18 @@ tbody tr:hover {{ background: var(--surface-alt); }}
         } else {
             format!("<td>{}</td>", escape_html(&f.summary))
         };
+        let ver_cell = if let Some(ref fix) = f.fixed_version {
+            format!(
+                "<code>{}</code><div class=\"muted-cell\">fix: {}</div>",
+                escape_html(&f.package_version),
+                escape_html(fix)
+            )
+        } else {
+            format!("<code>{}</code>", escape_html(&f.package_version))
+        };
         let _ = writeln!(
             html,
-            "<tr data-sev=\"{sev}\" data-kev=\"{kev_flag}\"><td class=\"nowrap\"><span class=\"badge {sev_cls}\">{sev}</span>{kev_badge}{ai_badge}</td><td class=\"nowrap\">{id_cell}</td><td><strong>{pkg}</strong></td><td class=\"nowrap\"><code>{ver}</code></td><td class=\"nowrap\">{eco}</td>{summary_cell}</tr>",
+            "<tr data-sev=\"{sev}\" data-kev=\"{kev_flag}\"><td class=\"nowrap\"><span class=\"badge {sev_cls}\">{sev}</span>{kev_badge}{ai_badge}</td><td class=\"nowrap\">{id_cell}</td><td><strong>{pkg}</strong></td><td class=\"nowrap\">{ver_cell}</td><td class=\"nowrap\">{eco}</td>{summary_cell}</tr>",
             sev = escape_html(&sev_upper),
             kev_flag = if f.in_kev { "1" } else { "0" },
             sev_cls = sev_cls,
@@ -4312,7 +4487,7 @@ tbody tr:hover {{ background: var(--surface-alt); }}
             ai_badge = ai_badge,
             id_cell = id_cell,
             pkg = escape_html(&f.package_name),
-            ver = escape_html(&f.package_version),
+            ver_cell = ver_cell,
             eco = escape_html(&f.ecosystem),
             summary_cell = summary_cell,
         );

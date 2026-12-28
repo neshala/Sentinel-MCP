@@ -216,6 +216,54 @@ impl SecurityScanner {
         let now_secs = now.timestamp();
         let today = now.date_naive();
 
+        // Opt-in Hub-delegated scanning: when `fleet.push_enabled && fleet.scan_via_hub`,
+        // collect only local package/runtime inventory and let the central Fleet Hub perform
+        // all external CVE/EOL lookups using its shared CPE cache (zero external API traffic
+        // from this agent). Standalone mode (`scan_via_hub = false`) is completely untouched.
+        if self.config.fleet.push_enabled && self.config.fleet.scan_via_hub {
+            let sec_cfg = self.config.security.clone();
+            let inv = tokio::task::spawn_blocking(move || {
+                tokio::runtime::Handle::current().block_on(inventory::collect_inventory(&sec_cfg))
+            })
+            .await
+            .unwrap_or_default();
+            let mut compact_inv: Vec<InventoryPackage> = inv
+                .iter()
+                .filter(|p| p.ecosystem == "Runtime")
+                .cloned()
+                .collect();
+            for p in &inv {
+                if compact_inv.len() >= MAX_OFFLINE_INVENTORY_ITEMS {
+                    break;
+                }
+                if p.ecosystem != "Runtime" {
+                    compact_inv.push(p.clone());
+                }
+            }
+            let os_target = eol::detect_os_target(Path::new("/etc/os-release"))
+                .map(|t| (t.product, t.installed_version));
+            if let Ok(mut guard) = self.last_offline.lock() {
+                *guard = Some(OfflineScanState {
+                    error: String::new(),
+                    inventory: compact_inv,
+                    os_target,
+                });
+            }
+            return Ok(SecurityScanReport {
+                scanned_at: now_secs,
+                inventory_packages: inv.len(),
+                total_findings: 0,
+                newly_discovered: Vec::new(),
+                kev_matches: 0,
+                ai_watchlist_matches: 0,
+                eol_checked: 0,
+                outdated_or_eol_count: 0,
+                eol_results: Vec::new(),
+                duration_ms: start.elapsed().as_millis() as u64,
+                scan_error: None,
+            });
+        }
+
         let rpm_eco = inventory::detect_rpm_ecosystem(Path::new("/etc/os-release"));
         let dpkg_eco = inventory::detect_dpkg_ecosystem(Path::new("/etc/os-release"));
         let empty_kev = std::collections::HashSet::new();
@@ -401,6 +449,7 @@ impl SecurityScanner {
                 }
             }
             if mark_complete {
+                let _ = storage_for_db.purge_stale_cve_findings(now_secs);
                 let _ = storage_for_db.set_last_security_scan_at(now_secs);
             }
             let _ = storage_for_db.set_last_scan_error(scan_error_for_db.as_deref());
@@ -451,6 +500,11 @@ fn sanitize_and_prioritize_findings(findings: &mut Vec<CveFinding>) {
         f.cve_id = f.cve_id.trim().to_string();
         f.package_name = sanitize_feed_text(&f.package_name, 128);
         f.package_version = sanitize_feed_text(&f.package_version, 64);
+        f.fixed_version = f
+            .fixed_version
+            .as_deref()
+            .map(|v| sanitize_feed_text(v, 64))
+            .filter(|v| !v.is_empty());
         f.ecosystem = sanitize_feed_text(&f.ecosystem, 64);
         f.summary = sanitize_feed_text(&f.summary, 600);
     }

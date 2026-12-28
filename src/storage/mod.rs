@@ -332,7 +332,7 @@ impl Storage {
             "DELETE FROM endpoint_checks WHERE recorded_at < ?1",
             params![cutoff_unix_secs],
         )?;
-        let _ = tx.execute(
+        let db_deleted = tx.execute(
             "DELETE FROM database_checks WHERE recorded_at < ?1",
             params![cutoff_unix_secs],
         )?;
@@ -344,8 +344,13 @@ impl Storage {
             "DELETE FROM fleet_events WHERE created_at < ?1",
             params![cutoff_unix_secs],
         )?;
+        let stale_seen_cutoff = cutoff_unix_secs.saturating_sub(90 * 86_400);
+        let _ = tx.execute(
+            "DELETE FROM fleet_seen_advisories WHERE first_seen_at < ?1",
+            params![stale_seen_cutoff],
+        )?;
         tx.commit()?;
-        if snapshots_deleted > 0 || endpoints_deleted > 0 {
+        if snapshots_deleted > 0 || endpoints_deleted > 0 || db_deleted > 0 {
             let _ = conn
                 .execute_batch("PRAGMA incremental_vacuum(200); PRAGMA wal_checkpoint(TRUNCATE);");
         }
@@ -761,18 +766,18 @@ impl Storage {
             let mut insert_ignore_stmt = tx.prepare_cached(
                 r#"
                 INSERT OR IGNORE INTO cve_cache (
-                    cve_id, package_name, package_version, ecosystem,
+                    cve_id, package_name, package_version, fixed_version, ecosystem,
                     severity, severity_rank, in_kev, ai_watchlist_match, summary,
                     first_seen_at, last_seen_at, raw_json
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, '{}')
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, '{}')
                 "#,
             )?;
             let mut update_stmt = tx.prepare_cached(
                 r#"
                 UPDATE cve_cache
                 SET severity = ?1, severity_rank = ?2, in_kev = ?3, ai_watchlist_match = ?4,
-                    summary = ?5, last_seen_at = ?6
-                WHERE cve_id = ?7 AND package_name = ?8 AND package_version = ?9 AND ecosystem = ?10
+                    summary = ?5, fixed_version = ?6, last_seen_at = ?7
+                WHERE cve_id = ?8 AND package_name = ?9 AND package_version = ?10 AND ecosystem = ?11
                 "#,
             )?;
 
@@ -782,6 +787,7 @@ impl Storage {
                     item.cve_id,
                     item.package_name,
                     item.package_version,
+                    item.fixed_version,
                     item.ecosystem,
                     item.severity,
                     sev_rank,
@@ -801,6 +807,7 @@ impl Storage {
                         i32::from(item.in_kev),
                         i32::from(item.ai_watchlist_match),
                         item.summary,
+                        item.fixed_version,
                         now_secs,
                         item.cve_id,
                         item.package_name,
@@ -813,6 +820,17 @@ impl Storage {
 
         tx.commit()?;
         Ok(newly_discovered)
+    }
+
+    /// Remove stale/patched CVE findings whose `last_seen_at < active_scan_ts` after a
+    /// complete, error-free security scan so patched packages no longer show old CVEs.
+    pub fn purge_stale_cve_findings(&self, active_scan_ts: i64) -> Result<usize, StorageError> {
+        let conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let deleted = conn.execute(
+            "DELETE FROM cve_cache WHERE last_seen_at < ?1",
+            params![active_scan_ts],
+        )?;
+        Ok(deleted)
     }
 
     /// Query cached CVEs using distinct, index-backed SQL statements (zero `OR` optional
@@ -832,6 +850,7 @@ impl Storage {
                 cve_id: r.get(0)?,
                 package_name: r.get(1)?,
                 package_version: r.get(2)?,
+                fixed_version: r.get(10)?,
                 ecosystem: r.get(3)?,
                 severity: r.get(4)?,
                 in_kev: r.get::<_, i32>(5)? != 0,
@@ -850,7 +869,7 @@ impl Storage {
                         r#"
                         SELECT cve_id, package_name, package_version, ecosystem,
                                severity, in_kev, ai_watchlist_match, summary,
-                               first_seen_at, last_seen_at
+                               first_seen_at, last_seen_at, fixed_version
                         FROM cve_cache
                         ORDER BY in_kev DESC, severity_rank ASC, last_seen_at DESC
                         "#,
@@ -864,7 +883,7 @@ impl Storage {
                         r#"
                         SELECT cve_id, package_name, package_version, ecosystem,
                                severity, in_kev, ai_watchlist_match, summary,
-                               first_seen_at, last_seen_at
+                               first_seen_at, last_seen_at, fixed_version
                         FROM cve_cache
                         WHERE in_kev = 1
                         ORDER BY severity_rank ASC, last_seen_at DESC
@@ -879,7 +898,7 @@ impl Storage {
                         r#"
                         SELECT cve_id, package_name, package_version, ecosystem,
                                severity, in_kev, ai_watchlist_match, summary,
-                               first_seen_at, last_seen_at
+                               first_seen_at, last_seen_at, fixed_version
                         FROM cve_cache
                         WHERE severity = ?1
                         ORDER BY in_kev DESC, last_seen_at DESC
@@ -894,7 +913,7 @@ impl Storage {
                         r#"
                         SELECT cve_id, package_name, package_version, ecosystem,
                                severity, in_kev, ai_watchlist_match, summary,
-                               first_seen_at, last_seen_at
+                               first_seen_at, last_seen_at, fixed_version
                         FROM cve_cache
                         WHERE severity = ?1 AND in_kev = 1
                         ORDER BY last_seen_at DESC
@@ -941,6 +960,11 @@ impl Storage {
         record_node_history: bool,
     ) -> Result<(bool, Option<FleetNodeReport>), StorageError> {
         let tags_json = serde_json::to_string(&report.tags)?;
+        let pre_serialized_payload = if !report.security_unchanged {
+            Some(serde_json::to_string(report)?)
+        } else {
+            None
+        };
         let mut conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
         let tx = conn.transaction()?;
 
@@ -963,25 +987,21 @@ impl Storage {
             .as_ref()
             .and_then(|(_, raw)| serde_json::from_str::<FleetNodeReport>(raw).ok());
 
-        let effective_report = if report.security_unchanged {
-            if let Some(ref old) = prev {
-                let mut merged = report.clone();
-                if merged.top_cves.is_empty() {
-                    merged.top_cves = old.top_cves.clone();
-                }
-                if merged.eol_findings.is_empty() {
-                    merged.eol_findings = old.eol_findings.clone();
-                }
-                merged.security_unchanged = false;
-                std::borrow::Cow::Owned(merged)
-            } else {
-                std::borrow::Cow::Borrowed(report)
+        let payload_json = if let Some(pre) = pre_serialized_payload {
+            pre
+        } else if let Some(ref old) = prev {
+            let mut merged = report.clone();
+            if merged.top_cves.is_empty() {
+                merged.top_cves = old.top_cves.clone();
             }
+            if merged.eol_findings.is_empty() {
+                merged.eol_findings = old.eol_findings.clone();
+            }
+            merged.security_unchanged = false;
+            serde_json::to_string(&merged)?
         } else {
-            std::borrow::Cow::Borrowed(report)
+            serde_json::to_string(report)?
         };
-
-        let payload_json = serde_json::to_string(effective_report.as_ref())?;
 
         let updated = tx.execute(
             r#"
@@ -1316,6 +1336,10 @@ impl Storage {
         )?;
         tx.execute(
             "DELETE FROM fleet_events WHERE hostname = ?1",
+            params![hostname],
+        )?;
+        tx.execute(
+            "DELETE FROM fleet_seen_advisories WHERE hostname = ?1",
             params![hostname],
         )?;
         tx.commit()?;
@@ -2207,6 +2231,16 @@ fn apply_schema_and_migrations(conn: &Connection) -> Result<(), StorageError> {
         );
     }
 
+    // Safe migration for pre-v0.6.19 databases lacking `fixed_version` on `cve_cache`.
+    let has_fixed_version: bool = conn
+        .prepare("PRAGMA table_info(cve_cache)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .flatten()
+        .any(|col| col == "fixed_version");
+    if !has_fixed_version {
+        conn.execute("ALTER TABLE cve_cache ADD COLUMN fixed_version TEXT", [])?;
+    }
+
     // Create composite CVE indexes after `severity_rank` is guaranteed to exist on both fresh
     // and migrated pre-v0.5.8 databases.
     conn.execute(
@@ -2494,6 +2528,7 @@ mod tests {
                 cve_id: "CVE-2026-1111".to_string(),
                 package_name: "php".to_string(),
                 package_version: "8.3.1".to_string(),
+                fixed_version: None,
                 ecosystem: "Debian".to_string(),
                 severity: "CRITICAL".to_string(),
                 in_kev: true,
@@ -2506,6 +2541,7 @@ mod tests {
                 cve_id: "CVE-2026-2222".to_string(),
                 package_name: "mcp-helper".to_string(),
                 package_version: "0.2.0".to_string(),
+                fixed_version: None,
                 ecosystem: "npm".to_string(),
                 severity: "HIGH".to_string(),
                 in_kev: false,

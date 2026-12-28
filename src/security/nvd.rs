@@ -593,6 +593,7 @@ fn parse_nvd_response(
             cve_id,
             package_name: target.runtime_name.clone(),
             package_version: target.version.clone(),
+            fixed_version: None,
             ecosystem: "NVD/Runtime".to_string(),
             severity,
             in_kev,

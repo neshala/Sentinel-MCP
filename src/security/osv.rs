@@ -64,6 +64,34 @@ pub struct OsvVulnDetail {
     pub database_specific: Option<serde_json::Value>,
     #[serde(default)]
     pub severity: Vec<OsvSeverityEntry>,
+    #[serde(default)]
+    pub affected: Vec<OsvAffectedEntry>,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct OsvAffectedEntry {
+    #[serde(default)]
+    pub package: Option<OsvAffectedPackage>,
+    #[serde(default)]
+    pub ranges: Vec<OsvRangeEntry>,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct OsvAffectedPackage {
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct OsvRangeEntry {
+    #[serde(default)]
+    pub events: Vec<OsvRangeEvent>,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct OsvRangeEvent {
+    #[serde(default)]
+    pub fixed: Option<String>,
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -293,10 +321,13 @@ pub async fn query_osv_batch(
             .iter()
             .any(|kw| haystack.contains(kw.as_str()));
 
+        let fixed_version = detail.and_then(|d| extract_fixed_version(d, &pkg.name));
+
         findings.push(CveFinding {
             cve_id,
             package_name: pkg.name.clone(),
             package_version: pkg.version.clone(),
+            fixed_version,
             ecosystem: pkg.ecosystem.clone(),
             severity,
             in_kev,
@@ -308,6 +339,35 @@ pub async fn query_osv_batch(
     }
 
     Ok(findings)
+}
+
+/// Extract the first non-empty fixed/patched version for `pkg_name` from OSV `affected[].ranges[].events[].fixed`.
+fn extract_fixed_version(detail: &OsvVulnDetail, pkg_name: &str) -> Option<String> {
+    let mut fallback: Option<String> = None;
+    for aff in &detail.affected {
+        let pkg_matches = aff
+            .package
+            .as_ref()
+            .and_then(|p| p.name.as_deref())
+            .map(|n| n.eq_ignore_ascii_case(pkg_name))
+            .unwrap_or(false);
+        for range in &aff.ranges {
+            for ev in &range.events {
+                if let Some(ref fixed) = ev.fixed {
+                    let trimmed = fixed.trim();
+                    if !trimmed.is_empty() && trimmed != "0" {
+                        if pkg_matches {
+                            return Some(trimmed.to_string());
+                        }
+                        if fallback.is_none() {
+                            fallback = Some(trimmed.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fallback
 }
 
 /// Normalize OSV severity into `CRITICAL` / `HIGH` / `MEDIUM` / `LOW` / `UNKNOWN`.
@@ -536,6 +596,7 @@ mod tests {
             details: None,
             database_specific: Some(json!({ "urgency": "high" })),
             severity: Vec::new(),
+            affected: Vec::new(),
         };
         assert_eq!(extract_severity(&deb_detail), "HIGH");
 
@@ -549,6 +610,7 @@ mod tests {
                 kind: Some("CVSS_V3".to_string()),
                 score: Some("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H".to_string()),
             }],
+            affected: Vec::new(),
         };
         assert_eq!(extract_severity(&cvss_detail), "CRITICAL");
     }

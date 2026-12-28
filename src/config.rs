@@ -571,6 +571,10 @@ impl Default for SecurityConfig {
 #[serde(default)]
 pub struct FleetConfig {
     pub push_enabled: bool,
+    /// When true (requires `push_enabled = true`), skip external CVE/EOL API calls on this agent
+    /// and delegate vulnerability & EOL scanning to the central Fleet Hub using the Hub's shared
+    /// CPE cache. Defaults to `false` so standalone agents work with zero Hub dependency.
+    pub scan_via_hub: bool,
     pub hub_url: Option<String>,
     pub hub_token: Option<String>,
     pub hmac_secret: Option<String>,
@@ -586,6 +590,7 @@ impl Default for FleetConfig {
     fn default() -> Self {
         Self {
             push_enabled: false,
+            scan_via_hub: false,
             hub_url: None,
             hub_token: None,
             hmac_secret: None,

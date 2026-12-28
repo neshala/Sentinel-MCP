@@ -175,6 +175,8 @@ pub struct CveFinding {
     pub cve_id: String,
     pub package_name: String,
     pub package_version: String,
+    #[serde(default)]
+    pub fixed_version: Option<String>,
     pub ecosystem: String,
     /// Normalized severity: `CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, or `UNKNOWN`.
     pub severity: String,

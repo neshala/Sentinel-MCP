@@ -9,17 +9,25 @@ fn format_cve_alert_line(c: &CveFinding) -> String {
     } else {
         format!(" {}", c.package_version)
     };
+    let fix = c
+        .fixed_version
+        .as_deref()
+        .filter(|v| !v.is_empty())
+        .map(|v| format!(" -> fix: {v}"))
+        .unwrap_or_default();
     match advisory_reference_url(&c.cve_id) {
-        Some(url) => format!("{} ({}{}) [{}]", c.cve_id, c.package_name, ver, url),
-        None => format!("{} ({}{})", c.cve_id, c.package_name, ver),
+        Some(url) => format!("{} ({}{}{}) [{}]", c.cve_id, c.package_name, ver, fix, url),
+        None => format!("{} ({}{}{})", c.cve_id, c.package_name, ver, fix),
     }
 }
 
 /// Extract canonical advisory keys for a node report so the Hub can persist them in
-/// `fleet_seen_advisories` and never re-alert on previously seen CVEs/KEVs/EOLs after
-/// transient NVD rate-limits or node restarts.
+/// `fleet_seen_advisories` and never re-alert on previously seen CVEs/KEVs/EOLs/TLS certs
+/// after transient NVD rate-limits or node restarts.
 pub(super) fn collect_advisory_keys(report: &FleetNodeReport) -> Vec<String> {
-    let mut keys = Vec::with_capacity(report.top_cves.len() + report.eol_findings.len());
+    let mut keys = Vec::with_capacity(
+        report.top_cves.len() + report.eol_findings.len() + report.endpoints.len(),
+    );
     for c in &report.top_cves {
         if c.in_kev {
             keys.push(format!("kev:{}", c.cve_id));
@@ -32,6 +40,15 @@ pub(super) fn collect_advisory_keys(report: &FleetNodeReport) -> Vec<String> {
     for e in &report.eol_findings {
         if e.status.is_issue() {
             keys.push(format!("eol:{}:{}", e.product, e.status.as_str()));
+        }
+    }
+    for ep in &report.endpoints {
+        if let Some(days) = ep.tls_cert_days_remaining {
+            if days <= 0 {
+                keys.push(format!("tls:{}:expired", ep.name));
+            } else if days <= 14 {
+                keys.push(format!("tls:{}:expiring", ep.name));
+            }
         }
     }
     keys
@@ -260,6 +277,19 @@ pub(super) fn detect_fleet_events_with_seen(
                 curr.endpoints_unhealthy, curr.endpoints_total
             ),
         });
+    } else if old.endpoints_unhealthy > 0 && curr.endpoints_unhealthy == 0 {
+        events.push(FleetAlertEvent {
+            id: 0,
+            created_at: now,
+            hostname: curr.hostname.clone(),
+            severity: "info".to_string(),
+            category: "endpoint".to_string(),
+            title: format!("Endpoints recovered on {}", curr.hostname),
+            summary: format!(
+                "All {} configured endpoints are healthy again",
+                curr.endpoints_total
+            ),
+        });
     }
 
     if curr.databases_unhealthy > old.databases_unhealthy {
@@ -275,6 +305,81 @@ pub(super) fn detect_fleet_events_with_seen(
                 curr.databases_unhealthy, curr.databases_total
             ),
         });
+    } else if old.databases_unhealthy > 0 && curr.databases_unhealthy == 0 {
+        events.push(FleetAlertEvent {
+            id: 0,
+            created_at: now,
+            hostname: curr.hostname.clone(),
+            severity: "info".to_string(),
+            category: "database".to_string(),
+            title: format!("Databases recovered on {}", curr.hostname),
+            summary: format!(
+                "All {} configured databases are healthy again",
+                curr.databases_total
+            ),
+        });
+    }
+
+    // Automatic SSL/TLS certificate expiry notifications from endpoint probes.
+    for ep in &curr.endpoints {
+        if let Some(days) = ep.tls_cert_days_remaining {
+            let (state, severity, title, summary) = if days <= 0 {
+                (
+                    "expired",
+                    "critical",
+                    format!(
+                        "SSL certificate EXPIRED for {} on {}",
+                        ep.name, curr.hostname
+                    ),
+                    format!(
+                        "TLS certificate for {} ({}) expired {} day(s) ago",
+                        ep.name,
+                        ep.url,
+                        days.abs()
+                    ),
+                )
+            } else if days <= 14 {
+                (
+                    "expiring",
+                    "warning",
+                    format!(
+                        "SSL certificate expiring in {}d for {} on {}",
+                        days, ep.name, curr.hostname
+                    ),
+                    format!(
+                        "TLS certificate for {} ({}) expires in {} day(s)",
+                        ep.name, ep.url, days
+                    ),
+                )
+            } else {
+                continue;
+            };
+            let key = format!("tls:{}:{state}", ep.name);
+            let is_new = match unseen_keys {
+                Some(set) => set.contains(&key),
+                None => !old.endpoints.iter().any(|o| {
+                    o.name == ep.name
+                        && o.tls_cert_days_remaining.is_some_and(|d| {
+                            if days <= 0 {
+                                d <= 0
+                            } else {
+                                d <= 14
+                            }
+                        })
+                }),
+            };
+            if is_new {
+                events.push(FleetAlertEvent {
+                    id: 0,
+                    created_at: now,
+                    hostname: curr.hostname.clone(),
+                    severity: severity.to_string(),
+                    category: "endpoint".to_string(),
+                    title,
+                    summary,
+                });
+            }
+        }
     }
 
     events
@@ -313,6 +418,7 @@ mod tests {
                     cve_id: "CVE-2024-0001".to_string(),
                     package_name: "httpd".to_string(),
                     package_version: "2.4.55".to_string(),
+                    fixed_version: None,
                     ecosystem: "NVD/Runtime".to_string(),
                     severity: "CRITICAL".to_string(),
                     in_kev: true,
@@ -325,6 +431,7 @@ mod tests {
                     cve_id: "CVE-2024-0002".to_string(),
                     package_name: "openssl".to_string(),
                     package_version: "3.0.1".to_string(),
+                    fixed_version: None,
                     ecosystem: "NVD/Runtime".to_string(),
                     severity: "HIGH".to_string(),
                     in_kev: false,
@@ -365,6 +472,7 @@ mod tests {
             cve_id: "CVE-2026-1000".to_string(),
             package_name: "php".to_string(),
             package_version: "8.1.18".to_string(),
+            fixed_version: None,
             ecosystem: "NVD/Runtime".to_string(),
             severity: "CRITICAL".to_string(),
             in_kev: true,
@@ -377,6 +485,7 @@ mod tests {
             cve_id: "CVE-2026-2000".to_string(),
             package_name: "nginx".to_string(),
             package_version: "1.24.0".to_string(),
+            fixed_version: None,
             ecosystem: "NVD/Runtime".to_string(),
             severity: "CRITICAL".to_string(),
             in_kev: false,
@@ -389,6 +498,7 @@ mod tests {
             cve_id: "CVE-2026-3000".to_string(),
             package_name: "git".to_string(),
             package_version: "2.39.0".to_string(),
+            fixed_version: None,
             ecosystem: "NVD/Runtime".to_string(),
             severity: "HIGH".to_string(),
             in_kev: false,
@@ -452,6 +562,7 @@ mod tests {
             cve_id: "CVE-2026-1000".to_string(),
             package_name: "openssl".to_string(),
             package_version: "3.0.1".to_string(),
+            fixed_version: None,
             ecosystem: "NVD/Runtime".to_string(),
             severity: "CRITICAL".to_string(),
             in_kev: true,

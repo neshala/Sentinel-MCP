@@ -154,17 +154,19 @@ cleanup_web() {
 cmd_web() {
     command -v python3 >/dev/null 2>&1 || die "python3 is required for the local loopback dashboard proxy."
 
-    local token admin_token upstream_url
+    local token admin_token hmac_secret upstream_url
     if [ -n "${SENTINEL_LOCAL_UPSTREAM:-}" ]; then
         upstream_url="$SENTINEL_LOCAL_UPSTREAM"
         token="${SENTINEL_LOCAL_TOKEN:-preview-token}"
         admin_token="${SENTINEL_LOCAL_ADMIN_TOKEN:-$token}"
+        hmac_secret="${SENTINEL_LOCAL_HMAC_SECRET:-}"
     else
         require_hub
         token="$(read_hub_token hub_bearer_token)"
         [ -n "$token" ] || die "Could not read hub_bearer_token from $HUB_SSH"
         admin_token="$(read_hub_token hub_ingest_token || true)"
         admin_token="${admin_token:-$token}"
+        hmac_secret="$(read_hub_token hub_hmac_secret || true)"
         upstream_url="http://127.0.0.1:${LOCAL_PORT}"
 
         (
@@ -212,6 +214,7 @@ cmd_web() {
 
     SENTINEL_HUB_TOKEN="$token" \
     SENTINEL_ADMIN_TOKEN="$admin_token" \
+    SENTINEL_HMAC_SECRET="$hmac_secret" \
     SENTINEL_UPSTREAM="$upstream_url" \
     SENTINEL_WEB_PORT="$WEB_PORT" \
     SENTINEL_HUB_SSH="$HUB_SSH" \
@@ -241,6 +244,7 @@ import uuid
 
 TOKEN = os.environ["SENTINEL_HUB_TOKEN"]
 ADMIN_TOKEN = os.environ.get("SENTINEL_ADMIN_TOKEN", TOKEN)
+HMAC_SECRET = os.environ.get("SENTINEL_HMAC_SECRET", "")
 UPSTREAM = os.environ["SENTINEL_UPSTREAM"]
 PORT = int(os.environ["SENTINEL_WEB_PORT"])
 HUB_SSH = os.environ.get("SENTINEL_HUB_SSH", "")
@@ -801,9 +805,17 @@ class LoopbackProxy(http.server.BaseHTTPRequestHandler):
         if not self._check_csrf():
             self._send_json(403, {"ok": False, "error": "Invalid CSRF token"})
             return
+        del_headers = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
+        if HMAC_SECRET:
+            sig = hmac.new(
+                HMAC_SECRET.encode("utf-8"),
+                f"DELETE:{path}".encode("utf-8"),
+                hashlib.sha256,
+            ).hexdigest()
+            del_headers["X-Sentinel-Signature-256"] = f"sha256={sig}"
         req = urllib.request.Request(
             f"{UPSTREAM}{path}",
-            headers={"Authorization": f"Bearer {ADMIN_TOKEN}"},
+            headers=del_headers,
             method="DELETE",
         )
         try:
@@ -836,14 +848,21 @@ PY
 cmd_hub_rescan() {
     require_hub
     local target="${1:-}"
-    local ingest_tok
+    local ingest_tok hmac_sec
     ingest_tok="$(read_hub_token hub_ingest_token)"
     [ -n "$ingest_tok" ] || die "Could not read hub_ingest_token from $HUB_SSH:~/.config/sentinel-monitor/hub.toml"
+    hmac_sec="$(read_hub_token hub_hmac_secret || true)"
     local body="{}"
     if [ -n "$target" ]; then
         body="$(python3 -c 'import json,sys; print(json.dumps({"hostname": sys.argv[1]}))' "$target")"
     fi
-    printf 'header = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\n' "$ingest_tok" \
+    local sig_line=""
+    if [ -n "$hmac_sec" ]; then
+        local sig
+        sig="$(python3 -c 'import hashlib,hmac,sys; print("sha256=" + hmac.new(sys.argv[1].encode(), sys.argv[2].encode(), hashlib.sha256).hexdigest())' "$hmac_sec" "$body")"
+        sig_line="header = \"X-Sentinel-Signature-256: ${sig}\"\n"
+    fi
+    printf "header = \"Authorization: Bearer %s\"\nheader = \"Content-Type: application/json\"\n${sig_line}" "$ingest_tok" \
         | ssh "${SSH_OPTS[@]}" "$HUB_SSH" \
             "curl -fsS -X POST -K - -d '${body}' 'http://${HUB_BIND}/api/v1/hub-rescan'"
     echo ""
