@@ -209,9 +209,39 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &TuiApp) {
         .split(rows[1]);
 
     let (crit, high, med, low, kev) = app.cve_counts();
-    let pending_initial_scan =
-        (app.scan_in_progress || !app.security_scan_completed) && app.cve_findings.is_empty();
-    let sec_card_lines = if pending_initial_scan {
+    let pending_initial_scan = (app.scan_in_progress || !app.security_scan_completed)
+        && app.cve_findings.is_empty()
+        && app.last_scan_error.is_none();
+    let sec_card_lines = if let Some(ref err) = app.last_scan_error {
+        if app.cve_findings.is_empty() {
+            vec![
+                Line::from(Span::styled(
+                    "Offline / Feed Error",
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(
+                    err.as_str(),
+                    Style::default().fg(Color::Yellow),
+                )),
+            ]
+        } else {
+            vec![
+                Line::from(Span::styled(
+                    format!("{} findings (stale/offline)", app.cve_findings.len()),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(vec![
+                    Span::styled(format!("C:{crit} "), Style::default().fg(Color::Red)),
+                    Span::styled(format!("H:{high} "), Style::default().fg(Color::LightRed)),
+                    Span::styled(format!("M:{med} "), Style::default().fg(Color::Yellow)),
+                    Span::styled(format!("L:{low} "), Style::default().fg(Color::Cyan)),
+                    Span::styled(format!("KEV:{kev}"), Style::default().fg(Color::Magenta)),
+                ]),
+            ]
+        }
+    } else if pending_initial_scan {
         vec![
             Line::from(Span::styled(
                 "Scanning CVEs & KEV...",
@@ -477,6 +507,16 @@ fn render_security(frame: &mut Frame, area: Rect, app: &TuiApp) {
                 )),
             ]),
             Line::from(selected.summary.as_str()),
+        ]
+    } else if let Some(ref err) = app.last_scan_error {
+        vec![
+            Line::from(Span::styled(
+                format!("Security feeds unreachable (offline/no DNS): {err}"),
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(
+                "CVE counts are NOT verified. Connect to the internet or use a Fleet Hub to scan on behalf of this node.",
+            ),
         ]
     } else if app.scan_in_progress {
         vec![Line::from(Span::styled(

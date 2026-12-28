@@ -581,19 +581,6 @@ async fn is_distro_managed_binary(binary: &str) -> bool {
                 }
             }
         }
-    } else {
-        for p in &paths {
-            if let Ok(Ok(out)) = timeout(
-                Duration::from_secs(2),
-                Command::new("rpm").arg("-qf").arg(p).output(),
-            )
-            .await
-            {
-                if out.status.success() {
-                    return true;
-                }
-            }
-        }
     }
     false
 }

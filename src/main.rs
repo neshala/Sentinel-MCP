@@ -60,6 +60,9 @@ async fn main() -> Result<()> {
         }
         Command::Tui { refresh_secs } => cmd_tui(&config_path, explicit_config, refresh_secs).await,
         Command::Hub => cmd_hub(&config_path).await,
+        Command::Update { check } => sentinel_monitor::updater::run_cli_update(check)
+            .await
+            .map_err(|e| anyhow::anyhow!(e)),
     }
 }
 
@@ -697,6 +700,7 @@ async fn cmd_run(path: &Path) -> Result<()> {
     let fleet_push_task = if cfg.fleet.push_enabled {
         let cfg_push = cfg.clone();
         let storage_push = storage.clone();
+        let scanner_push = scanner.clone();
         let ct_push = ct.clone();
         let push_interval = Duration::from_secs(cfg.fleet.push_interval_secs.max(10));
         let push_client =
@@ -711,6 +715,7 @@ async fn cmd_run(path: &Path) -> Result<()> {
             let mut ticker = tokio::time::interval(push_interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut last_security_fp: Option<u64> = None;
+            let mut sent_offline_inventory = false;
 
             loop {
                 tokio::select! {
@@ -733,28 +738,41 @@ async fn cmd_run(path: &Path) -> Result<()> {
                         .flatten();
 
                         if let Some((snap, eps, dbs, cves, eols, scan_done)) = bundle {
+                            let offline = scanner_push.offline_state();
                             let fp = fleet::compute_security_fingerprint(&cves, &eols);
-                            let unchanged = scan_done && last_security_fp == Some(fp);
+                            let unchanged = offline.is_none() && scan_done && last_security_fp == Some(fp);
                             let mut report = fleet::build_node_report_with_scan_state(
                                 &cfg_push, &snap, &eps, &dbs, &cves, &eols, scan_done,
                             );
-                            if unchanged {
-                                report.top_cves.clear();
-                                report.eol_findings.clear();
-                                report.security_unchanged = true;
+                            if let Some(off) = offline {
+                                report.scan_error = Some(off.error);
+                                if !sent_offline_inventory {
+                                    report.offline_inventory = off.inventory;
+                                    report.offline_os_target = off.os_target;
+                                }
+                            } else {
+                                sent_offline_inventory = false;
+                                if unchanged {
+                                    report.top_cves.clear();
+                                    report.eol_findings.clear();
+                                    report.security_unchanged = true;
+                                }
                             }
                             if let Err(err) =
                                 fleet::push_node_report(&push_client, &cfg_push.fleet, &report).await
                             {
                                 warn!(error = %err, "failed to push fleet node report to hub");
                             } else {
-                                if scan_done {
+                                if report.scan_error.is_some() && !report.offline_inventory.is_empty() {
+                                    sent_offline_inventory = true;
+                                } else if scan_done && report.scan_error.is_none() {
                                     last_security_fp = Some(fp);
                                 }
                                 info!(
                                     hostname = %report.hostname,
                                     delta_heartbeat = unchanged,
                                     security_scan_completed = scan_done,
+                                    offline = report.scan_error.is_some(),
                                     "pushed fleet node report to hub"
                                 );
                             }

@@ -1151,7 +1151,9 @@ impl Storage {
                     COALESCE(CAST(json_extract(payload_json, '$.low_cves') AS INTEGER), 0),
                     COALESCE(CAST(json_extract(payload_json, '$.kev_cves') AS INTEGER), 0),
                     COALESCE(CAST(json_extract(payload_json, '$.eol_issues') AS INTEGER), 0),
-                    COALESCE(CAST(json_extract(payload_json, '$.security_scan_completed') AS INTEGER), 1)
+                    COALESCE(CAST(json_extract(payload_json, '$.security_scan_completed') AS INTEGER), 1),
+                    CAST(json_extract(payload_json, '$.scan_error') AS TEXT),
+                    CAST(json_extract(payload_json, '$.scan_source') AS TEXT)
                 FROM fleet_nodes
                 ORDER BY hostname ASC
                 "#,
@@ -1188,6 +1190,10 @@ impl Storage {
                     listening_ports: Vec::new(),
                     security_unchanged: false,
                     security_scan_completed: r.get::<_, i64>(21)? != 0,
+                    scan_error: r.get::<_, Option<String>>(22)?.filter(|s| !s.is_empty()),
+                    scan_source: r.get::<_, Option<String>>(23)?.filter(|s| !s.is_empty()),
+                    offline_inventory: Vec::new(),
+                    offline_os_target: None,
                 })
             })?;
             let mut out = Vec::new();
@@ -2450,6 +2456,10 @@ mod tests {
             listening_ports: vec![],
             security_unchanged: false,
             security_scan_completed: true,
+            scan_error: None,
+            scan_source: None,
+            offline_inventory: Vec::new(),
+            offline_os_target: None,
         };
         assert!(storage.upsert_fleet_node(&newer).unwrap());
 

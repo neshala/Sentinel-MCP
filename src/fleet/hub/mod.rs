@@ -11,6 +11,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use aws_lc_rs::hmac;
 use axum::{
     body::Bytes,
     extract::{ConnectInfo, DefaultBodyLimit, Path as AxumPath, Request, State},
@@ -21,7 +22,6 @@ use axum::{
     Router,
 };
 use chrono::Utc;
-use hmac::{Hmac, Mac};
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{CallToolResult, ContentBlock, ServerCapabilities, ServerConfig},
@@ -33,7 +33,6 @@ use rmcp::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use sha2::Sha256;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -47,8 +46,6 @@ use crate::models::{
 };
 use crate::report::{csp_sha256_source, SHARED_UI_JS};
 use crate::storage::Storage;
-
-type HmacSha256 = Hmac<Sha256>;
 
 const AUTH_FAIL_WINDOW: Duration = Duration::from_secs(60);
 const MAX_AUTH_FAILURES_PER_WINDOW: u32 = 20;
@@ -115,10 +112,10 @@ impl HubAuthState {
         hmac_key[..16].copy_from_slice(Uuid::new_v4().as_bytes());
         hmac_key[16..].copy_from_slice(Uuid::new_v4().as_bytes());
 
-        let mut mac = HmacSha256::new_from_slice(&hmac_key).expect("HMAC accepts 32-byte keys");
-        mac.update(expected_token.as_bytes());
+        let key = hmac::Key::new(hmac::HMAC_SHA256, &hmac_key);
+        let tag = hmac::sign(&key, expected_token.as_bytes());
         let mut expected_digest = [0u8; 32];
-        expected_digest.copy_from_slice(&mac.finalize().into_bytes());
+        expected_digest.copy_from_slice(tag.as_ref());
 
         Self {
             hmac_key,
@@ -128,10 +125,8 @@ impl HubAuthState {
     }
 
     fn verify(&self, provided: &str) -> bool {
-        let mut mac =
-            HmacSha256::new_from_slice(&self.hmac_key).expect("HMAC accepts 32-byte keys");
-        mac.update(provided.as_bytes());
-        mac.verify_slice(&self.expected_digest).is_ok()
+        let key = hmac::Key::new(hmac::HMAC_SHA256, &self.hmac_key);
+        hmac::verify(&key, provided.as_bytes(), &self.expected_digest).is_ok()
     }
 }
 
@@ -142,6 +137,8 @@ struct IngestState {
     stale_after_secs: i64,
     last_agg_ts: Arc<std::sync::atomic::AtomicI64>,
     last_node_ts: Arc<Mutex<HashMap<String, i64>>>,
+    last_hub_scan: Arc<Mutex<HashMap<String, i64>>>,
+    hub_scan_client: reqwest::Client,
     alerts: Option<Arc<AlertEngine>>,
 }
 
@@ -513,12 +510,20 @@ pub fn build_hub_router_with_alerts(
         storage: storage.clone(),
         stale_after_secs,
     };
+    let hub_scan_client = reqwest::Client::builder()
+        .use_preconfigured_tls(crate::tls_client_config())
+        .user_agent(concat!("sentinel-monitor/", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("valid Hub security scan HTTP client");
     let ingest_state = IngestState {
         storage,
         hmac_secret: hmac_secret.filter(|s| !s.trim().is_empty()).map(Arc::new),
         stale_after_secs,
         last_agg_ts: Arc::new(std::sync::atomic::AtomicI64::new(0)),
         last_node_ts: Arc::new(Mutex::new(HashMap::new())),
+        last_hub_scan: Arc::new(Mutex::new(HashMap::new())),
+        hub_scan_client,
         alerts,
     };
 
@@ -527,16 +532,25 @@ pub fn build_hub_router_with_alerts(
         .with_state(ingest_state)
         .layer(DefaultBodyLimit::max(MAX_INGEST_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
+            ingest_auth.clone(),
+            hub_auth_middleware,
+        ));
+
+    // Destructive node management is separated from read-only dashboard/MCP Bearer tokens.
+    let admin_routes = Router::new()
+        .route(
+            "/api/v1/nodes/{hostname}",
+            axum::routing::delete(handle_delete_node),
+        )
+        .with_state(read_state.clone())
+        .layer(middleware::from_fn_with_state(
             ingest_auth,
             hub_auth_middleware,
         ));
 
     let read_routes = Router::new()
         .route("/api/v1/nodes", get(handle_list_nodes))
-        .route(
-            "/api/v1/nodes/{hostname}",
-            get(handle_get_node).delete(handle_delete_node),
-        )
+        .route("/api/v1/nodes/{hostname}", get(handle_get_node))
         .route("/api/v1/alerts", get(handle_list_alerts))
         .route("/api/v1/history", get(handle_list_history))
         .route("/api/v1/export", get(handle_fleet_export))
@@ -561,6 +575,7 @@ pub fn build_hub_router_with_alerts(
     Router::new()
         .route("/healthz", get(|| async { StatusCode::OK }))
         .merge(ingest_routes)
+        .merge(admin_routes)
         .merge(read_routes)
         .layer(middleware::from_fn_with_state(
             csp,
@@ -773,26 +788,30 @@ async fn handle_ingest(
     let stale_after = state.stale_after_secs;
     let last_agg_ts = state.last_agg_ts.clone();
     let last_node_ts = state.last_node_ts.clone();
+    let last_hub_scan = state.last_hub_scan.clone();
+    let hub_scan_client = state.hub_scan_client.clone();
     let alerts_engine = state.alerts.clone();
+    let storage_for_hub_scan = state.storage.clone();
+    let alerts_for_hub_scan = state.alerts.clone();
 
     // Offload HMAC verification, JSON deserialization, and SQLite write to blocking pool
     // so large fleet payloads never stall Tokio async worker threads.
-    match tokio::task::spawn_blocking(move || {
+    let result = tokio::task::spawn_blocking(move || {
         if let Some(ref secret) = hmac_secret {
             let expected = compute_hmac_signature(secret, &body);
             let verifier = HubAuthState::new(&expected);
             if !verifier.verify(&provided_sig) {
                 warn!("fleet ingest rejected due to invalid X-Sentinel-Signature-256");
-                return StatusCode::UNAUTHORIZED;
+                return (StatusCode::UNAUTHORIZED, None);
             }
         }
 
         let Ok(mut report) = serde_json::from_slice::<FleetNodeReport>(&body) else {
-            return StatusCode::BAD_REQUEST;
+            return (StatusCode::BAD_REQUEST, None);
         };
         if !is_valid_hostname(&report.hostname) {
             warn!("fleet ingest rejected due to invalid hostname");
-            return StatusCode::BAD_REQUEST;
+            return (StatusCode::BAD_REQUEST, None);
         }
         report.sentinel_version = sanitize_version_field(&report.sentinel_version);
         if report.sentinel_version.is_empty() {
@@ -814,7 +833,33 @@ async fn handle_ingest(
                 now = now,
                 "fleet ingest rejected due to out-of-window reported_at timestamp"
             );
-            return StatusCode::BAD_REQUEST;
+            return (StatusCode::BAD_REQUEST, None);
+        }
+
+        // Extract optional offline inventory before persisting so SQLite stays compact.
+        let offline_inv = std::mem::take(&mut report.offline_inventory);
+        let offline_os = report.offline_os_target.take();
+
+        // If this node is offline/air-gapped but the Hub already completed a Hub-side scan for it,
+        // preserve the Hub-scanned CVE/EOL results on subsequent heartbeats.
+        if report.scan_error.is_some() {
+            if let Ok(Some(prev_stored)) = storage.get_fleet_node(&report.hostname) {
+                if prev_stored.scan_source.as_deref() == Some("hub")
+                    && prev_stored.scan_error.is_none()
+                {
+                    report.critical_cves = prev_stored.critical_cves;
+                    report.high_cves = prev_stored.high_cves;
+                    report.medium_cves = prev_stored.medium_cves;
+                    report.low_cves = prev_stored.low_cves;
+                    report.kev_cves = prev_stored.kev_cves;
+                    report.eol_issues = prev_stored.eol_issues;
+                    report.top_cves = prev_stored.top_cves;
+                    report.eol_findings = prev_stored.eol_findings;
+                    report.scan_error = None;
+                    report.scan_source = Some("hub".to_string());
+                    report.security_scan_completed = true;
+                }
+            }
         }
 
         let record_node_hist = last_node_ts
@@ -860,22 +905,127 @@ async fn handle_ingest(
                 {
                     let _ = storage.record_fleet_history_if_due(now, stale_after);
                 }
+                let hub_scan_job = if !offline_inv.is_empty() {
+                    let should_scan = last_hub_scan
+                        .lock()
+                        .map(|mut map| {
+                            let last = map.get(&hostname).copied().unwrap_or(0);
+                            if now.saturating_sub(last) >= 6 * 3600 {
+                                map.insert(hostname.clone(), now);
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
+                    if should_scan {
+                        Some((hostname.clone(), offline_inv, offline_os))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 info!(hostname = %hostname, "ingested fleet node report");
-                StatusCode::ACCEPTED
+                (StatusCode::ACCEPTED, hub_scan_job)
             }
             Ok((false, _)) => {
                 warn!(hostname = %hostname, "fleet hub reached maximum tracked node capacity");
-                StatusCode::INSUFFICIENT_STORAGE
+                (StatusCode::INSUFFICIENT_STORAGE, None)
             }
             Err(err) => {
                 warn!(hostname = %hostname, error = %err, "failed to store fleet node report");
-                StatusCode::INTERNAL_SERVER_ERROR
+                (StatusCode::INTERNAL_SERVER_ERROR, None)
             }
         }
     })
-    .await
-    {
-        Ok(status) => status,
+    .await;
+
+    match result {
+        Ok((status, Some((target_host, inv, os_target)))) => {
+            tokio::spawn(async move {
+                info!(hostname = %target_host, packages = inv.len(), "starting Hub-side CVE/EOL scan for offline node");
+                let scan_now = Utc::now().timestamp();
+                match crate::security::scan_remote_inventory_for_hub(
+                    &hub_scan_client,
+                    &inv,
+                    os_target.as_ref(),
+                    scan_now,
+                )
+                .await
+                {
+                    Ok((cves, eols)) => {
+                        let st = storage_for_hub_scan.clone();
+                        let host_bg = target_host.clone();
+                        let alerts_bg = alerts_for_hub_scan.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Ok(Some(mut node)) = st.get_fleet_node(&host_bg) {
+                                let prev = node.clone();
+                                let mut crit = 0;
+                                let mut high = 0;
+                                let mut med = 0;
+                                let mut low = 0;
+                                let mut kev = 0;
+                                for f in &cves {
+                                    if f.in_kev {
+                                        kev += 1;
+                                    }
+                                    match f.severity.to_ascii_uppercase().as_str() {
+                                        "CRITICAL" => crit += 1,
+                                        "HIGH" => high += 1,
+                                        "MEDIUM" => med += 1,
+                                        "LOW" => low += 1,
+                                        _ => {}
+                                    }
+                                }
+                                node.critical_cves = crit;
+                                node.high_cves = high;
+                                node.medium_cves = med;
+                                node.low_cves = low;
+                                node.kev_cves = kev;
+                                node.eol_issues =
+                                    eols.iter().filter(|e| e.status.is_issue()).count();
+                                node.top_cves = cves.into_iter().take(500).collect();
+                                node.eol_findings = eols;
+                                node.scan_error = None;
+                                node.scan_source = Some("hub".to_string());
+                                node.security_scan_completed = true;
+                                node.security_unchanged = false;
+                                if let Ok((true, _)) =
+                                    st.upsert_fleet_node_with_history(&node, Some(scan_now), false)
+                                {
+                                    let events = detect_fleet_events(Some(&prev), &node, scan_now);
+                                    if !events.is_empty() {
+                                        let _ = st.insert_fleet_events(&events);
+                                        if let Some(ref engine) = alerts_bg {
+                                            let pending: Vec<PendingAlert> = events
+                                                .iter()
+                                                .map(fleet_event_to_pending_alert)
+                                                .collect();
+                                            engine.dispatch_all(pending);
+                                        }
+                                    }
+                                    info!(
+                                        hostname = %host_bg,
+                                        crit = node.critical_cves,
+                                        high = node.high_cves,
+                                        kev = node.kev_cves,
+                                        eol = node.eol_issues,
+                                        "completed Hub-side CVE/EOL scan for offline node"
+                                    );
+                                }
+                            }
+                        })
+                        .await;
+                    }
+                    Err(err) => {
+                        warn!(hostname = %target_host, error = %err, "Hub-side scan for offline node failed");
+                    }
+                }
+            });
+            status
+        }
+        Ok((status, None)) => status,
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
@@ -1045,6 +1195,8 @@ async fn handle_list_nodes(State(state): State<ReadState>) -> Json<serde_json::V
                 "endpoints_unhealthy": n.endpoints_unhealthy,
                 "databases_unhealthy": n.databases_unhealthy,
                 "security_scan_completed": n.security_scan_completed,
+                "scan_error": n.scan_error,
+                "scan_source": n.scan_source,
             })
         })
         .collect();
@@ -1241,20 +1393,25 @@ async fn handle_fleet_export(State(state): State<ReadState>, uri: Uri) -> Respon
             .iter()
             .filter(|n| now.saturating_sub(n.reported_at) <= stale_after)
             .count();
-        let body = serde_json::to_string_pretty(&json!({
-            "generated_at": Utc::now().to_rfc3339(),
-            "hub_version": env!("CARGO_PKG_VERSION"),
-            "scope": scope,
-            "node_count": nodes.len(),
-            "online_count": online,
-            "summary": {
-                "critical_cves": nodes.iter().map(|n| n.critical_cves).sum::<usize>(),
-                "high_cves": nodes.iter().map(|n| n.high_cves).sum::<usize>(),
-                "kev_cves": nodes.iter().map(|n| n.kev_cves).sum::<usize>(),
-                "eol_issues": nodes.iter().map(|n| n.eol_issues).sum::<usize>(),
-            },
-            "nodes": nodes,
-        }))
+        let scope_owned = scope.to_string();
+        let body = tokio::task::spawn_blocking(move || {
+            serde_json::to_string_pretty(&json!({
+                "generated_at": Utc::now().to_rfc3339(),
+                "hub_version": env!("CARGO_PKG_VERSION"),
+                "scope": scope_owned,
+                "node_count": nodes.len(),
+                "online_count": online,
+                "summary": {
+                    "critical_cves": nodes.iter().map(|n| n.critical_cves).sum::<usize>(),
+                    "high_cves": nodes.iter().map(|n| n.high_cves).sum::<usize>(),
+                    "kev_cves": nodes.iter().map(|n| n.kev_cves).sum::<usize>(),
+                    "eol_issues": nodes.iter().map(|n| n.eol_issues).sum::<usize>(),
+                },
+                "nodes": nodes,
+            }))
+            .unwrap_or_else(|_| "{}".to_string())
+        })
+        .await
         .unwrap_or_else(|_| "{}".to_string());
         let disposition = format!("attachment; filename=\"{file_prefix}.json\"");
         return (
@@ -1436,6 +1593,10 @@ mod tests {
             listening_ports: vec![],
             security_unchanged: false,
             security_scan_completed: true,
+            scan_error: None,
+            scan_source: None,
+            offline_inventory: vec![],
+            offline_os_target: None,
         };
 
         // 1. Push with wrong HMAC secret -> rejected 401
@@ -1799,6 +1960,23 @@ mod tests {
                 "MCP tool {tool_name} response missing {expected_needle}: {call_body}"
             );
         }
+
+        // Verify DELETE /api/v1/nodes/{hostname} rejects read-only bearer token and accepts ingest/admin token
+        let del_ro = client
+            .delete(format!("http://{addr}/api/v1/nodes/web-node-01"))
+            .header("Authorization", "Bearer hub-read-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_ro.status(), StatusCode::UNAUTHORIZED);
+
+        let del_admin = client
+            .delete(format!("http://{addr}/api/v1/nodes/web-node-01"))
+            .header("Authorization", "Bearer hub-ingest-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_admin.status(), StatusCode::OK);
 
         ct.cancel();
         let _ = task.await;

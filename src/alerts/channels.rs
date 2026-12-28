@@ -1,14 +1,11 @@
 use std::time::Duration;
 
-use hmac::{Hmac, Mac};
+use aws_lc_rs::hmac;
 use reqwest::{Client, Method};
 use serde_json::json;
-use sha2::Sha256;
 
 use crate::config::{TelegramAlertConfig, WebhookAlertConfig};
 use crate::models::AlertPayload;
-
-type HmacSha256 = Hmac<Sha256>;
 
 const MAX_ATTEMPTS: usize = 3;
 const INITIAL_BACKOFF_MS: u64 = 250;
@@ -16,11 +13,9 @@ const INITIAL_BACKOFF_MS: u64 = 250;
 /// Compute the `X-Sentinel-Signature-256` header value (`sha256=<lowercase-hex>`)
 /// over the exact raw JSON body bytes.
 pub fn compute_hmac_signature(secret: &str, raw_body: &[u8]) -> String {
-    let mut mac =
-        HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts keys of any size");
-    mac.update(raw_body);
-    let digest = mac.finalize().into_bytes();
-    format!("sha256={}", hex::encode(digest))
+    let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+    let tag = hmac::sign(&key, raw_body);
+    format!("sha256={}", hex::encode(tag.as_ref()))
 }
 
 /// Deliver an alert via Telegram Bot API with exponential backoff retry on 5xx/network errors.

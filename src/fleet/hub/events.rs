@@ -303,6 +303,10 @@ mod tests {
             listening_ports: vec![],
             security_unchanged: false,
             security_scan_completed: true,
+            scan_error: None,
+            scan_source: None,
+            offline_inventory: Vec::new(),
+            offline_os_target: None,
         }
     }
 

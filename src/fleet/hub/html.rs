@@ -31,6 +31,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
   const emptyRow = document.getElementById('fleet-empty-row');
   const statusEl = document.getElementById('fleet-filter-status');
   const liveControls = document.getElementById('fleet-live-controls');
+  const rescanAllBtn = document.getElementById('fleet-rescan-all');
   const refreshBtn = document.getElementById('fleet-refresh-now');
   const toggleBtn = document.getElementById('fleet-autorefresh-toggle');
   const exportBtn = document.getElementById('fleet-export-btn');
@@ -248,6 +249,9 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
   const settingsReloadBtn = document.getElementById('settings-reload');
   const settingsStatus = document.getElementById('settings-status');
   const settingsFooter = document.getElementById('settings-modal-footer');
+  const settingsDiscardBar = document.getElementById('settings-discard-bar');
+  const settingsDiscardCancelBtn = document.getElementById('settings-discard-cancel');
+  const settingsDiscardConfirmBtn = document.getElementById('settings-discard-confirm');
   const mcpSnippetPre = document.getElementById('mcp-snippet-pre');
   const mcpTunnelPre = document.getElementById('mcp-tunnel-pre');
   const mcpCopyBtn = document.getElementById('mcp-copy-btn');
@@ -986,8 +990,8 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
 
     const star = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     star.setAttribute('viewBox', '0 0 16 16');
-    star.setAttribute('width', '13');
-    star.setAttribute('height', '13');
+    star.setAttribute('width', '16');
+    star.setAttribute('height', '16');
     star.setAttribute('fill', 'currentColor');
     star.setAttribute('aria-hidden', 'true');
     const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
@@ -1005,7 +1009,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
 
   function setControlsDisabled(disabled) {
     controlBusy = disabled;
-    const btns = document.querySelectorAll('[data-ctrl-action], .row-ctrl-btn, .ver-upgrade-btn');
+    const btns = document.querySelectorAll('[data-ctrl-action], .row-ctrl-btn, .ver-upgrade-btn, #fleet-rescan-all');
     for (const b of btns) {
       b.disabled = disabled || b.dataset.stateDisabled === '1';
     }
@@ -1017,6 +1021,8 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       if (!window.confirm('Stop ALL fleet agents and the central Hub?')) return;
     } else if (action === 'upgrade' && !host) {
       if (!window.confirm('Force upgrade ALL fleet servers (and Hub) to the latest release?')) return;
+    } else if (action === 'rescan' && !host) {
+      if (!window.confirm('Trigger a fresh CVE & EOL security scan on ALL fleet servers?')) return;
     } else if (action === 'stop' && host) {
       if (!window.confirm(`Stop sentinel-monitor agent on "${host}"?`)) return;
     } else if (action === 'onboard') {
@@ -1075,7 +1081,15 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
         }
         ctrlOnboardInput.value = '';
       }
-      if (action !== 'all-stop' && action !== 'hub-status') {
+      if (action === 'rescan') {
+        for (const delay of [2000, 10000, 25000]) {
+          window.setTimeout(() => {
+            void refreshNodes(false);
+            void refreshAlerts();
+            void fetchHistory();
+          }, delay);
+        }
+      } else if (action !== 'all-stop' && action !== 'hub-status') {
         window.setTimeout(() => { void refreshNodes(false); }, 1800);
       }
     } catch (err) {
@@ -1784,15 +1798,31 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     return settingsDirty;
   }
 
+  function hideDiscardBar() {
+    if (settingsDiscardBar) settingsDiscardBar.hidden = true;
+  }
+
+  function showDiscardBar() {
+    if (!settingsDiscardBar) return;
+    settingsDiscardBar.hidden = false;
+    if (settingsDiscardCancelBtn) settingsDiscardCancelBtn.focus({ preventScroll: true });
+  }
+
+  function forceCloseSettings() {
+    hideDiscardBar();
+    settingsDirty = false;
+    if (!settingsDialog) return;
+    if (typeof settingsDialog.close === 'function') settingsDialog.close();
+    else settingsDialog.hidden = true;
+  }
+
   function requestCloseSettings() {
     if (!settingsDialog) return;
     if (hasUnsavedSettingsChanges()) {
-      if (!window.confirm('You have unsaved configuration changes. Discard changes and close?')) {
-        return;
-      }
+      showDiscardBar();
+      return;
     }
-    if (typeof settingsDialog.close === 'function') settingsDialog.close();
-    else settingsDialog.hidden = true;
+    forceCloseSettings();
   }
 
   async function loadHostSettings(host, kind, openerEl) {
@@ -1807,6 +1837,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     loadedConfigSnapshot = '';
     settingsLoading = true;
     settingsDirty = false;
+    hideDiscardBar();
     mcpRevealToken = false;
     setConfigEditorMode('raw');
     switchSettingsTab('config');
@@ -1899,6 +1930,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       if (settingsStatus) settingsStatus.textContent = data.message || 'Saved and validated.';
       loadedConfigSnapshot = settingsEditor.value;
       settingsDirty = false;
+      hideDiscardBar();
       activeMcpData = data.mcp || activeMcpData;
       renderMcpSnippet();
       window.setTimeout(() => { void refreshNodes(false); }, 1500);
@@ -1946,42 +1978,36 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       void loadHostSettings(activeSettingsTarget.host, activeSettingsTarget.kind);
     });
   }
+  if (settingsDiscardCancelBtn) {
+    settingsDiscardCancelBtn.addEventListener('click', () => {
+      hideDiscardBar();
+      if (settingsEditor && configEditorMode === 'raw') settingsEditor.focus({ preventScroll: true });
+    });
+  }
+  if (settingsDiscardConfirmBtn) {
+    settingsDiscardConfirmBtn.addEventListener('click', () => forceCloseSettings());
+  }
   if (settingsCloseBtn && settingsDialog) {
     settingsCloseBtn.addEventListener('click', () => requestCloseSettings());
     settingsDialog.addEventListener('cancel', (ev) => {
       if (hasUnsavedSettingsChanges()) {
-        if (!window.confirm('You have unsaved configuration changes. Discard changes and close?')) {
-          ev.preventDefault();
+        ev.preventDefault();
+        if (settingsDiscardBar && !settingsDiscardBar.hidden) {
+          hideDiscardBar();
+        } else {
+          showDiscardBar();
         }
       }
     });
     settingsDialog.addEventListener('close', () => {
-      // Restore focus cleanly to the exact opener button (never focus .table-wrapper).
-      const restore = () => {
-        if (document.activeElement === tableRegion && tableRegion) {
-          tableRegion.blur();
-        }
-        if (settingsOpenerEl && settingsOpenerEl !== tableRegion && document.contains(settingsOpenerEl)) {
-          settingsOpenerEl.focus({ preventScroll: true });
-          return;
-        }
-        const host = activeSettingsTarget.host;
-        if (host) {
-          const selector = activeSettingsTarget.kind === 'hub'
-            ? 'button.hub-pill'
-            : `button[aria-label="Settings for ${CSS.escape(host)}"]`;
-          const btn = document.querySelector(selector);
-          if (btn instanceof HTMLElement) {
-            btn.focus({ preventScroll: true });
-            return;
-          }
-        }
-        if (document.activeElement === tableRegion && tableRegion) {
-          tableRegion.blur();
+      hideDiscardBar();
+      const clearFocus = () => {
+        if (document.activeElement instanceof HTMLElement && document.activeElement !== document.body) {
+          document.activeElement.blur();
         }
       };
-      restore();
-      window.requestAnimationFrame(restore);
+      clearFocus();
+      window.requestAnimationFrame(clearFocus);
     });
   }
   if (mcpRevealBtn) {
@@ -2142,6 +2168,31 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     }
   }
 
+  function makeScanIcon(size = 13) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', String(size));
+    svg.setAttribute('height', String(size));
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    const c = document.createElementNS(ns, 'circle');
+    c.setAttribute('cx', '11');
+    c.setAttribute('cy', '11');
+    c.setAttribute('r', '7');
+    const l = document.createElementNS(ns, 'line');
+    l.setAttribute('x1', '21');
+    l.setAttribute('y1', '21');
+    l.setAttribute('x2', '16.65');
+    l.setAttribute('y2', '16.65');
+    svg.append(c, l);
+    return svg;
+  }
+
   function buildRowActionCell(hostname, isOnline) {
     const td = document.createElement('td');
     td.className = 'ctrl-col';
@@ -2153,6 +2204,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       const specs = [
         ['start', isOnline ? 'Already running' : `Start ${alias}`, 'row-ctrl-btn row-ctrl-icon', makePlayIcon(12), Boolean(isOnline)],
         ['restart', `Restart ${alias}`, 'row-ctrl-btn row-ctrl-icon', makeRestartIcon(13), false],
+        ['rescan', `Rescan CVEs & EOL on ${alias}`, 'row-ctrl-btn row-ctrl-icon', makeScanIcon(13), false],
         ['stop', !isOnline ? 'Already stopped/stale' : `Stop ${alias}`, 'row-ctrl-btn row-ctrl-icon row-ctrl-danger', makeStopIcon(11), !isOnline],
       ];
       for (const [act, tip, cls, iconEl, stateDisabled] of specs) {
@@ -2274,8 +2326,15 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       controlMeta = meta;
       populateHostSelect();
       if (ctrlPanel) ctrlPanel.hidden = false;
+      if (rescanAllBtn) rescanAllBtn.hidden = false;
       hydrateExistingRows();
     } catch (_e) {}
+  }
+
+  if (rescanAllBtn) {
+    rescanAllBtn.addEventListener('click', () => {
+      void runFleetAction('rescan', '');
+    });
   }
 
   for (const btn of document.querySelectorAll('[data-ctrl-action]')) {
@@ -2396,14 +2455,23 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     tr.appendChild(tdUptime);
 
     const scanDone = n.security_scan_completed !== false;
-    const isScanning = !scanDone && crit === 0 && high === 0 && kev === 0 && eol === 0;
+    const scanErr = String(n.scan_error || '').trim();
+    const scanSrc = String(n.scan_source || '').trim();
+    const isScanning = !scanDone && !scanErr && crit === 0 && high === 0 && kev === 0 && eol === 0;
 
     const tdCves = document.createElement('td');
-    if (isScanning) {
+    if (scanErr && crit === 0 && high === 0 && kev === 0) {
+      const chip = makeChip('chip-warn', 'Offline');
+      chip.title = scanErr;
+      tdCves.appendChild(chip);
+    } else if (isScanning) {
       tdCves.appendChild(makeChip('chip-scan', 'Scanning...'));
     } else {
       const grid = document.createElement('span');
       grid.className = 'cve-grid';
+      if (scanSrc === 'hub') {
+        grid.title = 'Scanned by Fleet Hub on behalf of offline node';
+      }
       grid.appendChild(
         crit > 0
           ? makeSlot(makeChip('chip-crit', `C:${crit}`))
@@ -2420,7 +2488,11 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     tr.appendChild(tdCves);
 
     const tdEol = document.createElement('td');
-    if (isScanning) {
+    if (scanErr && eol === 0) {
+      tdEol.className = 'muted-cell';
+      tdEol.title = scanErr;
+      tdEol.textContent = '-';
+    } else if (isScanning) {
       tdEol.className = 'muted-cell';
       tdEol.textContent = '…';
     } else if (eol > 0) {
@@ -3374,7 +3446,7 @@ tbody tr:hover {{ background: var(--surface-alt); }}
 .host-link:hover {{ color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }}
 tbody tr.is-hub-row {{ background: light-dark(rgba(3, 105, 161, 0.04), rgba(56, 189, 248, 0.06)); }}
 tbody tr.is-hub-row td:first-child {{ box-shadow: inset 3px 0 0 var(--accent); }}
-.hub-star-btn {{ all: unset; display: inline-flex; align-items: center; justify-content: center; inline-size: 18px; block-size: 18px; border-radius: 4px; color: var(--accent); cursor: pointer; flex-shrink: 0; opacity: 0.85; }}
+.hub-star-btn {{ all: unset; display: inline-flex; align-items: center; justify-content: center; inline-size: 24px; block-size: 24px; min-inline-size: 24px; min-block-size: 24px; border-radius: 5px; color: var(--accent); cursor: pointer; flex-shrink: 0; opacity: 0.9; }}
 .hub-star-btn:hover {{ opacity: 1; background: light-dark(rgba(3, 105, 161, 0.12), rgba(56, 189, 248, 0.18)); }}
 .chip {{ display: inline-flex; align-items: center; padding: 0.08rem 0.42rem; border-radius: 6px; font-size: 0.74rem; font-weight: 700; line-height: 1.3; border: 1px solid transparent; white-space: nowrap; }}
 .chip-crit {{ background: var(--crit-bg); color: var(--crit-fg); border-color: var(--crit-bd); }}
@@ -3410,7 +3482,7 @@ tbody tr:hover .row-ctrl-btn:not(:disabled) {{ color: light-dark(#334155, #e6edf
 .row-ctrl-danger:hover:not(:disabled) {{ color: var(--crit-fg); border-color: var(--crit-bd); background: var(--crit-bg); }}
 .row-ctrl-btn:disabled {{ opacity: 0.28; cursor: not-allowed; }}
 .empty-cell {{ text-align: center; color: var(--muted); font-style: italic; padding: 1rem; }}
-dialog.settings-modal {{ inline-size: min(780px, 94vw); max-block-size: 88vh; border: 1px solid var(--control-border); border-radius: 12px; background: var(--surface); color: var(--text); padding: 0; box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45); }}
+dialog.settings-modal {{ inline-size: min(1140px, 95vw); max-block-size: 92vh; border: 1px solid var(--control-border); border-radius: 12px; background: var(--surface); color: var(--text); padding: 0; box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45); }}
 dialog.settings-modal::backdrop {{ background: rgba(0, 0, 0, 0.55); }}
 .modal-head {{ display: flex; justify-content: space-between; align-items: flex-start; gap: 0.75rem; padding: 0.85rem 1.05rem; border-bottom: 1px solid var(--border); }}
 .modal-head h2 {{ margin: 0; font-size: 1.04rem; }}
@@ -3419,7 +3491,7 @@ dialog.settings-modal::backdrop {{ background: rgba(0, 0, 0, 0.55); }}
 .modal-tab {{ padding: 0.45rem 0.8rem; border: none; border-bottom: 2px solid transparent; background: transparent; color: var(--muted); font-size: 0.83rem; font-weight: 600; cursor: pointer; }}
 .modal-tab[aria-selected="true"] {{ color: var(--text); border-bottom-color: var(--accent); }}
 .modal-mode-btn {{ margin-bottom: 0.35rem; padding: 0.24rem 0.62rem; font-size: 0.76rem; }}
-.modal-body {{ padding: 0.9rem 1.05rem; display: flex; flex-direction: column; gap: 0.7rem; max-block-size: 58vh; overflow-y: auto; }}
+.modal-body {{ padding: 0.9rem 1.05rem; display: flex; flex-direction: column; gap: 0.7rem; max-block-size: 72vh; overflow-y: auto; }}
 .modal-loading {{ display: flex; align-items: center; justify-content: center; gap: 0.6rem; min-block-size: 220px; color: var(--muted); font-size: 0.86rem; font-weight: 500; }}
 .gui-group {{ border: 1px solid var(--border); border-radius: 9px; padding: 0.65rem 0.85rem 0.75rem; margin: 0; background: var(--bg); }}
 .gui-group legend {{ font-size: 0.74rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); padding: 0 0.35rem; }}
@@ -3432,8 +3504,12 @@ dialog.settings-modal::backdrop {{ background: rgba(0, 0, 0, 0.55); }}
 .gui-webhooks-list {{ display: flex; flex-direction: column; gap: 0.65rem; margin-bottom: 0.6rem; }}
 .gui-webhook-card {{ border: 1px solid var(--border); border-radius: 8px; padding: 0.6rem 0.75rem; background: var(--surface); display: flex; flex-direction: column; gap: 0.5rem; }}
 .gui-webhook-top {{ display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; }}
-.settings-textarea {{ inline-size: 100%; min-block-size: 320px; padding: 0.65rem; border: 1px solid var(--control-border); border-radius: 8px; background: var(--bg); color: var(--text); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.79rem; line-height: 1.45; resize: vertical; }}
+.settings-textarea {{ inline-size: 100%; min-block-size: 460px; padding: 0.65rem; border: 1px solid var(--control-border); border-radius: 8px; background: var(--bg); color: var(--text); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.79rem; line-height: 1.45; resize: vertical; }}
 .modal-footer {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.6rem; padding: 0.75rem 1.05rem; border-top: 1px solid var(--border); background: var(--surface); }}
+.discard-bar {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.6rem; padding: 0.6rem 1.05rem; border-top: 1px solid var(--warn-bd); background: var(--warn-bg); color: var(--warn-fg); font-size: 0.83rem; font-weight: 600; }}
+.discard-bar[hidden] {{ display: none; }}
+.ctrl-btn-danger {{ border-color: var(--crit-bd); background: var(--crit-bg); color: var(--crit-fg); }}
+.ctrl-btn-danger:hover:not(:disabled) {{ filter: brightness(1.06); }}
 .modal-actions {{ display: flex; align-items: center; gap: 0.45rem; }}
 .modal-status {{ font-size: 0.79rem; color: var(--muted); }}
 .mcp-pre {{ margin: 0; padding: 0.68rem 0.78rem; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.78rem; overflow: auto; white-space: pre-wrap; }}
@@ -3447,8 +3523,7 @@ dialog.settings-modal::backdrop {{ background: rgba(0, 0, 0, 0.55); }}
 .sr-only {{ position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }}
 .skip-link {{ position: absolute; inset-block-start: -100px; inset-inline-start: 1rem; z-index: 100; padding: 0.45rem 0.8rem; border-radius: 7px; background: #0f172a; color: #ffffff; font-weight: 700; text-decoration: none; }}
 .skip-link:focus-visible {{ inset-block-start: 0.6rem; }}
-a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, .table-wrapper:focus-visible, pre:focus-visible, svg:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
-#main-content:focus, .table-wrapper:focus:not(:focus-visible), pre:focus:not(:focus-visible), svg:focus:not(:focus-visible), dialog:focus {{ outline: none; }}
+*:focus, *:focus-visible {{ outline: none; }}
 @media (prefers-reduced-motion: reduce) {{ .spinner {{ animation: none; }} * {{ transition: none !important; }} }}
 </style>
 </head>
@@ -3575,6 +3650,7 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
   </div>
   <div id="fleet-live-controls" class="refresh-controls" hidden>
     <button id="fleet-export-btn" class="ctrl-btn" type="button" title="Export full HTML or JSON fleet report">Export</button>
+    <button id="fleet-rescan-all" class="ctrl-btn" type="button" hidden title="Trigger a fresh CVE &amp; EOL security scan on all fleet servers">Rescan All</button>
     <button id="fleet-refresh-now" class="ctrl-btn" type="button">Refresh</button>
     <button id="fleet-autorefresh-toggle" class="auto-btn" type="button" aria-pressed="true"><span class="auto-dot" aria-hidden="true"></span><span class="auto-label">Auto 30s</span></button>
   </div>
@@ -3631,17 +3707,46 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
         } else {
             "<span class=\"cve-slot cve-zero\"></span>".to_string()
         };
+        let has_scan_error = n.scan_error.as_deref().is_some_and(|e| !e.is_empty());
         let is_scanning = !n.security_scan_completed
+            && !has_scan_error
             && n.critical_cves == 0
             && n.high_cves == 0
             && n.kev_cves == 0
             && n.eol_issues == 0;
-        let cve_cell = if is_scanning {
+        let cve_cell = if has_scan_error
+            && n.critical_cves == 0
+            && n.high_cves == 0
+            && n.kev_cves == 0
+        {
+            format!(
+                "<td><span class=\"chip chip-warn\" title=\"{}\">Offline</span></td>",
+                escape_html(
+                    n.scan_error
+                        .as_deref()
+                        .unwrap_or("Security feeds unreachable")
+                )
+            )
+        } else if is_scanning {
             "<td><span class=\"chip chip-scan\">Scanning...</span></td>".to_string()
         } else {
-            format!("<td><span class=\"cve-grid\">{crit_slot}{high_slot}{kev_slot}</span></td>")
+            let hub_title = if n.scan_source.as_deref() == Some("hub") {
+                " title=\"Scanned by Fleet Hub on behalf of offline node\""
+            } else {
+                ""
+            };
+            format!("<td><span class=\"cve-grid\"{hub_title}>{crit_slot}{high_slot}{kev_slot}</span></td>")
         };
-        let eol_cell = if is_scanning {
+        let eol_cell = if has_scan_error && n.eol_issues == 0 {
+            format!(
+                "<td class=\"muted-cell\" title=\"{}\">-</td>",
+                escape_html(
+                    n.scan_error
+                        .as_deref()
+                        .unwrap_or("Security feeds unreachable")
+                )
+            )
+        } else if is_scanning {
             "<td class=\"muted-cell\">&hellip;</td>".to_string()
         } else if n.eol_issues > 0 {
             format!(
@@ -3764,6 +3869,13 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
     <div class="modal-actions">
       <button id="mcp-reveal-btn" type="button" class="ctrl-btn">Reveal token</button>
       <button id="mcp-copy-btn" type="button" class="ctrl-btn">Copy JSON</button>
+    </div>
+  </div>
+  <div id="settings-discard-bar" class="discard-bar" role="alert" hidden>
+    <span>You have unsaved configuration changes. Discard changes and close?</span>
+    <div class="modal-actions">
+      <button id="settings-discard-cancel" type="button" class="ctrl-btn">Keep Editing</button>
+      <button id="settings-discard-confirm" type="button" class="ctrl-btn ctrl-btn-danger">Discard &amp; Close</button>
     </div>
   </div>
   <div id="settings-modal-footer" class="modal-footer">
@@ -3947,8 +4059,7 @@ tbody tr:hover {{ background: var(--surface-alt); }}
 .sr-only {{ position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }}
 .skip-link {{ position: absolute; inset-block-start: -100px; inset-inline-start: 1rem; z-index: 100; padding: 0.45rem 0.8rem; border-radius: 7px; background: #0f172a; color: #ffffff; font-weight: 700; text-decoration: none; }}
 .skip-link:focus-visible {{ inset-block-start: 0.6rem; }}
-a:focus-visible, button:focus-visible, input:focus-visible, .table-wrapper:focus-visible, svg:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
-#main-content:focus, .table-wrapper:focus:not(:focus-visible), svg:focus:not(:focus-visible) {{ outline: none; }}
+*:focus, *:focus-visible {{ outline: none; }}
 </style>
 </head>
 <body data-hostname="{host}">
@@ -4055,10 +4166,17 @@ a:focus-visible, button:focus-visible, input:focus-visible, .table-wrapper:focus
         st_cls = st_cls,
         st_lbl = st_lbl,
         reported_iso = escape_html(&reported_iso),
-        scan_banner = if !node.security_scan_completed && node.top_cves.is_empty() {
-            "<div class=\"scan-banner\" role=\"status\">Initial CVE &amp; EOL security scan is still running on this server. Results will appear automatically once the scan finishes.</div>"
+        scan_banner = if let Some(ref err) = node.scan_error {
+            format!(
+                "<div class=\"scan-banner\" role=\"alert\">Security feed unreachable on this node ({}). Waiting for Hub-assisted scan or internet access - CVE and EOL counts below are not verified.</div>",
+                escape_html(err)
+            )
+        } else if node.scan_source.as_deref() == Some("hub") {
+            "<div class=\"scan-banner\" role=\"status\">Security advisories scanned by the Fleet Hub on behalf of this offline/air-gapped server.</div>".to_string()
+        } else if !node.security_scan_completed && node.top_cves.is_empty() {
+            "<div class=\"scan-banner\" role=\"status\">Initial CVE &amp; EOL security scan is still running on this server. Results will appear automatically once the scan finishes.</div>".to_string()
         } else {
-            ""
+            String::new()
         },
         tags = escape_html(&tags),
         ver = escape_html(&node.sentinel_version),
@@ -4412,8 +4530,7 @@ tbody tr:last-child td {{ border-bottom: none; }}
 .sr-only {{ position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }}
 .skip-link {{ position: absolute; inset-block-start: -100px; inset-inline-start: 1rem; z-index: 100; padding: 0.45rem 0.8rem; border-radius: 7px; background: #0f172a; color: #ffffff; font-weight: 700; text-decoration: none; }}
 .skip-link:focus-visible {{ inset-block-start: 0.6rem; }}
-a:focus-visible, button:focus-visible, .table-wrapper:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
-#main-content:focus, .table-wrapper:focus:not(:focus-visible) {{ outline: none; }}
+*:focus, *:focus-visible {{ outline: none; }}
 @media print {{ .node-section {{ break-inside: avoid; }} .theme-icon-btn, .skip-link {{ display: none; }} }}
 </style>
 </head>

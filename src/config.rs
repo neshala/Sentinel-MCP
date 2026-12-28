@@ -866,7 +866,7 @@ mod tests {
 
         let webhook = &cfg.alerts.webhooks[0];
         assert_eq!(webhook.name, "ops-bot");
-        assert!(webhook.enabled);
+        assert!(!webhook.enabled);
         assert_eq!(webhook.method, "POST");
         assert_eq!(webhook.min_severity, AlertSeverity::Warning);
         assert_eq!(webhook.timeout_secs, 10);

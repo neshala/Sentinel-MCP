@@ -114,7 +114,7 @@ cooldown_minutes = 15
 
 [[alerts.webhooks]]
 name = "ops-bot"
-enabled = true
+enabled = false
 url = "https://hooks.example.com/webhook/sentinel"
 method = "POST"
 min_severity = "warning"

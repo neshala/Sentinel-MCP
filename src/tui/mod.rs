@@ -98,7 +98,7 @@ enum BgMessage {
         endpoints: Vec<EndpointCheckResult>,
         databases: Vec<DatabaseCheckResult>,
     },
-    ScanDone(Result<(usize, usize, usize), String>),
+    ScanDone(Result<(usize, usize, usize, Option<String>), String>),
     LatestVersion(Option<String>),
 }
 
@@ -124,6 +124,7 @@ pub struct TuiApp {
     pub refresh_in_progress: bool,
     pub scan_in_progress: bool,
     pub security_scan_completed: bool,
+    pub last_scan_error: Option<String>,
     pub available_update: Option<String>,
     pub should_quit: bool,
 }
@@ -160,6 +161,7 @@ impl TuiApp {
             refresh_in_progress: false,
             scan_in_progress: false,
             security_scan_completed: false,
+            last_scan_error: None,
             available_update: None,
             should_quit: false,
         };
@@ -419,8 +421,11 @@ impl Drop for TerminalGuard {
 
 /// Launch the interactive non-root Sentinel-Monitor terminal dashboard.
 pub async fn run_tui(config: Config, storage: Storage, refresh_secs: u64) -> Result<()> {
-    let mut initial_collector = Collector::new(config.clone())?;
-    let (snapshot, endpoints, databases) = initial_collector.collect_once().await;
+    let collector = std::sync::Arc::new(tokio::sync::Mutex::new(Collector::new(config.clone())?));
+    let (snapshot, endpoints, databases) = {
+        let mut c = collector.lock().await;
+        c.collect_once().await
+    };
 
     let mut app = TuiApp::new(config.clone(), snapshot, endpoints, databases, &storage);
     let scanner = SecurityScanner::new(config.clone(), storage.clone())?;
@@ -458,6 +463,7 @@ pub async fn run_tui(config: Config, storage: Storage, refresh_secs: u64) -> Res
                     report.total_findings,
                     report.newly_discovered.len(),
                     report.outdated_or_eol_count,
+                    report.scan_error,
                 )),
                 Err(err) => Err(err.to_string()),
             };
@@ -484,15 +490,21 @@ pub async fn run_tui(config: Config, storage: Storage, refresh_secs: u64) -> Res
                     app.last_updated_label = Utc::now().format("%H:%M:%S UTC").to_string();
                     app.refresh_in_progress = false;
                 }
-                BgMessage::ScanDone(Ok((total, newly, outdated))) => {
+                BgMessage::ScanDone(Ok((total, newly, outdated, scan_error))) => {
                     app.reload_from_storage(&storage);
                     app.scan_in_progress = false;
-                    app.status_message = format!(
-                        "Security scan complete: {total} findings ({newly} new), {outdated} outdated/EOL"
-                    );
+                    app.last_scan_error = scan_error.clone();
+                    app.status_message = if let Some(err) = scan_error {
+                        format!("Security scan offline/error: {err}")
+                    } else {
+                        format!(
+                            "Security scan complete: {total} findings ({newly} new), {outdated} outdated/EOL"
+                        )
+                    };
                 }
                 BgMessage::ScanDone(Err(err)) => {
                     app.scan_in_progress = false;
+                    app.last_scan_error = Some(err.clone());
                     app.status_message = format!("Security scan error: {err}");
                 }
                 BgMessage::LatestVersion(latest) => {
@@ -522,17 +534,16 @@ pub async fn run_tui(config: Config, storage: Storage, refresh_secs: u64) -> Res
         if want_refresh && !app.refresh_in_progress {
             app.refresh_in_progress = true;
             last_refresh = Instant::now();
-            let cfg_clone = config.clone();
+            let collector_clone = collector.clone();
             let tx_clone = tx.clone();
             tokio::spawn(async move {
-                if let Ok(mut c) = Collector::new(cfg_clone) {
-                    let (snapshot, endpoints, databases) = c.collect_once().await;
-                    let _ = tx_clone.send(BgMessage::CollectionDone {
-                        snapshot: Box::new(snapshot),
-                        endpoints,
-                        databases,
-                    });
-                }
+                let mut c = collector_clone.lock().await;
+                let (snapshot, endpoints, databases) = c.collect_once().await;
+                let _ = tx_clone.send(BgMessage::CollectionDone {
+                    snapshot: Box::new(snapshot),
+                    endpoints,
+                    databases,
+                });
             });
         }
 
@@ -548,6 +559,7 @@ pub async fn run_tui(config: Config, storage: Storage, refresh_secs: u64) -> Res
                         report.total_findings,
                         report.newly_discovered.len(),
                         report.outdated_or_eol_count,
+                        report.scan_error,
                     )),
                     Err(err) => Err(err.to_string()),
                 };

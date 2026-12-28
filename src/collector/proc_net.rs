@@ -312,6 +312,30 @@ pub fn parse_socket_inode_link(target: &str) -> Option<u64> {
 ///
 /// Any `PermissionDenied`, `NotFound` (short-lived processes), or unreadable symlink is
 /// silently skipped without returning an error.
+/// Read the untruncated executable name for a PID by inspecting `/proc/<pid>/cmdline`
+/// (which is not limited to Linux's 15-byte `TASK_COMM_LEN` cap) and falling back to
+/// `/proc/<pid>/comm` when `cmdline` is empty or unreadable.
+fn read_full_process_name(pid_dir: &Path) -> Option<String> {
+    if let Ok(raw) = fs::read(pid_dir.join("cmdline")) {
+        if let Some(argv0_bytes) = raw.split(|&b| b == 0).next().filter(|s| !s.is_empty()) {
+            let argv0 = String::from_utf8_lossy(argv0_bytes);
+            // Strip any trailing colon/title suffix (e.g. `nginx: master process`) and take basename
+            let first_token = argv0.split_whitespace().next().unwrap_or("");
+            let cleaned = first_token.trim_end_matches(':');
+            if let Some(base) = Path::new(cleaned).file_name().and_then(|s| s.to_str()) {
+                let trimmed = base.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    fs::read_to_string(pid_dir.join("comm"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 pub fn scan_inode_processes(proc_root: &Path) -> HashMap<u64, ProcessOwner> {
     scan_inode_processes_filtered(proc_root, None)
 }
@@ -369,12 +393,7 @@ fn scan_inode_processes_filtered(
 
             if let std::collections::hash_map::Entry::Vacant(e) = map.entry(inode) {
                 let process_name = cached_comm
-                    .get_or_insert_with(|| {
-                        fs::read_to_string(pid_dir.join("comm"))
-                            .ok()
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty())
-                    })
+                    .get_or_insert_with(|| read_full_process_name(&pid_dir))
                     .clone();
                 e.insert(ProcessOwner { pid, process_name });
 

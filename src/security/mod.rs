@@ -16,11 +16,19 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::config::Config;
-use crate::models::{CveFinding, EolCheckResult};
+use crate::models::{CveFinding, EolCheckResult, InventoryPackage};
 use crate::storage::Storage;
 
 const MIN_ON_DEMAND_SCAN_INTERVAL_SECS: u64 = 60;
 const MAX_FEED_FINDINGS: usize = 5_000;
+const MAX_OFFLINE_INVENTORY_ITEMS: usize = 1_000;
+
+#[derive(Debug, Clone)]
+pub struct OfflineScanState {
+    pub error: String,
+    pub inventory: Vec<InventoryPackage>,
+    pub os_target: Option<(String, String)>,
+}
 
 /// Stream an HTTP response body with a strict upper bound in bytes so a compromised or
 /// misbehaving upstream vulnerability feed cannot trigger unbounded memory allocation (OOM).
@@ -135,6 +143,8 @@ pub struct SecurityScanReport {
     pub outdated_or_eol_count: usize,
     pub eol_results: Vec<EolCheckResult>,
     pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_error: Option<String>,
 }
 
 /// Coordinates non-root inventory collection, OSV.dev + CISA KEV + DNF advisory scanning,
@@ -149,6 +159,7 @@ pub struct SecurityScanner {
     eol_base_url: String,
     nvd_base_url: String,
     last_on_demand: Arc<Mutex<Option<Instant>>>,
+    last_offline: Arc<Mutex<Option<OfflineScanState>>>,
 }
 
 impl SecurityScanner {
@@ -167,7 +178,13 @@ impl SecurityScanner {
             eol_base_url: eol::DEFAULT_ENDOFLIFE_BASE_URL.to_string(),
             nvd_base_url: nvd::DEFAULT_NVD_BASE_URL.to_string(),
             last_on_demand: Arc::new(Mutex::new(None)),
+            last_offline: Arc::new(Mutex::new(None)),
         })
+    }
+
+    /// Return the latest offline/air-gapped scan state if external CVE/EOL feeds were unreachable.
+    pub fn offline_state(&self) -> Option<OfflineScanState> {
+        self.last_offline.lock().ok().and_then(|g| g.clone())
     }
 
     /// Execute an immediate non-root security & EOL scan (rate-limited when `enforce_rate_limit` is true).
@@ -287,60 +304,82 @@ impl SecurityScanner {
             }
         );
 
-        let mut findings = osv_result.map_err(SecurityScanError::ScanFailed)?;
+        let (mut findings, osv_err) = match osv_result {
+            Ok(items) => (items, None),
+            Err(err) => (Vec::new(), Some(err)),
+        };
+
+        // Detect offline / no-DNS / air-gapped hosts so we NEVER silently report C:0 H:0
+        // when external CVE/EOL feeds could not be reached.
+        let external_feeds_unreachable = osv_err.is_some()
+            || (kev_ids.is_empty()
+                && eol_results.is_empty()
+                && (!eol_targets.is_empty() || !nvd::collect_nvd_targets(&inv).is_empty()));
+
+        let scan_error = if external_feeds_unreachable {
+            let reason = osv_err.unwrap_or_else(|| {
+                "Unable to reach external CVE/EOL feeds (no internet or DNS)".to_string()
+            });
+            let mut compact_inv: Vec<InventoryPackage> = inv
+                .iter()
+                .filter(|p| p.ecosystem == "Runtime")
+                .cloned()
+                .collect();
+            for p in &inv {
+                if compact_inv.len() >= MAX_OFFLINE_INVENTORY_ITEMS {
+                    break;
+                }
+                if p.ecosystem != "Runtime" {
+                    compact_inv.push(p.clone());
+                }
+            }
+            let os_target = eol::detect_os_target(Path::new("/etc/os-release"))
+                .map(|t| (t.product, t.installed_version));
+            if let Ok(mut guard) = self.last_offline.lock() {
+                *guard = Some(OfflineScanState {
+                    error: reason.clone(),
+                    inventory: compact_inv,
+                    os_target,
+                });
+            }
+            tracing::warn!(error = %reason, "host appears offline/air-gapped; flagging scan_error for Hub-side scanning");
+            Some(reason)
+        } else {
+            if let Ok(mut guard) = self.last_offline.lock() {
+                *guard = None;
+            }
+            None
+        };
+
         findings.extend(nvd_findings);
         findings.extend(dnf_findings);
         findings.extend(apt_findings);
 
         // Sanitize untrusted external feed fields, prioritize KEV/high-severity findings,
         // and enforce a hard cap before persisting so high-priority advisories are never truncated.
-        findings.retain(|f| is_safe_advisory_id(&f.cve_id));
-        findings.sort_by(|a, b| {
-            let rank = |sev: &str| -> u8 {
-                match sev.to_ascii_uppercase().as_str() {
-                    "CRITICAL" => 0,
-                    "HIGH" => 1,
-                    "MEDIUM" => 2,
-                    "LOW" => 3,
-                    _ => 4,
-                }
-            };
-            (!a.in_kev)
-                .cmp(&(!b.in_kev))
-                .then_with(|| rank(&a.severity).cmp(&rank(&b.severity)))
-                .then_with(|| a.cve_id.cmp(&b.cve_id))
-        });
-        findings.truncate(MAX_FEED_FINDINGS);
-        for f in &mut findings {
-            f.cve_id = f.cve_id.trim().to_string();
-            f.package_name = sanitize_feed_text(&f.package_name, 128);
-            f.package_version = sanitize_feed_text(&f.package_version, 64);
-            f.ecosystem = sanitize_feed_text(&f.ecosystem, 64);
-            f.summary = sanitize_feed_text(&f.summary, 600);
-        }
+        sanitize_and_prioritize_findings(&mut findings);
         let mut eol_results = eol_results;
-        for e in &mut eol_results {
-            e.product = sanitize_feed_text(&e.product, 64);
-            e.installed_version = sanitize_feed_text(&e.installed_version, 64);
-            e.summary = sanitize_feed_text(&e.summary, 400);
-        }
+        sanitize_eol_results(&mut eol_results);
 
         // Persist CVE and EOL caches off the Tokio worker pool.
         let storage_for_db = self.storage.clone();
         let findings_for_db = findings.clone();
         let eol_for_db = eol_results.clone();
         let check_eol = self.config.security.check_eol;
+        let mark_complete = scan_error.is_none();
 
         let newly_discovered = tokio::task::spawn_blocking(move || {
             let newly = storage_for_db
                 .upsert_cve_findings(&findings_for_db, now_secs)
                 .map_err(|e| SecurityScanError::ScanFailed(e.to_string()))?;
-            if check_eol {
+            if check_eol && !eol_for_db.is_empty() {
                 if let Err(err) = storage_for_db.replace_eol_findings(&eol_for_db) {
                     tracing::warn!(error = %err, "failed to persist EOL findings");
                 }
             }
-            let _ = storage_for_db.set_last_security_scan_at(now_secs);
+            if mark_complete {
+                let _ = storage_for_db.set_last_security_scan_at(now_secs);
+            }
             Ok::<_, SecurityScanError>(newly)
         })
         .await
@@ -361,8 +400,132 @@ impl SecurityScanner {
             outdated_or_eol_count,
             eol_results,
             duration_ms: start.elapsed().as_millis() as u64,
+            scan_error,
         })
     }
+}
+
+fn sanitize_and_prioritize_findings(findings: &mut Vec<CveFinding>) {
+    findings.retain(|f| is_safe_advisory_id(&f.cve_id));
+    findings.sort_by(|a, b| {
+        let rank = |sev: &str| -> u8 {
+            match sev.to_ascii_uppercase().as_str() {
+                "CRITICAL" => 0,
+                "HIGH" => 1,
+                "MEDIUM" => 2,
+                "LOW" => 3,
+                _ => 4,
+            }
+        };
+        (!a.in_kev)
+            .cmp(&(!b.in_kev))
+            .then_with(|| rank(&a.severity).cmp(&rank(&b.severity)))
+            .then_with(|| a.cve_id.cmp(&b.cve_id))
+    });
+    findings.truncate(MAX_FEED_FINDINGS);
+    for f in findings {
+        f.cve_id = f.cve_id.trim().to_string();
+        f.package_name = sanitize_feed_text(&f.package_name, 128);
+        f.package_version = sanitize_feed_text(&f.package_version, 64);
+        f.ecosystem = sanitize_feed_text(&f.ecosystem, 64);
+        f.summary = sanitize_feed_text(&f.summary, 600);
+    }
+}
+
+fn sanitize_eol_results(eol_results: &mut [EolCheckResult]) {
+    for e in eol_results {
+        e.product = sanitize_feed_text(&e.product, 64);
+        e.installed_version = sanitize_feed_text(&e.installed_version, 64);
+        e.cycle = e.cycle.as_deref().map(|s| sanitize_feed_text(s, 32));
+        e.latest_in_cycle = e
+            .latest_in_cycle
+            .as_deref()
+            .map(|s| sanitize_feed_text(s, 32));
+        e.latest_overall = e
+            .latest_overall
+            .as_deref()
+            .map(|s| sanitize_feed_text(s, 32));
+        e.eol_date = e.eol_date.as_deref().map(|s| sanitize_feed_text(s, 32));
+        e.summary = sanitize_feed_text(&e.summary, 400);
+    }
+}
+
+/// Perform a Hub-side vulnerability & EOL scan on behalf of an offline / air-gapped agent
+/// using its forwarded software inventory and OS target.
+pub async fn scan_remote_inventory_for_hub(
+    client: &Client,
+    inventory: &[InventoryPackage],
+    os_target: Option<&(String, String)>,
+    now_secs: i64,
+) -> Result<(Vec<CveFinding>, Vec<EolCheckResult>), String> {
+    let today = Utc::now().date_naive();
+    let watchlist: Vec<String> = Vec::new();
+    let kev_ids = kev::fetch_kev_set(client, kev::DEFAULT_CISA_KEV_URL).await;
+
+    let mut eol_targets: Vec<eol::EolTarget> = Vec::new();
+    let mut seen_products = std::collections::HashSet::new();
+    if let Some((prod, ver)) = os_target {
+        if !prod.is_empty() && !ver.is_empty() && seen_products.insert(prod.clone()) {
+            eol_targets.push(eol::EolTarget {
+                product: prod.clone(),
+                installed_version: ver.clone(),
+            });
+        }
+    }
+    for pkg in inventory {
+        if pkg.ecosystem != "Runtime" {
+            continue;
+        }
+        if let Some(prod) = eol::map_runtime_to_eol_product(&pkg.name) {
+            if seen_products.insert(prod.to_string()) {
+                eol_targets.push(eol::EolTarget {
+                    product: prod.to_string(),
+                    installed_version: pkg.version.clone(),
+                });
+            }
+        }
+    }
+
+    let (osv_res, nvd_findings, mut eol_results) = tokio::join!(
+        osv::query_osv_batch(
+            client,
+            osv::DEFAULT_OSV_BASE_URL,
+            inventory,
+            &kev_ids,
+            &watchlist,
+            now_secs,
+        ),
+        nvd::query_nvd_runtimes(
+            client,
+            nvd::DEFAULT_NVD_BASE_URL,
+            None,
+            inventory,
+            &kev_ids,
+            &watchlist,
+            now_secs,
+        ),
+        async {
+            if eol_targets.is_empty() {
+                Vec::new()
+            } else {
+                eol::check_eol_targets(
+                    client,
+                    eol::DEFAULT_ENDOFLIFE_BASE_URL,
+                    &eol_targets,
+                    90,
+                    today,
+                    now_secs,
+                )
+                .await
+            }
+        }
+    );
+
+    let mut findings = osv_res?;
+    findings.extend(nvd_findings);
+    sanitize_and_prioritize_findings(&mut findings);
+    sanitize_eol_results(&mut eol_results);
+    Ok((findings, eol_results))
 }
 
 #[cfg(test)]

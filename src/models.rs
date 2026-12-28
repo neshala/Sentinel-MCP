@@ -300,6 +300,20 @@ pub struct FleetNodeReport {
     /// True once at least one CVE/EOL security scan has finished on this server.
     #[serde(default = "default_true_compat")]
     pub security_scan_completed: bool,
+    /// Non-empty when the agent could not reach external CVE/EOL feeds (e.g. air-gapped / no DNS).
+    /// UI never shows false-zero CVEs while this is set; Hub auto-scans using `offline_inventory`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_error: Option<String>,
+    /// Indicates where the latest CVE/EOL results came from (e.g. `"hub"` for Hub-scanned offline nodes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_source: Option<String>,
+    /// Compact software inventory forwarded ONLY when `scan_error` is set so the Hub can scan
+    /// this air-gapped node on its behalf. Cleared before persisting in Hub SQLite.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offline_inventory: Vec<InventoryPackage>,
+    /// OS `(product, installed_version)` forwarded ONLY when `scan_error` is set for Hub-side EOL checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offline_os_target: Option<(String, String)>,
 }
 
 fn default_true_compat() -> bool {

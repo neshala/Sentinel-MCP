@@ -101,4 +101,12 @@ pub enum Command {
     /// Run a central Fleet Hub server aggregating reports from multiple Sentinel-Monitor agents
     /// with a unified Fleet HTML dashboard (`/report`), JSON API (`/api/v1/nodes`), and read-only Fleet MCP (`/mcp`)
     Hub,
+
+    /// Check for and install the latest Ed25519-signed Sentinel-Monitor release in-place
+    #[command(visible_alias = "self-update")]
+    Update {
+        /// Only check if a newer version is available without installing
+        #[arg(long)]
+        check: bool,
+    },
 }

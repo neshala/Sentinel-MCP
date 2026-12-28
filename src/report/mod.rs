@@ -1,7 +1,7 @@
 use std::fmt::Write;
 
+use aws_lc_rs::digest;
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 
 use crate::logs::LogQueryResult;
 use crate::models::{
@@ -185,8 +185,8 @@ pub const REPORT_INLINE_SCRIPT: &str = r#"
 
 /// Compute a strict Content-Security-Policy `'sha256-...'` source token for an inline `<script>`.
 pub fn csp_sha256_source(script_body: &str) -> String {
-    let digest = Sha256::digest(script_body.as_bytes());
-    format!("'sha256-{}'", base64_encode(&digest))
+    let hash = digest::digest(&digest::SHA256, script_body.as_bytes());
+    format!("'sha256-{}'", base64_encode(hash.as_ref()))
 }
 
 fn base64_encode(bytes: &[u8]) -> String {
@@ -374,15 +374,20 @@ body {{
 .skip-link:focus-visible {{
   inset-block-start: 0.75rem;
 }}
+a:focus,
 a:focus-visible,
+button:focus,
 button:focus-visible,
+input:focus,
 input:focus-visible,
+.table-wrapper:focus,
 .table-wrapper:focus-visible,
+.log-box:focus,
 .log-box:focus-visible,
+#main-content:focus,
 #main-content:focus-visible {{
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-  box-shadow: 0 0 0 4px var(--surface);
+  outline: none;
+  box-shadow: none;
 }}
 .container {{
   max-inline-size: 1280px;

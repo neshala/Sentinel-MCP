@@ -98,6 +98,10 @@ pub fn build_node_report_with_scan_state(
         listening_ports: snapshot.listening_ports.iter().take(100).cloned().collect(),
         security_unchanged: false,
         security_scan_completed,
+        scan_error: None,
+        scan_source: None,
+        offline_inventory: Vec::new(),
+        offline_os_target: None,
     }
 }
 

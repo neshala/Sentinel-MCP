@@ -87,18 +87,20 @@ cmd_status() {
         | ssh "${SSH_OPTS[@]}" "$HUB_SSH" \
             "curl -fsS -K - 'http://${HUB_BIND}/api/v1/nodes'" \
         | python3 -c '
-import json, sys
+import json, re, sys
+def clean(val):
+    return re.sub(r"[\x00-\x1f\x7f-\x9f]", "", str(val))
 data = json.load(sys.stdin)
 nodes = data.get("nodes", [])
 online = sum(1 for n in nodes if n.get("status") == "online")
-gen = data.get("generated_at", "")
+gen = clean(data.get("generated_at", ""))
 print(f"Sentinel-Monitor Fleet ({online}/{len(nodes)} online) - {gen}")
 print("-" * 108)
 print("%-8s %-30s %6s %6s %6s %5s %5s %4s %4s %-7s" % ("STATUS", "HOSTNAME", "CPU", "RAM", "DISK", "CRIT", "HIGH", "KEV", "EOL", "VER"))
 print("-" * 108)
 for n in nodes:
-    st = str(n.get("status", "?"))
-    host = str(n.get("hostname", "?"))[:30]
+    st = clean(n.get("status", "?"))
+    host = clean(n.get("hostname", "?"))[:30]
     cpu = float(n.get("cpu_usage_percent", 0))
     ram = float(n.get("ram_usage_percent", 0))
     disk = float(n.get("disk_max_used_percent", 0))
@@ -106,8 +108,12 @@ for n in nodes:
     high = int(n.get("high_cves", 0))
     kev = int(n.get("kev_cves", 0))
     eol = int(n.get("eol_issues", 0))
-    ver = str(n.get("sentinel_version", "?"))
-    print(f"{st:<8} {host:<30} {cpu:5.1f}% {ram:5.1f}% {disk:5.1f}% {crit:5d} {high:5d} {kev:4d} {eol:4d} {ver:<7}")
+    ver = clean(n.get("sentinel_version", "?"))
+    scan_err = clean(n.get("scan_error") or "")
+    if scan_err and crit == 0 and high == 0 and kev == 0:
+        print(f"{st:<8} {host:<30} {cpu:5.1f}% {ram:5.1f}% {disk:5.1f}%   OFFLINE/ERR  {eol:4d} {ver:<7}")
+    else:
+        print(f"{st:<8} {host:<30} {cpu:5.1f}% {ram:5.1f}% {disk:5.1f}% {crit:5d} {high:5d} {kev:4d} {eol:4d} {ver:<7}")
 '
 }
 
@@ -148,14 +154,17 @@ cleanup_web() {
 cmd_web() {
     command -v python3 >/dev/null 2>&1 || die "python3 is required for the local loopback dashboard proxy."
 
-    local token upstream_url
+    local token admin_token upstream_url
     if [ -n "${SENTINEL_LOCAL_UPSTREAM:-}" ]; then
         upstream_url="$SENTINEL_LOCAL_UPSTREAM"
         token="${SENTINEL_LOCAL_TOKEN:-preview-token}"
+        admin_token="${SENTINEL_LOCAL_ADMIN_TOKEN:-$token}"
     else
         require_hub
         token="$(read_hub_token hub_bearer_token)"
         [ -n "$token" ] || die "Could not read hub_bearer_token from $HUB_SSH"
+        admin_token="$(read_hub_token hub_ingest_token || true)"
+        admin_token="${admin_token:-$token}"
         upstream_url="http://127.0.0.1:${LOCAL_PORT}"
 
         (
@@ -202,6 +211,7 @@ cmd_web() {
     self_path="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 
     SENTINEL_HUB_TOKEN="$token" \
+    SENTINEL_ADMIN_TOKEN="$admin_token" \
     SENTINEL_UPSTREAM="$upstream_url" \
     SENTINEL_WEB_PORT="$WEB_PORT" \
     SENTINEL_HUB_SSH="$HUB_SSH" \
@@ -230,6 +240,7 @@ import urllib.request
 import uuid
 
 TOKEN = os.environ["SENTINEL_HUB_TOKEN"]
+ADMIN_TOKEN = os.environ.get("SENTINEL_ADMIN_TOKEN", TOKEN)
 UPSTREAM = os.environ["SENTINEL_UPSTREAM"]
 PORT = int(os.environ["SENTINEL_WEB_PORT"])
 HUB_SSH = os.environ.get("SENTINEL_HUB_SSH", "")
@@ -721,7 +732,7 @@ class LoopbackProxy(http.server.BaseHTTPRequestHandler):
                     self._send_json(400, {"ok": False, "output": f"Unknown fleet host '{host}'."})
                     return
                 cmd.append(host)
-            elif action not in {"restart", "upgrade"}:
+            elif action not in {"restart", "upgrade", "rescan"}:
                 self._send_json(400, {"ok": False, "output": f"Host is required for '{action}'."})
                 return
 
@@ -781,7 +792,7 @@ class LoopbackProxy(http.server.BaseHTTPRequestHandler):
             return
         req = urllib.request.Request(
             f"{UPSTREAM}{path}",
-            headers={"Authorization": f"Bearer {TOKEN}"},
+            headers={"Authorization": f"Bearer {ADMIN_TOKEN}"},
             method="DELETE",
         )
         try:
@@ -1054,13 +1065,19 @@ cmd_init() {
     local detected_ip=""
     local remote_short=""
     detected_ip="$(ssh "${SSH_OPTS[@]}" "$hub_ssh" "hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^(10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|192\.168\.|100\.)' | head -n 1 || true" || true)"
-    remote_short="$(ssh "${SSH_OPTS[@]}" "$hub_ssh" "hostname -s 2>/dev/null || hostname" || die "SSH connection to '${hub_ssh}' failed.")"
+    remote_short="$(ssh "${SSH_OPTS[@]}" "$hub_ssh" "hostname -s 2>/dev/null || hostname" | tr -d '[:space:]' || die "SSH connection to '${hub_ssh}' failed.")"
+    if ! [[ "$remote_short" =~ ^[A-Za-z0-9._-]+$ ]]; then
+        die "Invalid remote hostname returned by '${hub_ssh}': '${remote_short}'"
+    fi
     local default_bind="${detected_ip:-127.0.0.1}:8790"
 
     local hub_bind=""
     read -r -p "2) Hub bind address [default: ${default_bind}]: " hub_bind
     hub_bind="$(echo "$hub_bind" | tr -d '[:space:]')"
     hub_bind="${hub_bind:-$default_bind}"
+    if ! [[ "$hub_bind" =~ ^[A-Za-z0-9._:\[\]-]+:[0-9]{1,5}$ ]]; then
+        die "Invalid Hub bind address '${hub_bind}' (expected host:port, e.g. 10.0.0.10:8790)."
+    fi
 
     local ref
     ref="$(resolve_release_tag)"

@@ -2,9 +2,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+use aws_lc_rs::digest;
 use reqwest::{redirect, Client};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -191,6 +191,48 @@ pub async fn check_latest_version(timeout: Duration) -> Option<String> {
     }
 }
 
+/// Interactive CLI self-updater (`sentinel-monitor update [--check]`).
+/// Downloads, verifies SHA-256 + Ed25519 signature against the compile-time pinned public key,
+/// and atomically replaces the current binary in-place on Linux x86_64/aarch64.
+pub async fn run_cli_update(check_only: bool) -> Result<(), String> {
+    let current = env!("CARGO_PKG_VERSION");
+    if check_only {
+        match check_latest_version(Duration::from_secs(8)).await {
+            Some(latest) => {
+                println!("Update available: v{current} -> {latest}");
+                println!("Run `sentinel-monitor update` to install it in-place.");
+            }
+            None => {
+                println!("sentinel-monitor v{current} is up to date.");
+            }
+        }
+        return Ok(());
+    }
+
+    let Some(target) = current_linux_musl_target() else {
+        return Err(format!(
+            "in-place binary self-update is only supported on Linux x86_64/aarch64 (current: {}-{}). Run `cargo install sentinel-monitor` instead.",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ));
+    };
+    let client = build_updater_client().map_err(|e| format!("failed to build HTTP client: {e}"))?;
+    println!("Checking for updates (current: v{current}, target: {target})...");
+    match check_and_apply_update(&client, target).await? {
+        Some((new_ver, exe_path)) => {
+            println!(
+                "Updated sentinel-monitor: v{current} -> {new_ver} (Ed25519 + SHA-256 verified)"
+            );
+            println!("Installed at: {}", exe_path.display());
+            println!("If running as a background daemon, restart it (e.g. `systemctl --user restart sentinel-monitor`).");
+        }
+        None => {
+            println!("sentinel-monitor v{current} is already the latest version.");
+        }
+    }
+    Ok(())
+}
+
 /// Spawn a background non-root self-updater task for `run` and `hub` daemons.
 ///
 /// Checks GitHub Releases every `interval_hours` (with an initial delay of 120s so startup
@@ -365,7 +407,7 @@ async fn check_and_apply_update(
         archive_bytes.extend_from_slice(&chunk);
     }
 
-    let actual_sha = hex::encode(Sha256::digest(&archive_bytes));
+    let actual_sha = hex::encode(digest::digest(&digest::SHA256, &archive_bytes).as_ref());
     if actual_sha != expected_sha {
         return Err(format!(
             "SHA-256 mismatch for {archive_name}: expected {expected_sha}, got {actual_sha}"

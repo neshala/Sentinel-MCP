@@ -3,6 +3,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use aws_lc_rs::hmac;
 use axum::{
     extract::{ConnectInfo, Request, State},
     http::{header, HeaderName, HeaderValue, StatusCode},
@@ -12,11 +13,9 @@ use axum::{
     Router,
 };
 use chrono::Utc;
-use hmac::{Hmac, Mac};
 use rmcp::transport::streamable_http_server::{
     session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
 };
-use sha2::Sha256;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -24,8 +23,6 @@ use uuid::Uuid;
 use crate::logs::{self, LogQuery};
 use crate::mcp::SentinelMcpServer;
 use crate::report::{self, ReportData};
-
-type HmacSha256 = Hmac<Sha256>;
 
 const AUTH_FAIL_WINDOW: Duration = Duration::from_secs(60);
 const MAX_AUTH_FAILURES_PER_WINDOW: u32 = 20;
@@ -54,19 +51,16 @@ impl AuthState {
     }
 
     fn verify_token(&self, provided: &str) -> bool {
-        let mut mac =
-            HmacSha256::new_from_slice(&self.hmac_key).expect("HMAC accepts 32-byte keys");
-        mac.update(provided.as_bytes());
-        mac.verify_slice(&self.expected_digest).is_ok()
+        let key = hmac::Key::new(hmac::HMAC_SHA256, &self.hmac_key);
+        hmac::verify(&key, provided.as_bytes(), &self.expected_digest).is_ok()
     }
 }
 
 fn compute_token_digest(key: &[u8; 32], token: &[u8]) -> [u8; 32] {
-    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts 32-byte keys");
-    mac.update(token);
-    let result = mac.finalize().into_bytes();
+    let hmac_key = hmac::Key::new(hmac::HMAC_SHA256, key);
+    let tag = hmac::sign(&hmac_key, token);
     let mut out = [0u8; 32];
-    out.copy_from_slice(&result);
+    out.copy_from_slice(tag.as_ref());
     out
 }
 
