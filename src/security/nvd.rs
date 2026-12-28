@@ -98,26 +98,18 @@ fn normalize_cpe_version(version: &str) -> Option<String> {
 
 /// Build the deduplicated list of NVD CPE targets from discovered `Runtime` packages.
 ///
-/// When distro OS packages (`Debian`, `Ubuntu`, `Alpine`, `Fedora`, `RHEL`, etc.) are present in
-/// the inventory, distro-managed runtime binaries (`source.starts_with("distro-runtime:")`) are
-/// skipped here so backported distro security patches do not trigger raw upstream NVD false
-/// positives (including platform-specific CVEs such as musl-only OpenSSH advisories on Debian).
+/// When distro OS packages with active backport-aware OSV ecosystems (`Debian`, `Ubuntu`,
+/// `Alpine`) are present in the inventory, distro-managed runtime binaries
+/// (`source.starts_with("distro-runtime:")`) are skipped here so backported distro security
+/// patches do not trigger raw upstream NVD false positives.
+///
+/// RPM-based distros (`Fedora`, `CentOS`, `RHEL`, `Rocky`, `AlmaLinux`) are intentionally NOT
+/// skipped here because OSV does not cover Fedora/CentOS/RHEL RPM packages and EOL releases
+/// (e.g. Fedora 37, CentOS 7) no longer receive `dnf updateinfo` security metadata.
 pub fn collect_nvd_targets(inventory: &[InventoryPackage]) -> Vec<NvdRuntimeTarget> {
-    let has_distro_packages = inventory.iter().any(|p| {
-        matches!(
-            p.ecosystem.as_str(),
-            "Debian"
-                | "Ubuntu"
-                | "Alpine"
-                | "Fedora"
-                | "Red Hat"
-                | "RHEL"
-                | "Rocky Linux"
-                | "AlmaLinux"
-                | "CentOS"
-                | "RPM"
-        )
-    });
+    let has_osv_distro_feed = inventory
+        .iter()
+        .any(|p| matches!(p.ecosystem.as_str(), "Debian" | "Ubuntu" | "Alpine"));
 
     let mut targets = Vec::new();
     let mut seen = HashSet::new();
@@ -126,7 +118,7 @@ pub fn collect_nvd_targets(inventory: &[InventoryPackage]) -> Vec<NvdRuntimeTarg
         if pkg.ecosystem != "Runtime" {
             continue;
         }
-        if has_distro_packages && pkg.source.starts_with("distro-runtime:") {
+        if has_osv_distro_feed && pkg.source.starts_with("distro-runtime:") {
             continue;
         }
         let Some((vendor, product)) = map_runtime_to_cpe(&pkg.name) else {
@@ -712,8 +704,8 @@ mod tests {
     }
 
     #[test]
-    fn skips_distro_managed_runtimes_when_distro_packages_exist() {
-        let inv = vec![
+    fn skips_distro_managed_runtimes_only_when_osv_distro_feed_exists() {
+        let deb_inv = vec![
             InventoryPackage {
                 name: "curl".to_string(),
                 version: "8.14.1-2+deb13u7".to_string(),
@@ -733,8 +725,27 @@ mod tests {
                 source: "runtime:go version".to_string(),
             },
         ];
-        let targets = collect_nvd_targets(&inv);
-        assert_eq!(targets.len(), 1);
-        assert_eq!(targets[0].runtime_name, "go");
+        let deb_targets = collect_nvd_targets(&deb_inv);
+        assert_eq!(deb_targets.len(), 1);
+        assert_eq!(deb_targets[0].runtime_name, "go");
+
+        // Fedora/RPM has no OSV distro feed, so distro-managed runtimes must still be scanned.
+        let fedora_inv = vec![
+            InventoryPackage {
+                name: "php".to_string(),
+                version: "8.1.18-1.fc37".to_string(),
+                ecosystem: "Fedora".to_string(),
+                source: "rpm -qa".to_string(),
+            },
+            InventoryPackage {
+                name: "php".to_string(),
+                version: "8.1.18".to_string(),
+                ecosystem: "Runtime".to_string(),
+                source: "distro-runtime:php -v".to_string(),
+            },
+        ];
+        let fedora_targets = collect_nvd_targets(&fedora_inv);
+        assert_eq!(fedora_targets.len(), 1);
+        assert_eq!(fedora_targets[0].runtime_name, "php");
     }
 }
