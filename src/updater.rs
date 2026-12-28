@@ -121,6 +121,36 @@ fn build_updater_client() -> Result<Client, reqwest::Error> {
         .build()
 }
 
+pub fn is_valid_release_tag(tag: &str) -> bool {
+    let t = tag.trim();
+    if t.is_empty() || t.len() > 64 {
+        return false;
+    }
+    let body = t.strip_prefix('v').unwrap_or(t);
+    let core = body.split(['-', '+']).next().unwrap_or("");
+    let mut parts = core.split('.');
+    let Some(maj) = parts.next() else {
+        return false;
+    };
+    let Some(min) = parts.next() else {
+        return false;
+    };
+    let Some(patch) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_some() {
+        return false;
+    }
+    !maj.is_empty()
+        && maj.bytes().all(|b| b.is_ascii_digit())
+        && !min.is_empty()
+        && min.bytes().all(|b| b.is_ascii_digit())
+        && !patch.is_empty()
+        && patch.bytes().all(|b| b.is_ascii_digit())
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+}
+
 /// Lightweight non-blocking check against GitHub Releases API returning `Some("vX.Y.Z")`
 /// only when a strictly newer release is available than `CARGO_PKG_VERSION`.
 /// Silently returns `None` on offline hosts, rate limits, timeouts, or when
@@ -152,7 +182,7 @@ pub async fn check_latest_version(timeout: Duration) -> Option<String> {
         .ok()?;
     let rel: GithubRelease = serde_json::from_slice(&body).ok()?;
     let tag = rel.tag_name.trim();
-    if is_newer_version(env!("CARGO_PKG_VERSION"), tag) {
+    if is_valid_release_tag(tag) && is_newer_version(env!("CARGO_PKG_VERSION"), tag) {
         Some(tag.to_string())
     } else {
         None
@@ -485,5 +515,58 @@ mod tests {
         assert!(verify_ed25519_signature(b"tampered\n", &sig_hex, &pub_hex).is_err());
         assert!(verify_ed25519_signature(msg, &"00".repeat(64), &pub_hex).is_err());
         assert_eq!(RELEASE_SIGNING_PUBLIC_KEY_HEX.len(), 64);
+    }
+
+    #[test]
+    fn install_sh_pubkey_matches_updater_constant() {
+        let script = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/install.sh"),
+        )
+        .expect("read scripts/install.sh");
+        let b64 = script
+            .lines()
+            .find_map(|l| {
+                l.trim()
+                    .strip_prefix("RELEASE_PUBKEY_DER_B64=\"")
+                    .and_then(|r| r.strip_suffix('"'))
+            })
+            .expect("RELEASE_PUBKEY_DER_B64 must be present in scripts/install.sh");
+
+        // Build expected Ed25519 SPKI DER (12-byte header + 32-byte raw key) and encode to Base64
+        let mut der = hex::decode("302a300506032b6570032100").unwrap();
+        der.extend(hex::decode(RELEASE_SIGNING_PUBLIC_KEY_HEX).unwrap());
+        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut expected_b64 = String::new();
+        for chunk in der.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+            let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            expected_b64.push(alphabet[((n >> 18) & 63) as usize] as char);
+            expected_b64.push(alphabet[((n >> 12) & 63) as usize] as char);
+            expected_b64.push(if chunk.len() > 1 {
+                alphabet[((n >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            expected_b64.push(if chunk.len() > 2 {
+                alphabet[(n & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        assert_eq!(
+            b64, expected_b64,
+            "RELEASE_PUBKEY_DER_B64 in scripts/install.sh drifted from RELEASE_SIGNING_PUBLIC_KEY_HEX"
+        );
+    }
+
+    #[test]
+    fn validates_release_tags_strictly() {
+        assert!(is_valid_release_tag("v0.6.10"));
+        assert!(is_valid_release_tag("0.6.10-rc.1"));
+        assert!(!is_valid_release_tag("v0.6.10\x1b[31m"));
+        assert!(!is_valid_release_tag("v0.6.10;rm -rf /"));
+        assert!(!is_valid_release_tag("latest"));
     }
 }

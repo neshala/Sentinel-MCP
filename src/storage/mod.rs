@@ -734,93 +734,71 @@ impl Storage {
             return Ok(Vec::new());
         }
 
-        // Pre-serialize JSON outside the DB lock.
-        let prepared: Vec<(CveFinding, String)> = findings
+        let prepared: Vec<CveFinding> = findings
             .iter()
             .map(|f| {
                 let mut item = f.clone();
                 item.severity = item.severity.trim().to_ascii_uppercase();
                 item.first_seen_at = now_secs;
                 item.last_seen_at = now_secs;
-                let json = serde_json::to_string(&item)?;
-                Ok((item, json))
+                item
             })
-            .collect::<Result<_, StorageError>>()?;
+            .collect();
 
         let mut conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
         let tx = conn.transaction()?;
         let mut newly_discovered = Vec::new();
 
         {
-            let mut exists_stmt = tx.prepare_cached(
+            let mut insert_ignore_stmt = tx.prepare_cached(
                 r#"
-                SELECT 1 FROM cve_cache
-                WHERE cve_id = ?1 AND package_name = ?2 AND package_version = ?3 AND ecosystem = ?4
+                INSERT OR IGNORE INTO cve_cache (
+                    cve_id, package_name, package_version, ecosystem,
+                    severity, severity_rank, in_kev, ai_watchlist_match, summary,
+                    first_seen_at, last_seen_at, raw_json
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, '{}')
                 "#,
             )?;
             let mut update_stmt = tx.prepare_cached(
                 r#"
                 UPDATE cve_cache
                 SET severity = ?1, severity_rank = ?2, in_kev = ?3, ai_watchlist_match = ?4,
-                    summary = ?5, last_seen_at = ?6, raw_json = ?7
-                WHERE cve_id = ?8 AND package_name = ?9 AND package_version = ?10 AND ecosystem = ?11
-                "#,
-            )?;
-            let mut insert_stmt = tx.prepare_cached(
-                r#"
-                INSERT INTO cve_cache (
-                    cve_id, package_name, package_version, ecosystem,
-                    severity, severity_rank, in_kev, ai_watchlist_match, summary,
-                    first_seen_at, last_seen_at, raw_json
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                    summary = ?5, last_seen_at = ?6
+                WHERE cve_id = ?7 AND package_name = ?8 AND package_version = ?9 AND ecosystem = ?10
                 "#,
             )?;
 
-            for (item, raw_json) in prepared {
-                let exists: Option<i64> = exists_stmt
-                    .query_row(
-                        params![
-                            item.cve_id,
-                            item.package_name,
-                            item.package_version,
-                            item.ecosystem
-                        ],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
+            for item in prepared {
+                let sev_rank = severity_rank_value(&item.severity);
+                let inserted = insert_ignore_stmt.execute(params![
+                    item.cve_id,
+                    item.package_name,
+                    item.package_version,
+                    item.ecosystem,
+                    item.severity,
+                    sev_rank,
+                    i32::from(item.in_kev),
+                    i32::from(item.ai_watchlist_match),
+                    item.summary,
+                    item.first_seen_at,
+                    item.last_seen_at,
+                ])?;
 
-                let normalized_sev = item.severity.trim().to_ascii_uppercase();
-                let sev_rank = severity_rank_value(&normalized_sev);
-                if exists.is_some() {
+                if inserted > 0 {
+                    newly_discovered.push(item);
+                } else {
                     update_stmt.execute(params![
-                        normalized_sev,
+                        item.severity,
                         sev_rank,
                         i32::from(item.in_kev),
                         i32::from(item.ai_watchlist_match),
                         item.summary,
                         now_secs,
-                        raw_json,
                         item.cve_id,
                         item.package_name,
                         item.package_version,
                         item.ecosystem,
                     ])?;
-                } else {
-                    insert_stmt.execute(params![
-                        item.cve_id,
-                        item.package_name,
-                        item.package_version,
-                        item.ecosystem,
-                        normalized_sev,
-                        sev_rank,
-                        i32::from(item.in_kev),
-                        i32::from(item.ai_watchlist_match),
-                        item.summary,
-                        item.first_seen_at,
-                        item.last_seen_at,
-                        raw_json,
-                    ])?;
-                    newly_discovered.push(item);
                 }
             }
         }
@@ -1306,6 +1284,27 @@ impl Storage {
             }
         }
         Ok(out)
+    }
+
+    /// Permanently remove a node and its history/events from this Fleet Hub.
+    /// Returns `true` if the node existed and was deleted.
+    pub fn delete_fleet_node(&self, hostname: &str) -> Result<bool, StorageError> {
+        let mut conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let deleted = tx.execute(
+            "DELETE FROM fleet_nodes WHERE hostname = ?1",
+            params![hostname],
+        )?;
+        tx.execute(
+            "DELETE FROM fleet_node_history WHERE hostname = ?1",
+            params![hostname],
+        )?;
+        tx.execute(
+            "DELETE FROM fleet_events WHERE hostname = ?1",
+            params![hostname],
+        )?;
+        tx.commit()?;
+        Ok(deleted > 0)
     }
 
     /// List all fleet nodes known to this Hub ordered by hostname.

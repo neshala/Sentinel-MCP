@@ -97,12 +97,36 @@ fn normalize_cpe_version(version: &str) -> Option<String> {
 }
 
 /// Build the deduplicated list of NVD CPE targets from discovered `Runtime` packages.
+///
+/// When distro OS packages (`Debian`, `Ubuntu`, `Alpine`, `Fedora`, `RHEL`, etc.) are present in
+/// the inventory, distro-managed runtime binaries (`source.starts_with("distro-runtime:")`) are
+/// skipped here so backported distro security patches do not trigger raw upstream NVD false
+/// positives (including platform-specific CVEs such as musl-only OpenSSH advisories on Debian).
 pub fn collect_nvd_targets(inventory: &[InventoryPackage]) -> Vec<NvdRuntimeTarget> {
+    let has_distro_packages = inventory.iter().any(|p| {
+        matches!(
+            p.ecosystem.as_str(),
+            "Debian"
+                | "Ubuntu"
+                | "Alpine"
+                | "Fedora"
+                | "Red Hat"
+                | "RHEL"
+                | "Rocky Linux"
+                | "AlmaLinux"
+                | "CentOS"
+                | "RPM"
+        )
+    });
+
     let mut targets = Vec::new();
     let mut seen = HashSet::new();
 
     for pkg in inventory {
         if pkg.ecosystem != "Runtime" {
+            continue;
+        }
+        if has_distro_packages && pkg.source.starts_with("distro-runtime:") {
             continue;
         }
         let Some((vendor, product)) = map_runtime_to_cpe(&pkg.name) else {
@@ -297,7 +321,7 @@ async fn fetch_nvd_for_target(
     let url = format!("{base_url}/rest/json/cves/2.0");
     let cpe = target.cpe_name();
 
-    for attempt in 0..2 {
+    for attempt in 0..3 {
         let mut req = client
             .get(&url)
             .query(&[
@@ -337,9 +361,16 @@ async fn fetch_nvd_for_target(
             }
             Ok(resp)
                 if (resp.status().as_u16() == 429 || resp.status().is_server_error())
-                    && attempt == 0 =>
+                    && attempt < 2 =>
             {
-                tokio::time::sleep(Duration::from_millis(1500)).await;
+                let retry_ms = resp
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .map(|secs| secs.clamp(1, 8) * 1000)
+                    .unwrap_or_else(|| 1500 * (1u64 << attempt));
+                tokio::time::sleep(Duration::from_millis(retry_ms)).await;
                 continue;
             }
             Ok(resp) => {
@@ -678,5 +709,32 @@ mod tests {
         assert!(findings[0].ai_watchlist_match);
 
         server.abort();
+    }
+
+    #[test]
+    fn skips_distro_managed_runtimes_when_distro_packages_exist() {
+        let inv = vec![
+            InventoryPackage {
+                name: "curl".to_string(),
+                version: "8.14.1-2+deb13u7".to_string(),
+                ecosystem: "Debian".to_string(),
+                source: "/var/lib/dpkg/status".to_string(),
+            },
+            InventoryPackage {
+                name: "curl".to_string(),
+                version: "8.14.1".to_string(),
+                ecosystem: "Runtime".to_string(),
+                source: "distro-runtime:curl --version".to_string(),
+            },
+            InventoryPackage {
+                name: "go".to_string(),
+                version: "1.24.1".to_string(),
+                ecosystem: "Runtime".to_string(),
+                source: "runtime:go version".to_string(),
+            },
+        ];
+        let targets = collect_nvd_targets(&inv);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].runtime_name, "go");
     }
 }

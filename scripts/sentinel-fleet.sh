@@ -339,7 +339,7 @@ def build_mcp_info(host: str, kind: str, content: str) -> dict:
             "kind": "hub",
             "mcp_url": f"http://127.0.0.1:{LOCAL_PORT}/mcp",
             "token": tok,
-            "tunnel_cmd": f"my-fleet tunnel   # or: ssh -N -L 127.0.0.1:{LOCAL_PORT}:{HUB_BIND} {host}",
+            "tunnel_cmd": f"sentinel-fleet.sh tunnel   # or: ssh -N -L 127.0.0.1:{LOCAL_PORT}:{HUB_BIND} {host}",
         }
     tok = extract_toml_str(content, "bearer_token")
     bind = extract_toml_str(content, "bind_address") or "127.0.0.1:8787"
@@ -584,7 +584,9 @@ class LoopbackProxy(http.server.BaseHTTPRequestHandler):
             self._send_json(400, {"ok": False, "error": f"Unsupported HTTP method '{method}'"})
             return
 
-        # Block link-local, loopback, unspecified, and cloud-metadata IP ranges against SSRF.
+        # Block link-local, loopback, unspecified, and cloud-metadata IP ranges against SSRF,
+        # and pin the first validated IP so DNS rebinding cannot redirect the outbound connection.
+        pinned_ip = None
         try:
             port = parsed.port or (443 if parsed.scheme == "https" else 80)
             addrs = socket.getaddrinfo(parsed.hostname, port, type=socket.SOCK_STREAM)
@@ -599,6 +601,8 @@ class LoopbackProxy(http.server.BaseHTTPRequestHandler):
                 if ip.version == 6 and ip in ipaddress.ip_network("fc00::/7"):
                     self._send_json(400, {"ok": False, "error": "Blocked destination IP (IPv6 ULA)"})
                     return
+                if pinned_ip is None:
+                    pinned_ip = str(ip)
         except socket.gaierror:
             self._send_json(200, {"ok": False, "error": "DNS resolution failed for webhook host"})
             return
@@ -617,7 +621,9 @@ class LoopbackProxy(http.server.BaseHTTPRequestHandler):
             "details": {"test": True, "webhook": name},
         }
         raw = json.dumps(payload).encode("utf-8")
+        host_hdr = parsed.netloc
         headers = {
+            "Host": host_hdr,
             "Content-Type": "application/json",
             "User-Agent": "sentinel-monitor-webhook-test",
         }
@@ -630,18 +636,37 @@ class LoopbackProxy(http.server.BaseHTTPRequestHandler):
             headers["X-Sentinel-Signature-256"] = f"sha256={sig}"
             headers["X-Hub-Signature-256"] = f"sha256={sig}"
 
-        req = urllib.request.Request(url, data=raw, headers=headers, method=method)
+        req_path = parsed.path or "/"
+        if parsed.query:
+            req_path = f"{req_path}?{parsed.query}"
+        conn = None
         try:
-            with NO_REDIRECT_OPENER.open(req, timeout=10) as resp:
+            import http.client, ssl
+            if parsed.scheme == "https":
+                ctx = ssl.create_default_context()
+                raw_sock = socket.create_connection((pinned_ip, port), timeout=10)
+                tls_sock = ctx.wrap_socket(raw_sock, server_hostname=parsed.hostname)
+                conn = http.client.HTTPSConnection(parsed.hostname, port, timeout=10, context=ctx)
+                conn.sock = tls_sock
+            else:
+                conn = http.client.HTTPConnection(pinned_ip, port, timeout=10)
+            conn.request(method, req_path, body=raw, headers=headers)
+            resp = conn.getresponse()
+            resp.read(4096)
+            if 200 <= resp.status < 300:
                 self._send_json(200, {"ok": True, "status": resp.status})
-        except urllib.error.HTTPError as err:
-            self._send_json(200, {"ok": False, "status": err.code, "error": f"HTTP {err.code}: {err.reason}"})
-        except urllib.error.URLError:
-            self._send_json(200, {"ok": False, "error": "Network error contacting webhook endpoint"})
+            else:
+                self._send_json(200, {"ok": False, "status": resp.status, "error": f"HTTP {resp.status}: {resp.reason}"})
         except TimeoutError:
             self._send_json(200, {"ok": False, "error": "Webhook request timed out after 10s"})
         except Exception:
-            self._send_json(200, {"ok": False, "error": "Webhook delivery failed"})
+            self._send_json(200, {"ok": False, "error": "Network error contacting webhook endpoint"})
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     def do_POST(self):
         path = self.path.split("?", 1)[0]
@@ -700,7 +725,7 @@ class LoopbackProxy(http.server.BaseHTTPRequestHandler):
                 self._send_json(400, {"ok": False, "output": f"Host is required for '{action}'."})
                 return
 
-        display_cmd = f"my-fleet {action} {host}".strip()
+        display_cmd = f"sentinel-fleet.sh {action} {host}".strip()
         try:
             proc = subprocess.run(
                 cmd,
@@ -741,6 +766,37 @@ class LoopbackProxy(http.server.BaseHTTPRequestHandler):
                     "output": f"Execution error: {err}",
                 },
             )
+
+    def do_DELETE(self):
+        parsed = urllib.parse.urlsplit(self.path)
+        path = parsed.path
+        if not path.startswith("/api/v1/nodes/") or not is_allowed_path(path):
+            self._send_json(404, {"ok": False, "error": "Not Found"})
+            return
+        if not self._check_loopback_origin(require_same_origin=True):
+            self._send_json(403, {"ok": False, "error": "Forbidden origin"})
+            return
+        if not self._check_csrf():
+            self._send_json(403, {"ok": False, "error": "Invalid CSRF token"})
+            return
+        req = urllib.request.Request(
+            f"{UPSTREAM}{path}",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+            method="DELETE",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                body = resp.read()
+                self.send_response(resp.status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+        except urllib.error.HTTPError as err:
+            self._send_json(err.code, {"ok": False, "error": f"Hub returned HTTP {err.code}: {err.reason}"})
+        except Exception:
+            self._send_json(502, {"ok": False, "error": "Hub unreachable"})
 
 
 class ReusableTCPServer(socketserver.ThreadingTCPServer):

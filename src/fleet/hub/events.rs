@@ -31,10 +31,12 @@ pub(super) fn detect_fleet_events(
     // When a newly onboarded node completes its first security scan (`false -> true`),
     // treat that transition as baseline establishment for CVE/KEV/EOL rather than firing
     // a false-positive alert storm for every pre-existing finding on the host.
-    let establishing_security_baseline =
-        !old.security_scan_completed && curr.security_scan_completed;
+    // Also short-circuit when the agent sent a delta heartbeat (`security_unchanged = true`)
+    // to avoid allocating CVE/EOL HashSets when nothing changed.
+    let skip_security_diff =
+        curr.security_unchanged || (!old.security_scan_completed && curr.security_scan_completed);
 
-    if !establishing_security_baseline {
+    if !skip_security_diff {
         let old_kevs: HashSet<&str> = old
             .top_cves
             .iter()
@@ -191,6 +193,11 @@ pub(super) fn detect_fleet_events(
                     )
                 })
                 .collect();
+            let extra = if new_eols.len() > 3 {
+                format!(" (+{} more)", new_eols.len() - 3)
+            } else {
+                String::new()
+            };
             events.push(FleetAlertEvent {
                 id: 0,
                 created_at: now,
@@ -198,7 +205,7 @@ pub(super) fn detect_fleet_events(
                 severity: "warning".to_string(),
                 category: "eol".to_string(),
                 title: format!("New EOL / Outdated issue on {}", curr.hostname),
-                summary: preview.join(" | "),
+                summary: format!("{}{}", preview.join(" | "), extra),
             });
         }
     }

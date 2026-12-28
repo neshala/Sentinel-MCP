@@ -533,7 +533,10 @@ pub fn build_hub_router_with_alerts(
 
     let read_routes = Router::new()
         .route("/api/v1/nodes", get(handle_list_nodes))
-        .route("/api/v1/nodes/{hostname}", get(handle_get_node))
+        .route(
+            "/api/v1/nodes/{hostname}",
+            get(handle_get_node).delete(handle_delete_node),
+        )
         .route("/api/v1/alerts", get(handle_list_alerts))
         .route("/api/v1/history", get(handle_list_history))
         .route("/api/v1/export", get(handle_fleet_export))
@@ -738,6 +741,22 @@ fn is_valid_hostname(name: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':'))
 }
 
+fn sanitize_version_field(v: &str) -> String {
+    v.trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '_'))
+        .take(32)
+        .collect()
+}
+
+fn sanitize_tag_field(t: &str) -> String {
+    t.trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect()
+}
+
 async fn handle_ingest(
     State(state): State<IngestState>,
     headers: HeaderMap,
@@ -768,13 +787,24 @@ async fn handle_ingest(
             }
         }
 
-        let Ok(report) = serde_json::from_slice::<FleetNodeReport>(&body) else {
+        let Ok(mut report) = serde_json::from_slice::<FleetNodeReport>(&body) else {
             return StatusCode::BAD_REQUEST;
         };
         if !is_valid_hostname(&report.hostname) {
             warn!("fleet ingest rejected due to invalid hostname");
             return StatusCode::BAD_REQUEST;
         }
+        report.sentinel_version = sanitize_version_field(&report.sentinel_version);
+        if report.sentinel_version.is_empty() {
+            report.sentinel_version = "unknown".to_string();
+        }
+        report.tags = report
+            .tags
+            .into_iter()
+            .map(|t| sanitize_tag_field(&t))
+            .filter(|t| !t.is_empty())
+            .take(16)
+            .collect();
         if report.reported_at > now + MAX_INGEST_FUTURE_SKEW_SECS
             || report.reported_at < now - MAX_INGEST_PAST_AGE_SECS
         {
@@ -787,21 +817,27 @@ async fn handle_ingest(
             return StatusCode::BAD_REQUEST;
         }
 
-        let record_node_hist = if let Ok(mut map) = last_node_ts.lock() {
-            let last = map.get(&report.hostname).copied().unwrap_or(0);
-            if now.saturating_sub(last) >= 60 {
-                map.insert(report.hostname.clone(), now);
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
+        let record_node_hist = last_node_ts
+            .lock()
+            .map(|map| {
+                let last = map.get(&report.hostname).copied().unwrap_or(0);
+                now.saturating_sub(last) >= 60
+            })
+            .unwrap_or(false);
 
         let hostname = report.hostname.clone();
         match storage.upsert_fleet_node_with_history(&report, Some(now), record_node_hist) {
             Ok((true, prev)) => {
+                if record_node_hist {
+                    if let Ok(mut map) = last_node_ts.lock() {
+                        if map.len() >= 512 && !map.contains_key(&hostname) {
+                            map.retain(|_, ts| now.saturating_sub(*ts) < 3600);
+                        }
+                        if map.len() < 512 || map.contains_key(&hostname) {
+                            map.insert(hostname.clone(), now);
+                        }
+                    }
+                }
                 let events = detect_fleet_events(prev.as_ref(), &report, now);
                 if !events.is_empty() {
                     let _ = storage.insert_fleet_events(&events);
@@ -932,6 +968,25 @@ async fn handle_get_node(
     match tokio::task::spawn_blocking(move || storage.get_fleet_node(&hostname)).await {
         Ok(Ok(Some(node))) => Json(node).into_response(),
         Ok(Ok(None)) => StatusCode::NOT_FOUND.into_response(),
+        _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn handle_delete_node(
+    State(state): State<ReadState>,
+    AxumPath(hostname): AxumPath<String>,
+) -> Response {
+    if !is_valid_hostname(&hostname) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let storage = state.storage.clone();
+    let target = hostname.clone();
+    match tokio::task::spawn_blocking(move || storage.delete_fleet_node(&target)).await {
+        Ok(Ok(true)) => {
+            info!(hostname = %hostname, "removed node from fleet hub");
+            Json(json!({ "ok": true, "deleted": hostname })).into_response()
+        }
+        Ok(Ok(false)) => StatusCode::NOT_FOUND.into_response(),
         _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }

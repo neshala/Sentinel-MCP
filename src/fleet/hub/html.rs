@@ -216,7 +216,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
   const chartRangeBtns = Array.from(document.querySelectorAll('.chart-range-btn'));
   const sortButtons = Array.from(document.querySelectorAll('.sort-btn'));
 
-  // Local workstation Fleet Controls + Config/MCP modal state (enabled only via `my-fleet web`).
+  // Local workstation Fleet Controls + Config/MCP modal state (enabled only via `sentinel-fleet.sh web`).
   let controlMeta = null;
   let controlBusy = false;
   const ctrlPanel = document.getElementById('fleet-controls-panel');
@@ -1052,7 +1052,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       sp.className = 'spinner';
       sp.setAttribute('aria-hidden', 'true');
       const lbl = document.createElement('span');
-      lbl.textContent = host ? ` Running: my-fleet ${action} ${host} ...` : ` Running: my-fleet ${action} ...`;
+      lbl.textContent = host ? ` Running: sentinel-fleet.sh ${action} ${host} ...` : ` Running: sentinel-fleet.sh ${action} ...`;
       ctrlOutputCmd.replaceChildren(sp, lbl);
       ctrlOutputPre.textContent = 'Executing over SSH...';
       ctrlOutputWrap.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -1071,7 +1071,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       succeeded = Boolean(data.ok);
       if (ctrlOutputCmd && ctrlOutputPre) {
         const prefix = data.ok ? 'OK' : `FAILED (exit ${data.exit_code ?? resp.status})`;
-        ctrlOutputCmd.textContent = `${prefix}: ${data.command || `my-fleet ${action} ${host || ''}`.trim()}`;
+        ctrlOutputCmd.textContent = `${prefix}: ${data.command || `sentinel-fleet.sh ${action} ${host || ''}`.trim()}`;
         ctrlOutputPre.textContent = (data.output || '(no output)').trim();
       }
       if (action === 'onboard' && data.ok && ctrlOnboardInput) {
@@ -1086,7 +1086,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       }
     } catch (err) {
       if (ctrlOutputCmd && ctrlOutputPre) {
-        ctrlOutputCmd.textContent = `ERROR: my-fleet ${action}`;
+        ctrlOutputCmd.textContent = `ERROR: sentinel-fleet.sh ${action}`;
         ctrlOutputPre.textContent = String(err);
       }
     } finally {
@@ -2094,42 +2094,103 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     return svg;
   }
 
+  function makeTrashIcon(size = 13) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', String(size));
+    svg.setAttribute('height', String(size));
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    const p1 = document.createElementNS(ns, 'polyline');
+    p1.setAttribute('points', '3 6 5 6 21 6');
+    const p2 = document.createElementNS(ns, 'path');
+    p2.setAttribute('d', 'M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6');
+    const p3 = document.createElementNS(ns, 'path');
+    p3.setAttribute('d', 'M10 11v6M14 11v6M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2');
+    svg.append(p1, p2, p3);
+    return svg;
+  }
+
+  async function removeFleetNode(hostname, btn) {
+    if (!controlMeta || !hostname) return;
+    if (!window.confirm(`Remove "${hostname}" and its history from the Fleet Hub?\n\nNote: if the agent is still running on that host, stop it first or it will reappear on the next heartbeat.`)) {
+      return;
+    }
+    if (btn) btn.disabled = true;
+    try {
+      const resp = await fetch(`/api/v1/nodes/${encodeURIComponent(hostname)}`, {
+        method: 'DELETE',
+        headers: { 'X-Fleet-Control-Token': controlMeta.csrf_token },
+      });
+      if (!resp.ok) {
+        let msg = `Failed to remove ${hostname} (HTTP ${resp.status})`;
+        try {
+          const err = await resp.json();
+          if (err && err.error) msg = err.error;
+        } catch (_e) {}
+        showErrorBanner(msg);
+        if (btn) btn.disabled = false;
+        return;
+      }
+      const tr = btn ? btn.closest('tr') : null;
+      if (tr) tr.remove();
+      applyFilter(false);
+      await refreshNodes(false);
+      void fetchHistory();
+    } catch (_e) {
+      showErrorBanner(`Network error removing ${hostname}`);
+      if (btn) btn.disabled = false;
+    }
+  }
+
   function buildRowActionCell(hostname, isOnline) {
     const td = document.createElement('td');
     td.className = 'ctrl-col';
     td.hidden = !controlMeta;
     const alias = matchSshAlias(hostname);
-    if (!alias) {
-      td.textContent = '-';
-      return td;
-    }
     const grp = document.createElement('div');
     grp.className = 'row-ctrl-group';
-    const specs = [
-      ['start', isOnline ? 'Already running' : `Start ${alias}`, 'row-ctrl-btn row-ctrl-icon', makePlayIcon(12), Boolean(isOnline)],
-      ['restart', `Restart ${alias}`, 'row-ctrl-btn row-ctrl-icon', makeRestartIcon(13), false],
-      ['stop', !isOnline ? 'Already stopped/stale' : `Stop ${alias}`, 'row-ctrl-btn row-ctrl-icon row-ctrl-danger', makeStopIcon(11), !isOnline],
-    ];
-    for (const [act, tip, cls, iconEl, stateDisabled] of specs) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = cls;
-      btn.title = tip;
-      btn.setAttribute('aria-label', tip);
-      btn.dataset.stateDisabled = stateDisabled ? '1' : '0';
-      btn.disabled = controlBusy || stateDisabled;
-      btn.appendChild(iconEl);
-      btn.addEventListener('click', () => { void runFleetAction(act, alias); });
-      grp.appendChild(btn);
+    if (alias) {
+      const specs = [
+        ['start', isOnline ? 'Already running' : `Start ${alias}`, 'row-ctrl-btn row-ctrl-icon', makePlayIcon(12), Boolean(isOnline)],
+        ['restart', `Restart ${alias}`, 'row-ctrl-btn row-ctrl-icon', makeRestartIcon(13), false],
+        ['stop', !isOnline ? 'Already stopped/stale' : `Stop ${alias}`, 'row-ctrl-btn row-ctrl-icon row-ctrl-danger', makeStopIcon(11), !isOnline],
+      ];
+      for (const [act, tip, cls, iconEl, stateDisabled] of specs) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = cls;
+        btn.title = tip;
+        btn.setAttribute('aria-label', tip);
+        btn.dataset.stateDisabled = stateDisabled ? '1' : '0';
+        btn.disabled = controlBusy || stateDisabled;
+        btn.appendChild(iconEl);
+        btn.addEventListener('click', () => { void runFleetAction(act, alias); });
+        grp.appendChild(btn);
+      }
+      const gearBtn = document.createElement('button');
+      gearBtn.type = 'button';
+      gearBtn.className = 'row-ctrl-btn row-ctrl-icon';
+      gearBtn.title = `Settings & MCP config for ${alias}`;
+      gearBtn.setAttribute('aria-label', `Settings for ${alias}`);
+      gearBtn.appendChild(makeGearIcon(13));
+      gearBtn.addEventListener('click', () => { void loadHostSettings(alias, 'agent', gearBtn); });
+      grp.appendChild(gearBtn);
     }
-    const gearBtn = document.createElement('button');
-    gearBtn.type = 'button';
-    gearBtn.className = 'row-ctrl-btn row-ctrl-icon';
-    gearBtn.title = `Settings & MCP config for ${alias}`;
-    gearBtn.setAttribute('aria-label', `Settings for ${alias}`);
-    gearBtn.appendChild(makeGearIcon(13));
-    gearBtn.addEventListener('click', () => { void loadHostSettings(alias, 'agent', gearBtn); });
-    grp.appendChild(gearBtn);
+    const rmBtn = document.createElement('button');
+    rmBtn.type = 'button';
+    rmBtn.className = 'row-ctrl-btn row-ctrl-icon row-ctrl-danger';
+    rmBtn.title = `Remove ${hostname} from Fleet Hub`;
+    rmBtn.setAttribute('aria-label', `Remove ${hostname} from Fleet Hub`);
+    rmBtn.disabled = controlBusy;
+    rmBtn.appendChild(makeTrashIcon(13));
+    rmBtn.addEventListener('click', () => { void removeFleetNode(hostname, rmBtn); });
+    grp.appendChild(rmBtn);
 
     td.appendChild(grp);
     return td;
@@ -3278,12 +3339,13 @@ h1 {{ margin: 0; font-size: 1.18rem; font-weight: 700; letter-spacing: -0.015em;
 .seg-btn[aria-pressed="true"] {{ background: var(--accent-solid-bg); color: var(--accent-solid-fg); box-shadow: inset 0 -2px 0 var(--accent); }}
 @media (max-width: 640px) {{
   .alerts-panel {{ position: fixed; inset-block-start: 4.1rem; inset-inline: 0.75rem; inline-size: auto; max-inline-size: calc(100vw - 1.5rem); max-block-size: 72vh; }}
-  .chart-head {{ flex-direction: column; align-items: stretch; gap: 0.45rem; }}
-  .chart-controls {{ flex-direction: column; align-items: stretch; gap: 0.4rem; }}
-  .chart-select {{ inline-size: 100%; min-block-size: 32px; }}
-  .seg-group {{ display: flex; inline-size: 100%; overflow-x: auto; scrollbar-width: none; }}
+  .chart-card {{ min-inline-size: 0; max-inline-size: 100%; overflow: hidden; }}
+  .chart-head {{ flex-direction: column; align-items: stretch; gap: 0.45rem; min-inline-size: 0; }}
+  .chart-controls {{ flex-direction: column; align-items: stretch; gap: 0.4rem; min-inline-size: 0; max-inline-size: 100%; }}
+  .chart-select {{ inline-size: 100%; max-inline-size: 100%; min-block-size: 32px; }}
+  .seg-group {{ display: flex; inline-size: 100%; max-inline-size: 100%; min-inline-size: 0; overflow-x: auto; scrollbar-width: none; }}
   .seg-group::-webkit-scrollbar {{ display: none; }}
-  .seg-btn {{ flex: 1 0 auto; text-align: center; min-block-size: 28px; }}
+  .seg-btn {{ flex: 1 0 auto; text-align: center; min-block-size: 28px; padding: 0.24rem 0.38rem; }}
 }}
 .chart-svg-wrap {{ position: relative; inline-size: 100%; }}
 #fleet-history-svg {{ display: block; inline-size: 100%; block-size: 112px; color: var(--text); border-radius: 6px; }}
@@ -3341,7 +3403,7 @@ th.num-col .sort-btn {{ justify-content: flex-end; }}
 .export-host-item:has(input:checked) {{ border-color: light-dark(#94a3b8, #3b4b63); }}
 .export-host-item code {{ overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.79rem; }}
 .row-ctrl-group {{ display: inline-flex; align-items: center; gap: 0.22rem; }}
-.row-ctrl-btn {{ padding: 0.2rem 0.42rem; border: 1px solid light-dark(#cbd5e1, #334155); border-radius: 6px; background: transparent; color: light-dark(#64748b, #8b98ab); font-size: 0.74rem; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }}
+.row-ctrl-btn {{ padding: 0.2rem 0.42rem; border: 1px solid var(--control-border); border-radius: 6px; background: transparent; color: light-dark(#475569, #94a3b8); font-size: 0.74rem; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }}
 .row-ctrl-icon {{ inline-size: 26px; block-size: 26px; padding: 0; }}
 tbody tr:hover .row-ctrl-btn:not(:disabled) {{ color: light-dark(#334155, #e6edf3); border-color: var(--control-border); }}
 .row-ctrl-btn:hover:not(:disabled) {{ background: var(--bg); color: var(--text); }}
@@ -3378,7 +3440,7 @@ dialog.settings-modal::backdrop {{ background: rgba(0, 0, 0, 0.55); }}
 .toast-stack {{ position: fixed; inset-block-end: 0.9rem; inset-inline-end: 0.9rem; z-index: 80; display: flex; flex-direction: column; gap: 0.5rem; max-inline-size: min(360px, 92vw); pointer-events: none; }}
 .toast-card {{ position: relative; inset: auto; margin: 0; pointer-events: auto; background: var(--surface); color: var(--text); border: 1px solid var(--crit-bd); border-inline-start: 4px solid #dc2626; border-radius: 9px; padding: 0.65rem 0.8rem; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.32); display: flex; flex-direction: column; gap: 0.3rem; }}
 .toast-head {{ display: flex; align-items: center; gap: 0.4rem; font-size: 0.82rem; }}
-.toast-close {{ margin-inline-start: auto; background: transparent; border: 1px solid var(--border); color: var(--text); border-radius: 5px; inline-size: 1.5rem; block-size: 1.5rem; cursor: pointer; font-weight: 700; line-height: 1; }}
+.toast-close {{ margin-inline-start: auto; background: transparent; border: 1px solid var(--control-border); color: var(--text); border-radius: 5px; inline-size: 1.5rem; block-size: 1.5rem; cursor: pointer; font-weight: 700; line-height: 1; }}
 .toast-body {{ font-size: 0.78rem; color: var(--muted); word-break: break-word; }}
 .toast-link {{ font-size: 0.78rem; font-weight: 600; color: var(--accent); text-decoration: none; }}
 .toast-link:hover {{ text-decoration: underline; }}
@@ -3866,15 +3928,16 @@ tbody tr:hover {{ background: var(--surface-alt); }}
 .seg-btn:last-child {{ border-start-end-radius: 7px; border-end-end-radius: 7px; }}
 .seg-btn[aria-pressed="true"] {{ background: var(--accent-solid-bg); color: var(--accent-solid-fg); border-color: var(--accent); box-shadow: inset 0 -2px 0 var(--accent); z-index: 1; position: relative; }}
 @media (max-width: 640px) {{
-  .chart-head {{ flex-direction: column; align-items: stretch; gap: 0.45rem; }}
-  .chart-controls {{ flex-direction: column; align-items: stretch; gap: 0.4rem; }}
-  .seg-group {{ display: flex; inline-size: 100%; overflow-x: auto; scrollbar-width: none; }}
+  .chart-card {{ min-inline-size: 0; max-inline-size: 100%; overflow: hidden; }}
+  .chart-head {{ flex-direction: column; align-items: stretch; gap: 0.45rem; min-inline-size: 0; }}
+  .chart-controls {{ flex-direction: column; align-items: stretch; gap: 0.4rem; min-inline-size: 0; max-inline-size: 100%; }}
+  .seg-group {{ display: flex; inline-size: 100%; max-inline-size: 100%; min-inline-size: 0; overflow-x: auto; scrollbar-width: none; }}
   .seg-group::-webkit-scrollbar {{ display: none; }}
-  .seg-btn {{ flex: 1 0 auto; text-align: center; min-block-size: 28px; }}
+  .seg-btn {{ flex: 1 0 auto; text-align: center; min-block-size: 28px; padding: 0.24rem 0.38rem; }}
 }}
 .chart-svg-wrap {{ position: relative; inline-size: 100%; }}
 #node-history-svg {{ display: block; inline-size: 100%; block-size: 112px; }}
-.chart-grid {{ stroke: var(--border); stroke-width: 1; stroke-dasharray: 2 3; }}
+.chart-grid {{ stroke: var(--control-border); stroke-opacity: 0.45; stroke-width: 1; stroke-dasharray: 2 3; }}
 .chart-axis {{ fill: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; }}
 .chart-hover-line {{ stroke: var(--muted); stroke-width: 1; stroke-dasharray: 3 3; }}
 .chart-tooltip {{ position: absolute; inset-block-start: 4px; inset-inline-end: 8px; padding: 0.18rem 0.5rem; border-radius: 6px; background: var(--surface-alt); border: 1px solid var(--border); font-size: 0.75rem; font-variant-numeric: tabular-nums; pointer-events: none; opacity: 0; transition: opacity 0.12s ease; }}

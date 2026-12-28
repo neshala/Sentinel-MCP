@@ -12,6 +12,7 @@ use crate::models::{CveFinding, InventoryPackage};
 
 pub const DEFAULT_OSV_BASE_URL: &str = "https://api.osv.dev";
 const BATCH_CHUNK_SIZE: usize = 500;
+const MAX_CONCURRENT_BATCH_CHUNKS: usize = 4;
 const MAX_DETAIL_FETCHES: usize = 60;
 const MAX_CONCURRENT_DETAIL_FETCHES: usize = 8;
 
@@ -98,12 +99,15 @@ pub async fn query_osv_batch(
     let base = base_url.trim_end_matches('/');
     let batch_url = format!("{base}/v1/querybatch");
 
-    // Collect (package, osv_id) pairs across chunks
+    // Collect (package_index, osv_id) pairs across chunks with bounded concurrency & 429/5xx retry
     let mut matched_pairs: Vec<(&InventoryPackage, String)> = Vec::new();
     let mut unique_vuln_ids: Vec<String> = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
 
-    for chunk in queryable.chunks(BATCH_CHUNK_SIZE) {
+    let chunk_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_BATCH_CHUNKS));
+    let mut chunk_set = JoinSet::new();
+
+    for (chunk_idx, chunk) in queryable.chunks(BATCH_CHUNK_SIZE).enumerate() {
         let req_body = OsvBatchRequest {
             queries: chunk
                 .iter()
@@ -116,26 +120,68 @@ pub async fn query_osv_batch(
                 })
                 .collect(),
         };
+        let client = client.clone();
+        let batch_url = batch_url.clone();
+        let sem = chunk_sem.clone();
 
-        let resp = client
-            .post(&batch_url)
-            .timeout(Duration::from_secs(20))
-            .json(&req_body)
-            .send()
-            .await
-            .map_err(|e| format!("OSV batch request failed: {e}"))?;
+        chunk_set.spawn(async move {
+            let _permit = sem.acquire_owned().await.ok();
+            let mut last_err = String::new();
+            for attempt in 0..3 {
+                let resp = match client
+                    .post(&batch_url)
+                    .timeout(Duration::from_secs(20))
+                    .json(&req_body)
+                    .send()
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        last_err = format!("OSV batch request failed: {}", e.without_url());
+                        if attempt < 2 {
+                            tokio::time::sleep(Duration::from_millis(800 * (1u64 << attempt)))
+                                .await;
+                            continue;
+                        }
+                        return Err(last_err);
+                    }
+                };
 
-        if !resp.status().is_success() {
-            return Err(format!("OSV batch API returned HTTP {}", resp.status()));
-        }
+                if resp.status().as_u16() == 429 || resp.status().is_server_error() {
+                    last_err = format!("OSV batch API returned HTTP {}", resp.status());
+                    if attempt < 2 {
+                        tokio::time::sleep(Duration::from_millis(1000 * (1u64 << attempt))).await;
+                        continue;
+                    }
+                    return Err(last_err);
+                }
 
-        let raw_batch = super::read_bounded_bytes(resp, 8 * 1024 * 1024)
-            .await
-            .map_err(|e| format!("OSV batch body rejected: {e}"))?;
-        let batch: OsvBatchResponse = serde_json::from_slice(&raw_batch)
-            .map_err(|e| format!("failed to decode OSV batch response: {e}"))?;
+                if !resp.status().is_success() {
+                    return Err(format!("OSV batch API returned HTTP {}", resp.status()));
+                }
 
-        for (pkg, res_item) in chunk.iter().zip(batch.results) {
+                let raw_batch = super::read_bounded_bytes(resp, 8 * 1024 * 1024)
+                    .await
+                    .map_err(|e| format!("OSV batch body rejected: {e}"))?;
+                let batch: OsvBatchResponse = serde_json::from_slice(&raw_batch)
+                    .map_err(|e| format!("failed to decode OSV batch response: {e}"))?;
+                return Ok((chunk_idx, batch.results));
+            }
+            Err(last_err)
+        });
+    }
+
+    let mut chunk_results: Vec<(usize, Vec<OsvBatchResultItem>)> = Vec::new();
+    while let Some(res) = chunk_set.join_next().await {
+        let pair = res.map_err(|e| format!("OSV batch task panicked: {e}"))??;
+        chunk_results.push(pair);
+    }
+    chunk_results.sort_by_key(|(idx, _)| *idx);
+
+    for (chunk_idx, results) in chunk_results {
+        let start = chunk_idx * BATCH_CHUNK_SIZE;
+        let end = (start + BATCH_CHUNK_SIZE).min(queryable.len());
+        for (pkg, res_item) in queryable[start..end].iter().zip(results) {
             for stub in res_item.vulns {
                 if !super::is_safe_advisory_id(&stub.id) {
                     continue;
@@ -267,18 +313,24 @@ pub async fn query_osv_batch(
 /// Normalize OSV severity into `CRITICAL` / `HIGH` / `MEDIUM` / `LOW` / `UNKNOWN`.
 pub fn extract_severity(detail: &OsvVulnDetail) -> String {
     if let Some(ref db) = detail.database_specific {
-        if let Some(sev) = db.get("severity").and_then(|v| v.as_str()) {
-            let normalized = normalize_severity_label(sev);
-            if normalized != "UNKNOWN" {
-                return normalized;
+        for key in ["severity", "urgency", "ubuntu_priority"] {
+            if let Some(sev) = db.get(key).and_then(|v| v.as_str()) {
+                let normalized = normalize_severity_label(sev);
+                if normalized != "UNKNOWN" {
+                    return normalized;
+                }
             }
         }
     }
 
-    // Fallback: inspect CVSS numeric score if present directly
+    // Fallback: inspect CVSS numeric score or CVSS v3.x vector string
     for entry in &detail.severity {
         if let Some(ref score) = entry.score {
-            if let Ok(num) = score.trim().parse::<f32>() {
+            let trimmed = score.trim();
+            if let Ok(num) = trimmed.parse::<f32>() {
+                return cvss_to_label(num);
+            }
+            if let Some(num) = compute_cvss_v3_base_score(trimmed) {
                 return cvss_to_label(num);
             }
         }
@@ -290,11 +342,91 @@ pub fn extract_severity(detail: &OsvVulnDetail) -> String {
 fn normalize_severity_label(label: &str) -> String {
     match label.trim().to_ascii_uppercase().as_str() {
         "CRITICAL" => "CRITICAL".to_string(),
-        "HIGH" => "HIGH".to_string(),
+        "HIGH" | "IMPORTANT" | "END-OF-LIFE" => "HIGH".to_string(),
         "MODERATE" | "MEDIUM" => "MEDIUM".to_string(),
-        "LOW" => "LOW".to_string(),
+        "LOW" | "UNIMPORTANT" | "NEGLIGIBLE" => "LOW".to_string(),
         _ => "UNKNOWN".to_string(),
     }
+}
+
+/// Compute approximate CVSS v3.0 / v3.1 base score from a vector string
+/// (e.g. `CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H` -> `9.8`).
+fn compute_cvss_v3_base_score(vector: &str) -> Option<f32> {
+    if !(vector.starts_with("CVSS:3.0/") || vector.starts_with("CVSS:3.1/")) {
+        return None;
+    }
+    let (mut av, mut ac, mut pr, mut ui, mut s, mut c, mut i, mut a) =
+        ("", "", "", "", "", "", "", "");
+    for part in vector.split('/').skip(1) {
+        if let Some((k, v)) = part.split_once(':') {
+            match k {
+                "AV" => av = v,
+                "AC" => ac = v,
+                "PR" => pr = v,
+                "UI" => ui = v,
+                "S" => s = v,
+                "C" => c = v,
+                "I" => i = v,
+                "A" => a = v,
+                _ => {}
+            }
+        }
+    }
+    let scope_changed = match s {
+        "U" => false,
+        "C" => true,
+        _ => return None,
+    };
+    let av_w = match av {
+        "N" => 0.85_f64,
+        "A" => 0.62,
+        "L" => 0.55,
+        "P" => 0.20,
+        _ => return None,
+    };
+    let ac_w = match ac {
+        "L" => 0.77_f64,
+        "H" => 0.44,
+        _ => return None,
+    };
+    let pr_w = match (pr, scope_changed) {
+        ("N", _) => 0.85_f64,
+        ("L", false) => 0.62,
+        ("L", true) => 0.68,
+        ("H", false) => 0.27,
+        ("H", true) => 0.50,
+        _ => return None,
+    };
+    let ui_w = match ui {
+        "N" => 0.85_f64,
+        "R" => 0.62,
+        _ => return None,
+    };
+    let cia = |v: &str| match v {
+        "H" => Some(0.56_f64),
+        "L" => Some(0.22),
+        "N" => Some(0.0),
+        _ => None,
+    };
+    let iss = 1.0 - (1.0 - cia(c)?) * (1.0 - cia(i)?) * (1.0 - cia(a)?);
+    if iss <= 0.0 {
+        return Some(0.0);
+    }
+    let impact = if scope_changed {
+        7.52 * (iss - 0.029) - 3.25 * (iss - 0.02).powf(15.0)
+    } else {
+        6.42 * iss
+    };
+    if impact <= 0.0 {
+        return Some(0.0);
+    }
+    let exploitability = 8.22 * av_w * ac_w * pr_w * ui_w;
+    let raw = if scope_changed {
+        (1.08 * (impact + exploitability)).min(10.0)
+    } else {
+        (impact + exploitability).min(10.0)
+    };
+    Some(((raw * 10.0).ceil() / 10.0) as f32)
 }
 
 fn cvss_to_label(score: f32) -> String {
@@ -393,5 +525,31 @@ mod tests {
         assert!(findings[0].ai_watchlist_match);
 
         server.abort();
+    }
+
+    #[test]
+    fn extracts_severity_from_debian_urgency_and_cvss_v3_vectors() {
+        let deb_detail = OsvVulnDetail {
+            id: "DEBIAN-CVE-2026-0001".to_string(),
+            aliases: vec!["CVE-2026-0001".to_string()],
+            summary: None,
+            details: None,
+            database_specific: Some(json!({ "urgency": "high" })),
+            severity: Vec::new(),
+        };
+        assert_eq!(extract_severity(&deb_detail), "HIGH");
+
+        let cvss_detail = OsvVulnDetail {
+            id: "GHSA-test".to_string(),
+            aliases: Vec::new(),
+            summary: None,
+            details: None,
+            database_specific: None,
+            severity: vec![OsvSeverityEntry {
+                kind: Some("CVSS_V3".to_string()),
+                score: Some("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H".to_string()),
+            }],
+        };
+        assert_eq!(extract_severity(&cvss_detail), "CRITICAL");
     }
 }

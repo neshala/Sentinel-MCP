@@ -58,6 +58,12 @@ else
     fi
 fi
 
+# Strictly validate release tag format before interpolating into URLs or shell commands
+if ! printf '%s' "$VERSION" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$'; then
+    echo "Error: invalid release version tag '${VERSION}'." >&2
+    exit 1
+fi
+
 ARCHIVE="sentinel-monitor-${TARGET}.tar.gz"
 BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 
@@ -73,10 +79,14 @@ curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
 
 # Verify detached Ed25519 signature over SHA256SUMS.txt against the pinned release signing key
 # when OpenSSL >= 1.1.1 (-rawin) and python3 are available (releases >= v0.6.6 ship SHA256SUMS.txt.sig).
-RELEASE_PUBKEY_DER_B64="MCowBQYDK2VwAyEAZNIDp4NtLENSokcVBiJbpLDCtJiazVJVAG/6+v4cpQc="
-if [ "${SENTINEL_ALLOW_UNVERIFIED:-0}" != "1" ] && command -v openssl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1 && openssl pkeyutl -help 2>&1 | grep -q -- -rawin; then
-    if curl -fsSL "${BASE_URL}/SHA256SUMS.txt.sig" -o "${TMP_DIR}/SHA256SUMS.txt.sig" 2>/dev/null; then
+RELEASE_PUBKEY_DER_B64="MCowBQYDK2VwAyEAZNIDp4NtLENSpkcVBiJbpLDCtJiayVJVAG/6+v4cpQc="
+if [ "${SENTINEL_ALLOW_UNVERIFIED:-0}" != "1" ]; then
+    if command -v openssl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1 && openssl pkeyutl -help 2>&1 | grep -q -- -rawin; then
         echo "Verifying Ed25519 release signature..."
+        if ! curl -fsSL "${BASE_URL}/SHA256SUMS.txt.sig" -o "${TMP_DIR}/SHA256SUMS.txt.sig"; then
+            echo "Error: failed to download SHA256SUMS.txt.sig (set SENTINEL_ALLOW_UNVERIFIED=1 to bypass)." >&2
+            exit 1
+        fi
         printf '%s\n%s\n%s\n' '-----BEGIN PUBLIC KEY-----' "$RELEASE_PUBKEY_DER_B64" '-----END PUBLIC KEY-----' > "${TMP_DIR}/release.pub.pem"
         python3 -c 'import sys; open(sys.argv[2], "wb").write(bytes.fromhex(open(sys.argv[1]).read().strip()))' \
             "${TMP_DIR}/SHA256SUMS.txt.sig" "${TMP_DIR}/SHA256SUMS.txt.sig.bin"
@@ -87,6 +97,8 @@ if [ "${SENTINEL_ALLOW_UNVERIFIED:-0}" != "1" ] && command -v openssl >/dev/null
             echo "Error: Ed25519 signature verification FAILED for SHA256SUMS.txt!" >&2
             exit 1
         fi
+    else
+        echo "Note: OpenSSL (-rawin) or python3 not available; falling back to SHA-256 verification only." >&2
     fi
 fi
 

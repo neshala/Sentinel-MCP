@@ -66,9 +66,44 @@ where
 }
 
 /// Detect the local Linux OS distribution product and version from `/etc/os-release`.
+///
+/// On Debian systems, `/etc/os-release` only lists the major release (`VERSION_ID="13"`), so we
+/// also check the sibling `debian_version` file (e.g. `/etc/debian_version` -> `13.8`) to avoid
+/// false-positive `OUTDATED` alerts against point releases on `endoflife.date`.
 pub fn detect_os_target(os_release_path: &Path) -> Option<EolTarget> {
     let content = fs::read_to_string(os_release_path).ok()?;
-    parse_os_release_target(&content)
+    let mut target = parse_os_release_target(&content)?;
+    if target.product == "debian" && !target.installed_version.contains('.') {
+        if let Some(parent) = os_release_path.parent() {
+            if let Ok(deb_ver) = fs::read_to_string(parent.join("debian_version")) {
+                if let Some(point_ver) =
+                    parse_debian_point_version(&deb_ver, &target.installed_version)
+                {
+                    target.installed_version = point_ver;
+                }
+            }
+        }
+    }
+    Some(target)
+}
+
+fn parse_debian_point_version(debian_version: &str, major: &str) -> Option<String> {
+    let trimmed = debian_version.trim();
+    if trimmed.is_empty() || !trimmed.starts_with(major) {
+        return None;
+    }
+    let rest = trimmed.strip_prefix(major)?;
+    if !rest.starts_with('.') {
+        return None;
+    }
+    if trimmed
+        .split('.')
+        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
 }
 
 pub fn parse_os_release_target(content: &str) -> Option<EolTarget> {
@@ -99,7 +134,7 @@ pub fn parse_os_release_target(content: &str) -> Option<EolTarget> {
         "centos-stream" => "centos-stream",
         "almalinux" => "almalinux",
         "rocky" => "rocky-linux",
-        "alpine" => "alpine",
+        "alpine" => "alpine-linux",
         "opensuse-leap" => "opensuse",
         _ => return None,
     };
@@ -465,5 +500,19 @@ mod tests {
         assert_eq!(compare_versions("8.5.14", "8.5.14"), Ordering::Equal);
         assert_eq!(compare_versions("12.3.4", "12.3.10"), Ordering::Less);
         assert_eq!(compare_versions("4.0.3", "4.0.2"), Ordering::Greater);
+    }
+
+    #[test]
+    fn detects_debian_point_release_and_alpine_slug() {
+        let dir = tempfile::tempdir().unwrap();
+        let os_rel = dir.path().join("os-release");
+        fs::write(&os_rel, "ID=debian\nVERSION_ID=\"13\"\n").unwrap();
+        fs::write(dir.path().join("debian_version"), "13.8\n").unwrap();
+        let deb = detect_os_target(&os_rel).unwrap();
+        assert_eq!(deb.product, "debian");
+        assert_eq!(deb.installed_version, "13.8");
+
+        let alpine = parse_os_release_target("ID=alpine\nVERSION_ID=3.23.0\n").unwrap();
+        assert_eq!(alpine.product, "alpine-linux");
     }
 }

@@ -1,7 +1,7 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use regex::Regex;
@@ -53,7 +53,10 @@ const DEFAULT_RUNTIME_PROBES: &[&str] = &[
     "clickhouse-server --version",
 ];
 
-static VERSION_TOKEN_RE: OnceLock<Regex> = OnceLock::new();
+static VERSION_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|[^0-9.])v?(\d+\.\d+(?:\.\d+)?(?:-[A-Za-z0-9.]+)?)")
+        .expect("valid version regex")
+});
 
 /// Collect local OS packages, lockfile dependencies, and configured/auto-detected runtime versions
 /// strictly without root privileges.
@@ -381,34 +384,46 @@ pub fn parse_cargo_lock(content: &str, source: &str) -> Vec<InventoryPackage> {
         .collect()
 }
 
+#[derive(Deserialize)]
+struct PackageLockFile {
+    #[serde(default)]
+    packages: Option<HashMap<String, PackageLockEntry>>,
+    #[serde(default)]
+    dependencies: Option<HashMap<String, PackageLockEntry>>,
+}
+
+#[derive(Deserialize)]
+struct PackageLockEntry {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    version: Option<String>,
+}
+
 pub fn parse_package_lock_json(content: &str, source: &str) -> Vec<InventoryPackage> {
-    let Ok(root) = serde_json::from_str::<serde_json::Value>(content) else {
+    let Ok(root) = serde_json::from_str::<PackageLockFile>(content) else {
         return Vec::new();
     };
 
     let mut out = Vec::new();
     // Lockfile v2 / v3: top-level "packages" map keyed by "node_modules/<pkg>"
-    if let Some(packages) = root.get("packages").and_then(|v| v.as_object()) {
+    if let Some(packages) = root.packages {
         for (key, entry) in packages {
             if key.is_empty() {
                 continue;
             }
-            let Some(version) = entry.get("version").and_then(|v| v.as_str()) else {
+            let Some(version) = entry.version.filter(|v| !v.is_empty()) else {
                 continue;
             };
-            let name = entry
-                .get("name")
-                .and_then(|v| v.as_str())
-                .map(ToOwned::to_owned)
-                .or_else(|| {
-                    key.rsplit_once("node_modules/")
-                        .map(|(_, pkg)| pkg.to_string())
-                });
+            let name = entry.name.filter(|n| !n.is_empty()).or_else(|| {
+                key.rsplit_once("node_modules/")
+                    .map(|(_, pkg)| pkg.to_string())
+            });
             if let Some(name) = name {
-                if !name.is_empty() && !version.is_empty() {
+                if !name.is_empty() {
                     out.push(InventoryPackage {
                         name,
-                        version: version.to_string(),
+                        version,
                         ecosystem: "npm".to_string(),
                         source: source.to_string(),
                     });
@@ -419,12 +434,12 @@ pub fn parse_package_lock_json(content: &str, source: &str) -> Vec<InventoryPack
     }
 
     // Lockfile v1 fallback: top-level "dependencies"
-    if let Some(deps) = root.get("dependencies").and_then(|v| v.as_object()) {
+    if let Some(deps) = root.dependencies {
         for (name, entry) in deps {
-            if let Some(version) = entry.get("version").and_then(|v| v.as_str()) {
+            if let Some(version) = entry.version.filter(|v| !v.is_empty()) {
                 out.push(InventoryPackage {
-                    name: name.clone(),
-                    version: version.to_string(),
+                    name,
+                    version,
                     ecosystem: "npm".to_string(),
                     source: source.to_string(),
                 });
@@ -494,13 +509,93 @@ async fn inspect_runtime_command(cmd_line: &str) -> Option<InventoryPackage> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let (name, version) = parse_runtime_output(bin_base, &stdout, &stderr)?;
+    let source = if is_distro_managed_binary(binary).await {
+        format!("distro-runtime:{cmd_line}")
+    } else {
+        format!("runtime:{cmd_line}")
+    };
 
     Some(InventoryPackage {
         name,
         version,
         ecosystem: "Runtime".to_string(),
-        source: cmd_line.to_string(),
+        source,
     })
+}
+
+fn resolve_binary_path(binary: &str) -> Option<PathBuf> {
+    let p = Path::new(binary);
+    if p.is_absolute() {
+        return p.exists().then(|| p.to_path_buf());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(binary);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Check without root privileges whether `binary` is owned by the host OS package manager
+/// (`dpkg -S`, `rpm -qf`, or `apk info --who-owns`). Used so raw upstream NVD CPE scans
+/// skip distro-managed binaries whose security fixes are backported by the distro.
+async fn is_distro_managed_binary(binary: &str) -> bool {
+    let Some(resolved) = resolve_binary_path(binary) else {
+        return false;
+    };
+    let canonical = fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
+    let paths: Vec<PathBuf> = if canonical != resolved {
+        vec![resolved, canonical]
+    } else {
+        vec![resolved]
+    };
+
+    if Path::new("/var/lib/dpkg/status").exists() {
+        for p in &paths {
+            if let Ok(Ok(out)) = timeout(
+                Duration::from_secs(2),
+                Command::new("dpkg").arg("-S").arg(p).output(),
+            )
+            .await
+            {
+                if out.status.success() {
+                    return true;
+                }
+            }
+        }
+    } else if Path::new("/lib/apk/db/installed").exists() {
+        for p in &paths {
+            if let Ok(Ok(out)) = timeout(
+                Duration::from_secs(2),
+                Command::new("apk")
+                    .args(["info", "--who-owns"])
+                    .arg(p)
+                    .output(),
+            )
+            .await
+            {
+                if out.status.success() {
+                    return true;
+                }
+            }
+        }
+    } else {
+        for p in &paths {
+            if let Ok(Ok(out)) = timeout(
+                Duration::from_secs(2),
+                Command::new("rpm").arg("-qf").arg(p).output(),
+            )
+            .await
+            {
+                if out.status.success() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Extract normalized `(runtime_name, version)` from a runtime command's stdout/stderr.
@@ -581,6 +676,16 @@ pub fn parse_runtime_output(
             }
         }
         if let Some(ver) = extract_version_token(text) {
+            // MariaDB ships a `mysql` compatibility symlink whose `--version` output contains
+            // `MariaDB` (e.g. `mysql from 12.3.4-MariaDB, ...`). Normalize it to `mariadb`
+            // rather than misidentifying it as Oracle MySQL.
+            if bin_base == "mysql" && text.to_ascii_lowercase().contains("mariadb") {
+                let clean_ver = ver
+                    .split_once('-')
+                    .map(|(v, _)| v.to_string())
+                    .unwrap_or(ver);
+                return Some(("mariadb".to_string(), clean_ver));
+            }
             let normalized_name = match bin_base {
                 "postconf" => "postfix",
                 "sqlite3" => "sqlite",
@@ -595,11 +700,8 @@ pub fn parse_runtime_output(
 }
 
 pub fn extract_version_token(output: &str) -> Option<String> {
-    let re = VERSION_TOKEN_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|[^0-9.])v?(\d+\.\d+(?:\.\d+)?(?:-[A-Za-z0-9.]+)?)")
-            .expect("valid version regex")
-    });
-    re.captures(output)
+    VERSION_TOKEN_RE
+        .captures(output)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().to_string())
 }
