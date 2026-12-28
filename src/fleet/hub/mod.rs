@@ -130,6 +130,11 @@ impl HubAuthState {
     }
 }
 
+type OfflineInventoryEntry = (
+    Vec<crate::models::InventoryPackage>,
+    Option<(String, String)>,
+);
+
 #[derive(Clone)]
 struct IngestState {
     storage: Storage,
@@ -138,6 +143,7 @@ struct IngestState {
     last_agg_ts: Arc<std::sync::atomic::AtomicI64>,
     last_node_ts: Arc<Mutex<HashMap<String, i64>>>,
     last_hub_scan: Arc<Mutex<HashMap<String, i64>>>,
+    offline_inventories: Arc<Mutex<HashMap<String, OfflineInventoryEntry>>>,
     hub_scan_client: reqwest::Client,
     alerts: Option<Arc<AlertEngine>>,
 }
@@ -523,12 +529,14 @@ pub fn build_hub_router_with_alerts(
         last_agg_ts: Arc::new(std::sync::atomic::AtomicI64::new(0)),
         last_node_ts: Arc::new(Mutex::new(HashMap::new())),
         last_hub_scan: Arc::new(Mutex::new(HashMap::new())),
+        offline_inventories: Arc::new(Mutex::new(HashMap::new())),
         hub_scan_client,
         alerts,
     };
 
     let ingest_routes = Router::new()
         .route("/api/v1/ingest", post(handle_ingest))
+        .route("/api/v1/hub-rescan", post(handle_hub_rescan))
         .with_state(ingest_state)
         .layer(DefaultBodyLimit::max(MAX_INGEST_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
@@ -789,6 +797,7 @@ async fn handle_ingest(
     let last_agg_ts = state.last_agg_ts.clone();
     let last_node_ts = state.last_node_ts.clone();
     let last_hub_scan = state.last_hub_scan.clone();
+    let offline_inventories = state.offline_inventories.clone();
     let hub_scan_client = state.hub_scan_client.clone();
     let alerts_engine = state.alerts.clone();
     let storage_for_hub_scan = state.storage.clone();
@@ -840,25 +849,41 @@ async fn handle_ingest(
         let offline_inv = std::mem::take(&mut report.offline_inventory);
         let offline_os = report.offline_os_target.take();
 
-        // If this node is offline/air-gapped but the Hub already completed a Hub-side scan for it,
-        // preserve the Hub-scanned CVE/EOL results on subsequent heartbeats.
-        if report.scan_error.is_some() {
-            if let Ok(Some(prev_stored)) = storage.get_fleet_node(&report.hostname) {
-                if prev_stored.scan_source.as_deref() == Some("hub")
-                    && prev_stored.scan_error.is_none()
-                {
-                    report.critical_cves = prev_stored.critical_cves;
-                    report.high_cves = prev_stored.high_cves;
-                    report.medium_cves = prev_stored.medium_cves;
-                    report.low_cves = prev_stored.low_cves;
-                    report.kev_cves = prev_stored.kev_cves;
-                    report.eol_issues = prev_stored.eol_issues;
-                    report.top_cves = prev_stored.top_cves;
-                    report.eol_findings = prev_stored.eol_findings;
-                    report.scan_error = None;
-                    report.scan_source = Some("hub".to_string());
-                    report.security_scan_completed = true;
+        if !offline_inv.is_empty() {
+            if let Ok(mut inv_map) = offline_inventories.lock() {
+                if inv_map.len() >= 512 && !inv_map.contains_key(&report.hostname) {
+                    if let Some(evict_key) = inv_map.keys().next().cloned() {
+                        inv_map.remove(&evict_key);
+                    }
                 }
+                inv_map.insert(
+                    report.hostname.clone(),
+                    (offline_inv.clone(), offline_os.clone()),
+                );
+            }
+        }
+
+        // If this node is offline/air-gapped (or just restarted before its local scan finished)
+        // and the Hub already completed a Hub-side scan for it, preserve the Hub-scanned CVE/EOL
+        // results so pre-scan or stale-cache heartbeats never wipe them out.
+        if let Ok(Some(prev_stored)) = storage.get_fleet_node(&report.hostname) {
+            if prev_stored.scan_source.as_deref() == Some("hub")
+                && prev_stored.scan_error.is_none()
+                && (report.scan_error.is_some()
+                    || !report.security_scan_completed
+                    || (report.eol_findings.is_empty() && !prev_stored.eol_findings.is_empty()))
+            {
+                report.critical_cves = prev_stored.critical_cves;
+                report.high_cves = prev_stored.high_cves;
+                report.medium_cves = prev_stored.medium_cves;
+                report.low_cves = prev_stored.low_cves;
+                report.kev_cves = prev_stored.kev_cves;
+                report.eol_issues = prev_stored.eol_issues;
+                report.top_cves = prev_stored.top_cves;
+                report.eol_findings = prev_stored.eol_findings;
+                report.scan_error = None;
+                report.scan_source = Some("hub".to_string());
+                report.security_scan_completed = true;
             }
         }
 
@@ -911,6 +936,13 @@ async fn handle_ingest(
                         .map(|mut map| {
                             let last = map.get(&hostname).copied().unwrap_or(0);
                             if now.saturating_sub(last) >= 6 * 3600 {
+                                if map.len() >= 512 && !map.contains_key(&hostname) {
+                                    if let Some(oldest_key) =
+                                        map.iter().min_by_key(|(_, ts)| *ts).map(|(k, _)| k.clone())
+                                    {
+                                        map.remove(&oldest_key);
+                                    }
+                                }
                                 map.insert(hostname.clone(), now);
                                 true
                             } else {
@@ -943,91 +975,178 @@ async fn handle_ingest(
 
     match result {
         Ok((status, Some((target_host, inv, os_target)))) => {
-            tokio::spawn(async move {
-                info!(hostname = %target_host, packages = inv.len(), "starting Hub-side CVE/EOL scan for offline node");
-                let scan_now = Utc::now().timestamp();
-                match crate::security::scan_remote_inventory_for_hub(
-                    &hub_scan_client,
-                    &inv,
-                    os_target.as_ref(),
-                    scan_now,
-                )
-                .await
-                {
-                    Ok((cves, eols)) => {
-                        let st = storage_for_hub_scan.clone();
-                        let host_bg = target_host.clone();
-                        let alerts_bg = alerts_for_hub_scan.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            if let Ok(Some(mut node)) = st.get_fleet_node(&host_bg) {
-                                let prev = node.clone();
-                                let mut crit = 0;
-                                let mut high = 0;
-                                let mut med = 0;
-                                let mut low = 0;
-                                let mut kev = 0;
-                                for f in &cves {
-                                    if f.in_kev {
-                                        kev += 1;
-                                    }
-                                    match f.severity.to_ascii_uppercase().as_str() {
-                                        "CRITICAL" => crit += 1,
-                                        "HIGH" => high += 1,
-                                        "MEDIUM" => med += 1,
-                                        "LOW" => low += 1,
-                                        _ => {}
-                                    }
-                                }
-                                node.critical_cves = crit;
-                                node.high_cves = high;
-                                node.medium_cves = med;
-                                node.low_cves = low;
-                                node.kev_cves = kev;
-                                node.eol_issues =
-                                    eols.iter().filter(|e| e.status.is_issue()).count();
-                                node.top_cves = cves.into_iter().take(500).collect();
-                                node.eol_findings = eols;
-                                node.scan_error = None;
-                                node.scan_source = Some("hub".to_string());
-                                node.security_scan_completed = true;
-                                node.security_unchanged = false;
-                                if let Ok((true, _)) =
-                                    st.upsert_fleet_node_with_history(&node, Some(scan_now), false)
-                                {
-                                    let events = detect_fleet_events(Some(&prev), &node, scan_now);
-                                    if !events.is_empty() {
-                                        let _ = st.insert_fleet_events(&events);
-                                        if let Some(ref engine) = alerts_bg {
-                                            let pending: Vec<PendingAlert> = events
-                                                .iter()
-                                                .map(fleet_event_to_pending_alert)
-                                                .collect();
-                                            engine.dispatch_all(pending);
-                                        }
-                                    }
-                                    info!(
-                                        hostname = %host_bg,
-                                        crit = node.critical_cves,
-                                        high = node.high_cves,
-                                        kev = node.kev_cves,
-                                        eol = node.eol_issues,
-                                        "completed Hub-side CVE/EOL scan for offline node"
-                                    );
-                                }
-                            }
-                        })
-                        .await;
-                    }
-                    Err(err) => {
-                        warn!(hostname = %target_host, error = %err, "Hub-side scan for offline node failed");
-                    }
-                }
-            });
+            spawn_hub_side_scan(
+                hub_scan_client,
+                storage_for_hub_scan,
+                alerts_for_hub_scan,
+                target_host,
+                inv,
+                os_target,
+            );
             status
         }
         Ok((status, None)) => status,
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
+}
+
+fn spawn_hub_side_scan(
+    hub_scan_client: reqwest::Client,
+    storage: Storage,
+    alerts: Option<Arc<AlertEngine>>,
+    target_host: String,
+    inv: Vec<crate::models::InventoryPackage>,
+    os_target: Option<(String, String)>,
+) {
+    tokio::spawn(async move {
+        info!(hostname = %target_host, packages = inv.len(), "starting Hub-side CVE/EOL scan for offline node");
+        let scan_now = Utc::now().timestamp();
+        match crate::security::scan_remote_inventory_for_hub(
+            &hub_scan_client,
+            &inv,
+            os_target.as_ref(),
+            scan_now,
+        )
+        .await
+        {
+            Ok((cves, eols)) => {
+                let st = storage.clone();
+                let host_bg = target_host.clone();
+                let alerts_bg = alerts.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(Some(mut node)) = st.get_fleet_node(&host_bg) {
+                        let prev = node.clone();
+                        let mut crit = 0;
+                        let mut high = 0;
+                        let mut med = 0;
+                        let mut low = 0;
+                        let mut kev = 0;
+                        for f in &cves {
+                            if f.in_kev {
+                                kev += 1;
+                            }
+                            match f.severity.to_ascii_uppercase().as_str() {
+                                "CRITICAL" => crit += 1,
+                                "HIGH" => high += 1,
+                                "MEDIUM" => med += 1,
+                                "LOW" => low += 1,
+                                _ => {}
+                            }
+                        }
+                        node.critical_cves = crit;
+                        node.high_cves = high;
+                        node.medium_cves = med;
+                        node.low_cves = low;
+                        node.kev_cves = kev;
+                        node.eol_issues = eols.iter().filter(|e| e.status.is_issue()).count();
+                        node.top_cves = cves.into_iter().take(500).collect();
+                        node.eol_findings = eols;
+                        node.scan_error = None;
+                        node.scan_source = Some("hub".to_string());
+                        node.security_scan_completed = true;
+                        node.security_unchanged = false;
+                        if let Ok((true, _)) =
+                            st.upsert_fleet_node_with_history(&node, Some(scan_now), false)
+                        {
+                            let events = detect_fleet_events(Some(&prev), &node, scan_now);
+                            if !events.is_empty() {
+                                let _ = st.insert_fleet_events(&events);
+                                if let Some(ref engine) = alerts_bg {
+                                    let pending: Vec<PendingAlert> =
+                                        events.iter().map(fleet_event_to_pending_alert).collect();
+                                    engine.dispatch_all(pending);
+                                }
+                            }
+                            info!(
+                                hostname = %host_bg,
+                                crit = node.critical_cves,
+                                high = node.high_cves,
+                                kev = node.kev_cves,
+                                eol = node.eol_issues,
+                                "completed Hub-side CVE/EOL scan for offline node"
+                            );
+                        }
+                    }
+                })
+                .await;
+            }
+            Err(err) => {
+                warn!(hostname = %target_host, error = %err, "Hub-side scan for offline node failed");
+            }
+        }
+    });
+}
+
+#[derive(Deserialize, Default)]
+struct HubRescanRequest {
+    #[serde(default)]
+    hostname: Option<String>,
+}
+
+async fn handle_hub_rescan(
+    State(state): State<IngestState>,
+    body: Bytes,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let req: HubRescanRequest = if body.is_empty() {
+        HubRescanRequest::default()
+    } else {
+        serde_json::from_slice(&body).unwrap_or_default()
+    };
+    let filter_host = req
+        .hostname
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    let jobs: Vec<(String, OfflineInventoryEntry)> = state
+        .offline_inventories
+        .lock()
+        .map(|map| {
+            map.iter()
+                .filter(|(host, _)| {
+                    if let Some(ref f) = filter_host {
+                        let h = host.to_ascii_lowercase();
+                        h == *f || h.starts_with(&format!("{f}."))
+                    } else {
+                        true
+                    }
+                })
+                .map(|(h, entry)| (h.clone(), entry.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let now = Utc::now().timestamp();
+    let mut queued_hosts = Vec::with_capacity(jobs.len());
+    for (host, (inv, os)) in jobs {
+        if let Ok(mut ts_map) = state.last_hub_scan.lock() {
+            ts_map.insert(host.clone(), now);
+        }
+        queued_hosts.push(host.clone());
+        spawn_hub_side_scan(
+            state.hub_scan_client.clone(),
+            state.storage.clone(),
+            state.alerts.clone(),
+            host,
+            inv,
+            os,
+        );
+    }
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "queued": queued_hosts.len(),
+            "hosts": queued_hosts,
+            "message": if queued_hosts.is_empty() {
+                "No offline/air-gapped nodes with cached inventory on the Hub yet."
+            } else {
+                "Triggered immediate Hub-side CVE & EOL rescan for offline nodes."
+            }
+        })),
+    )
 }
 
 async fn handle_list_alerts(State(state): State<ReadState>) -> Json<serde_json::Value> {

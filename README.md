@@ -84,7 +84,7 @@ Inspect live CPU/RAM gauges, non-root listening ports, MariaDB/PostgreSQL health
 | :--- | :---: | :---: | :---: | :---: |
 | **Zero Root / Zero `sudo`** | Yes (strict) | Partial | Often root / caps | Depends on SSH user |
 | **Memory Footprint** | **~11-18 MiB RAM** (Hub ~12 MiB) | 150-500+ MiB | 100-300+ MiB | Low |
-| **Single Static Binary (musl)** | **Yes (~13 MiB / ~6 MiB .tar.gz)** | Multi-service stack | Agent + plugins | Usually Node/Python |
+| **Single Static Binary (musl)** | **Yes (~8.6-10 MiB / ~4.1-4.5 MiB .tar.gz)** | Multi-service stack | Agent + plugins | Usually Node/Python |
 | **Critical CVE + CISA KEV + AI Watchlist Alerts** | **Built-in** | External | External | Manual |
 | **Strictly Read-Only MCP** | **Yes (9 tools, no shell)** | No | No | Arbitrary shell risk |
 | **Mandatory Secret Redaction** | **Built-in pipeline** | Manual | Manual | Rare |
@@ -163,11 +163,11 @@ Sentinel-Monitor supports both **`stdio`** (local AI clients) and **`Streamable 
 | `get_top_processes` | Top N visible processes sorted by CPU or memory usage. |
 | `get_open_ports` | Listening TCP/UDP sockets parsed from `/proc/net/*` with accessible non-root PID/process info. |
 | `query_logs` | Recent lines strictly from allowlisted `[[logs]]` files with regex/keyword filtering (always redacted). |
-| `get_cve_report` | Active CVEs and DNF security advisories cached in SQLite, filterable by severity and CISA KEV status. |
+| `get_cve_report` | Active CVEs and distro security advisories (OSV.dev, NVD 2.0, CISA KEV, DNF/YUM, APT) cached in SQLite, filterable by severity and CISA KEV status. |
 | `get_database_health` | Latest read-only MariaDB/MySQL/PostgreSQL metrics and custom read-only SQL check results. |
 | `get_outdated_software` | Cached OS and runtime EOL / patch freshness checks from `endoflife.date`. |
 | `get_recent_alerts` | Recent alert delivery history stored in SQLite. |
-| `run_security_scan` | Rate-limited on-demand non-root inventory, CVE, DNF advisory, and EOL refresh. |
+| `run_security_scan` | Rate-limited on-demand non-root inventory, CVE (OSV.dev, NVD 2.0, CISA KEV), DNF/YUM & APT advisory, and EOL refresh. |
 
 ---
 
@@ -183,7 +183,7 @@ sentinel-monitor check-config
 sentinel-monitor status
 sentinel-monitor status --json
 
-# One-shot non-root CVE, DNF advisory, and EOL scan
+# One-shot non-root CVE, DNF/APT advisory, and EOL scan
 sentinel-monitor scan
 
 # Generate a standalone HTML or JSON report

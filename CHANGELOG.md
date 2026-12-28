@@ -2,6 +2,70 @@
 
 All notable changes to Sentinel-Monitor are documented in this file.
 
+## [0.6.16] - 2026-12-28
+
+### Fixed
+- **Hub-Side Scan Persistence for Offline/Air-Gapped Nodes:** Fixed a race where restarting an offline/air-gapped node sent a pre-scan or stale-cache heartbeat that overwrote the Fleet Hub's Hub-side CVE/EOL scan results, leaving the node locked out by the 6-hour scan cooldown.
+- **README & MCP Tool Description Consistency:** Aligned `get_cve_report` and `run_security_scan` descriptions across `README.md` and `src/mcp/mod.rs` to reflect OSV.dev, NVD 2.0, CISA KEV, DNF/YUM, APT, and `endoflife.date`, and updated measured binary footprint numbers.
+
+### Added
+- **On-Demand `Rescan by Hub` (`POST /api/v1/hub-rescan`, `sentinel-fleet.sh hub-rescan`, and Web UI button):** Trigger an immediate Hub-side CVE & EOL rescan for all offline/air-gapped nodes (or a single host) bypassing the 6-hour cooldown.
+- **Native Slack & Discord Webhook Formatting:** Automatically formats Slack (`hooks.slack.com`) and Discord (`discord.com/api/webhooks`) alert payloads so pasting a Slack/Discord webhook URL works out of the box without HTTP 400 errors.
+
+### Performance & Security
+- **Bounded `last_hub_scan` & `offline_inventories` Maps:** Capped Hub-side scan tracking maps to 512 nodes with oldest-entry eviction.
+- **SQL-Level History Downsampling:** Bucketed 7-day Fleet and per-node history queries in SQLite (`GROUP BY bucket`) instead of loading 10,000+ 1-minute rows into memory before downsampling.
+- **Unchanged Heartbeat Optimization:** Skips re-querying and cloning SQLite CVE/EOL tables in `fleet_push_task` when `last_security_scan_at` has not changed.
+- **Subprocess Hardening:** Batched `dpkg -S` runtime lookups into a single subprocess call and enabled `.kill_on_drop(true)` on MySQL/PostgreSQL check subprocesses.
+
+## [0.6.15] - 2026-12-28
+
+### Added
+- **CLI Self-Update (`sentinel-monitor update` / `self-update`):** Upgrade any instance directly from the CLI (or check with `--check`) with full Ed25519 signature and SHA-256 checksum verification.
+- **Offline / Air-Gapped Node Detection & Hub-Assisted Scanning:** Nodes without external DNS/internet display a clear offline/feed-error status instead of false `C:0` counts, forward compact package inventories to the Hub, and let the Hub scan them automatically.
+- **Per-Server Rescan & `Rescan All` in Fleet Web UI:** Trigger fresh CVE/EOL scans per server or across the entire fleet with automatic post-rescan UI refresh.
+- **Full Process Names in Listening Ports:** Reads `/proc/<pid>/cmdline` argv[0] basename before falling back to `/proc/<pid>/comm` (fixing Linux's 15-character `comm` truncation).
+
+### Improved & Security
+- **~25% Smaller Static Binaries (`8.6-10.0 MiB` unpacked, `4.1-4.5 MiB` `.tar.gz`):** Switched release profile to `opt-level = "s"`, trimmed `tokio` features, and consolidated HMAC-SHA256 / SHA-256 onto `aws-lc-rs` (removing `hmac` and `sha2`).
+- **Admin Auth on Node Deletion:** Separated `DELETE /api/v1/nodes/{hostname}` from read-only `hub_bearer_token` onto admin/ingest authentication (`hub_ingest_token`).
+- **Settings Modal & UI Polish:** Enlarged Settings modal (~1.5x), inline discard-changes confirmation bar on Escape/Close, larger `24x24px` Fleet Hub Master star indicator, and cleaner focus styling.
+
+## [0.6.13] - [0.6.14] - 2026-12-28
+
+### Added
+- **5-Distro Container Smoke Tests in Release CI:** Automated release verification on `debian:12-slim`, `ubuntu:24.04`, `alpine:3.21`, `fedora:41`, and `rockylinux:9-minimal`.
+- **Interactive Fleet Setup Wizard (`sentinel-fleet.sh init`):** Step-by-step non-root setup for the central Fleet Hub and client onboarding.
+- **Listening Ports in Fleet Node Detail Reports** and fleet-prefixed report export filenames.
+
+### Fixed
+- **Embedded `webpki-roots` CA Bundle:** Compiled Mozilla root CAs into the static binary via `aws-lc-rs` so minimal Debian/Ubuntu containers without `ca-certificates` work out of the box.
+- **README `SENTINEL_SERVICE=1` Pipe Order:** Placed `SENTINEL_SERVICE=1` after the pipe before `sh`.
+
+## [0.6.10] - [0.6.12] - 2026-12-27
+
+### Added
+- **Distro-Aware Backport Filtering & Debian Point-Release EOL:** Skips raw upstream NVD CPE scans for distro-managed binaries on Debian/Ubuntu/Alpine where OSV distro feeds track backports; reads `/etc/debian_version` for exact Debian point-release EOL checks; avoids misidentifying MariaDB as Oracle MySQL.
+- **Remove Node (`DELETE /api/v1/nodes/{hostname}`):** Remove decommissioned servers and their history from the Fleet Hub UI.
+
+### Fixed
+- **Installer Ed25519 Public Key & Fail-Closed Verification:** Fixed `RELEASE_PUBKEY_DER_B64` mismatch in `scripts/install.sh` with a unit test enforcing parity with `src/updater.rs`.
+
+## [0.6.0] - [0.6.9] - 2026-12-27
+
+### Added
+- **Post-Quantum Hybrid TLS (`aws-lc-rs` / `X25519MLKEM768`):** Migrated the entire TLS stack from `ring` to `aws-lc-rs`.
+- **Ed25519 Release Signing & Opt-In Auto-Updater:** Signed `SHA256SUMS.txt.sig` in Release CI and added opt-in `auto_update = false` (default off) with pinned compile-time Ed25519 verification.
+- **Fleet Hub Webhooks, GUI Webhook Editor & Test Button:** Configure and test Fleet-wide outbound webhooks directly from the Hub Settings modal.
+- **Full Fleet Report Export Modal (HTML & JSON)** with server selection and theme matching, per-node historical telemetry charts, and `flock`-based single-instance protection.
+
+## [0.5.5] - [0.5.8] - 2026-12-27
+
+### Added
+- **Fleet Historical Line Charts** (`Avg`, `All`, or per-server CPU/RAM/Disk/CVEs/KEV over `1h`/`6h`/`24h`/`7d`).
+- **Sortable Fleet Table & In-Browser Settings/MCP Modal** (`Raw` / `GUI` toggle) with live `check-config` validation.
+- **Modernized Single-Host HTML Reports** aligned with the Fleet Dashboard design and WCAG 2.2 AA accessibility.
+
 ## [0.5.4] - 2026-12-27
 
 ### Added

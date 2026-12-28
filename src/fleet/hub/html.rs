@@ -32,6 +32,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
   const statusEl = document.getElementById('fleet-filter-status');
   const liveControls = document.getElementById('fleet-live-controls');
   const rescanAllBtn = document.getElementById('fleet-rescan-all');
+  const hubRescanBtn = document.getElementById('fleet-hub-rescan-all');
   const refreshBtn = document.getElementById('fleet-refresh-now');
   const toggleBtn = document.getElementById('fleet-autorefresh-toggle');
   const exportBtn = document.getElementById('fleet-export-btn');
@@ -1009,7 +1010,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
 
   function setControlsDisabled(disabled) {
     controlBusy = disabled;
-    const btns = document.querySelectorAll('[data-ctrl-action], .row-ctrl-btn, .ver-upgrade-btn, #fleet-rescan-all');
+    const btns = document.querySelectorAll('[data-ctrl-action], .row-ctrl-btn, .ver-upgrade-btn, #fleet-rescan-all, #fleet-hub-rescan-all');
     for (const b of btns) {
       b.disabled = disabled || b.dataset.stateDisabled === '1';
     }
@@ -1023,6 +1024,8 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       if (!window.confirm('Force upgrade ALL fleet servers (and Hub) to the latest release?')) return;
     } else if (action === 'rescan' && !host) {
       if (!window.confirm('Trigger a fresh CVE & EOL security scan on ALL fleet servers?')) return;
+    } else if (action === 'hub-rescan' && !host) {
+      if (!window.confirm('Trigger an immediate Hub-side CVE & EOL rescan for all offline/air-gapped nodes?')) return;
     } else if (action === 'stop' && host) {
       if (!window.confirm(`Stop sentinel-monitor agent on "${host}"?`)) return;
     } else if (action === 'onboard') {
@@ -1081,8 +1084,8 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
         }
         ctrlOnboardInput.value = '';
       }
-      if (action === 'rescan') {
-        for (const delay of [2000, 10000, 25000]) {
+      if (action === 'rescan' || action === 'hub-rescan') {
+        for (const delay of [2500, 10000, 25000]) {
           window.setTimeout(() => {
             void refreshNodes(false);
             void refreshAlerts();
@@ -2327,6 +2330,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       populateHostSelect();
       if (ctrlPanel) ctrlPanel.hidden = false;
       if (rescanAllBtn) rescanAllBtn.hidden = false;
+      if (hubRescanBtn) hubRescanBtn.hidden = false;
       hydrateExistingRows();
     } catch (_e) {}
   }
@@ -2334,6 +2338,11 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
   if (rescanAllBtn) {
     rescanAllBtn.addEventListener('click', () => {
       void runFleetAction('rescan', '');
+    });
+  }
+  if (hubRescanBtn) {
+    hubRescanBtn.addEventListener('click', () => {
+      void runFleetAction('hub-rescan', '');
     });
   }
 
@@ -3651,6 +3660,7 @@ dialog.settings-modal::backdrop {{ background: rgba(0, 0, 0, 0.55); }}
   <div id="fleet-live-controls" class="refresh-controls" hidden>
     <button id="fleet-export-btn" class="ctrl-btn" type="button" title="Export full HTML or JSON fleet report">Export</button>
     <button id="fleet-rescan-all" class="ctrl-btn" type="button" hidden title="Trigger a fresh CVE &amp; EOL security scan on all fleet servers">Rescan All</button>
+    <button id="fleet-hub-rescan-all" class="ctrl-btn" type="button" hidden title="Trigger an immediate Hub-side CVE &amp; EOL rescan for offline/air-gapped nodes">Rescan by Hub</button>
     <button id="fleet-refresh-now" class="ctrl-btn" type="button">Refresh</button>
     <button id="fleet-autorefresh-toggle" class="auto-btn" type="button" aria-pressed="true"><span class="auto-dot" aria-hidden="true"></span><span class="auto-label">Auto 30s</span></button>
   </div>

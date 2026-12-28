@@ -68,6 +68,43 @@ pub async fn send_telegram(
     .await
 }
 
+/// Format webhook body automatically for Slack (`hooks.slack.com`) and Discord
+/// (`discord.com/api/webhooks` / `discordapp.com/api/webhooks`) URLs, or emit the
+/// standardized Sentinel-Monitor JSON `AlertPayload` for generic/custom webhooks.
+fn serialize_webhook_body(url: &str, payload: &AlertPayload) -> Result<Vec<u8>, String> {
+    let lower = url.to_ascii_lowercase();
+    let sev = format!("{:?}", payload.severity).to_uppercase();
+    if lower.contains("hooks.slack.com/") {
+        let text = format!(
+            "*[{}]* {} (`{}`)\n{}\n_Category: {} | Event: {}_",
+            sev,
+            payload.title,
+            payload.server,
+            payload.summary,
+            payload.category.as_str(),
+            payload.event_id
+        );
+        serde_json::to_vec(&json!({ "text": text }))
+            .map_err(|e| format!("failed to serialize Slack webhook payload: {e}"))
+    } else if lower.contains("discord.com/api/webhooks/")
+        || lower.contains("discordapp.com/api/webhooks/")
+    {
+        let content = format!(
+            "**[{}]** {} (`{}`)\n{}\n*Category: {} | Event: {}*",
+            sev,
+            payload.title,
+            payload.server,
+            payload.summary,
+            payload.category.as_str(),
+            payload.event_id
+        );
+        serde_json::to_vec(&json!({ "content": content }))
+            .map_err(|e| format!("failed to serialize Discord webhook payload: {e}"))
+    } else {
+        serde_json::to_vec(payload).map_err(|e| format!("failed to serialize alert payload: {e}"))
+    }
+}
+
 /// Deliver a standardized JSON alert to a named webhook target with custom headers,
 /// optional HMAC-SHA256 signature (`X-Sentinel-Signature-256`), and exponential backoff retries.
 pub async fn send_webhook(
@@ -75,8 +112,7 @@ pub async fn send_webhook(
     cfg: &WebhookAlertConfig,
     payload: &AlertPayload,
 ) -> Result<(), String> {
-    let raw_body = serde_json::to_vec(payload)
-        .map_err(|e| format!("failed to serialize alert payload: {e}"))?;
+    let raw_body = serialize_webhook_body(&cfg.url, payload)?;
 
     let method = match cfg.method.to_ascii_uppercase().as_str() {
         "PUT" => Method::PUT,

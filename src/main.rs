@@ -715,58 +715,103 @@ async fn cmd_run(path: &Path) -> Result<()> {
             let mut ticker = tokio::time::interval(push_interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut last_security_fp: Option<u64> = None;
-            let mut sent_offline_inventory = false;
+            let mut last_loaded_scan_at: Option<i64> = None;
+            let mut cached_counts: Option<(usize, usize, usize, usize, usize, usize)> = None;
+            let mut last_offline_inv_sent_at: i64 = 0;
 
             loop {
                 tokio::select! {
                     _ = ct_push.cancelled() => break,
                     _ = ticker.tick() => {
                         let st = storage_push.clone();
+                        let prev_scan_ts = last_loaded_scan_at;
+                        let offline = scanner_push.offline_state();
+                        let need_full_security = offline.is_some() || prev_scan_ts.is_none() || cached_counts.is_none();
                         let bundle = tokio::task::spawn_blocking(move || {
                             let snap = st.latest_snapshot().ok().flatten()?;
                             let eps = st.latest_endpoint_checks().unwrap_or_default();
                             let dbs = st.latest_database_checks().unwrap_or_default();
-                            let cves = st.query_cve_findings(None, false).unwrap_or_default();
-                            let eols = st.query_eol_findings(false).unwrap_or_default();
-                            let scan_done = st.last_security_scan_at().ok().flatten().is_some()
+                            let latest_scan_ts = st.last_security_scan_at().ok().flatten();
+                            let scan_changed = latest_scan_ts != prev_scan_ts;
+                            let (cves, eols, loaded_full) = if need_full_security || scan_changed {
+                                let c = st.query_cve_findings(None, false).unwrap_or_default();
+                                let e = st.query_eol_findings(false).unwrap_or_default();
+                                (c, e, true)
+                            } else {
+                                (Vec::new(), Vec::new(), false)
+                            };
+                            let scan_done = latest_scan_ts.is_some()
                                 || !cves.is_empty()
-                                || !eols.is_empty();
-                            Some((snap, eps, dbs, cves, eols, scan_done))
+                                || !eols.is_empty()
+                                || !loaded_full;
+                            Some((snap, eps, dbs, cves, eols, scan_done, latest_scan_ts, loaded_full))
                         })
                         .await
                         .ok()
                         .flatten();
 
-                        if let Some((snap, eps, dbs, cves, eols, scan_done)) = bundle {
-                            let offline = scanner_push.offline_state();
-                            let fp = fleet::compute_security_fingerprint(&cves, &eols);
-                            let unchanged = offline.is_none() && scan_done && last_security_fp == Some(fp);
-                            let mut report = fleet::build_node_report_with_scan_state(
-                                &cfg_push, &snap, &eps, &dbs, &cves, &eols, scan_done,
-                            );
+                        if let Some((snap, eps, dbs, cves, eols, scan_done, latest_scan_ts, loaded_full)) = bundle {
+                            let now_ts = Utc::now().timestamp();
+                            let (mut report, unchanged, fp_opt) = if !loaded_full {
+                                let mut r = fleet::build_node_report_with_scan_state(
+                                    &cfg_push, &snap, &eps, &dbs, &[], &[], scan_done,
+                                );
+                                if let Some((crit, high, med, low, kev, eol_issues)) = cached_counts {
+                                    r.critical_cves = crit;
+                                    r.high_cves = high;
+                                    r.medium_cves = med;
+                                    r.low_cves = low;
+                                    r.kev_cves = kev;
+                                    r.eol_issues = eol_issues;
+                                }
+                                r.security_unchanged = true;
+                                (r, true, None)
+                            } else {
+                                let fp = fleet::compute_security_fingerprint(&cves, &eols);
+                                let unchanged = offline.is_none() && scan_done && last_security_fp == Some(fp);
+                                let mut r = fleet::build_node_report_with_scan_state(
+                                    &cfg_push, &snap, &eps, &dbs, &cves, &eols, scan_done,
+                                );
+                                if offline.is_none() && unchanged {
+                                    r.top_cves.clear();
+                                    r.eol_findings.clear();
+                                    r.security_unchanged = true;
+                                }
+                                (r, unchanged, Some(fp))
+                            };
+
                             if let Some(off) = offline {
                                 report.scan_error = Some(off.error);
-                                if !sent_offline_inventory {
+                                if now_ts.saturating_sub(last_offline_inv_sent_at) >= 1800 {
                                     report.offline_inventory = off.inventory;
                                     report.offline_os_target = off.os_target;
                                 }
                             } else {
-                                sent_offline_inventory = false;
-                                if unchanged {
-                                    report.top_cves.clear();
-                                    report.eol_findings.clear();
-                                    report.security_unchanged = true;
-                                }
+                                last_offline_inv_sent_at = 0;
                             }
+
                             if let Err(err) =
                                 fleet::push_node_report(&push_client, &cfg_push.fleet, &report).await
                             {
                                 warn!(error = %err, "failed to push fleet node report to hub");
                             } else {
                                 if report.scan_error.is_some() && !report.offline_inventory.is_empty() {
-                                    sent_offline_inventory = true;
+                                    last_offline_inv_sent_at = now_ts;
                                 } else if scan_done && report.scan_error.is_none() {
-                                    last_security_fp = Some(fp);
+                                    if let Some(fp) = fp_opt {
+                                        last_security_fp = Some(fp);
+                                    }
+                                    if loaded_full {
+                                        last_loaded_scan_at = latest_scan_ts;
+                                        cached_counts = Some((
+                                            report.critical_cves,
+                                            report.high_cves,
+                                            report.medium_cves,
+                                            report.low_cves,
+                                            report.kev_cves,
+                                            report.eol_issues,
+                                        ));
+                                    }
                                 }
                                 info!(
                                     hostname = %report.hostname,

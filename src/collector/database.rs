@@ -267,6 +267,7 @@ async fn run_mysql_query(
     let readonly_sql = format!("SET SESSION TRANSACTION READ ONLY; {sql}");
 
     let mut cmd = Command::new(bin);
+    cmd.kill_on_drop(true);
     if let Some(ref defaults_file) = cfg.defaults_file {
         cmd.arg(format!("--defaults-file={}", defaults_file.display()));
     }
@@ -399,6 +400,7 @@ async fn run_psql_query(
         }
     }
     cmd.env("PGCONNECT_TIMEOUT", cfg.timeout_secs.max(1).to_string());
+    cmd.kill_on_drop(true);
     // Enforce read-only transactions on the PostgreSQL server session.
     cmd.env("PGOPTIONS", "-c default_transaction_read_only=on");
     cmd.args(["-c", sql]);

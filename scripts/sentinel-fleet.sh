@@ -287,7 +287,7 @@ HOST_ALIASES = build_host_alias_map(FLEET_HOSTS, HUB_SSH)
 
 ALLOWED_EXACT = {"/", "/report", "/api/v1/nodes", "/api/v1/alerts", "/api/v1/history", "/api/v1/export", "/healthz"}
 ALLOWED_PREFIXES = ("/report/node/", "/api/v1/nodes/")
-ALLOWED_ACTIONS = {"all-start", "all-stop", "restart", "start", "stop", "hub-status", "onboard", "upgrade", "rescan"}
+ALLOWED_ACTIONS = {"all-start", "all-stop", "restart", "start", "stop", "hub-status", "onboard", "upgrade", "rescan", "hub-rescan"}
 HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 ALLOWED_HOST_RE = re.compile(r"^[a-z0-9.-]+(?::[0-9]{1,5})?$")
 EXTRA_HOSTS = [
@@ -726,13 +726,13 @@ class LoopbackProxy(http.server.BaseHTTPRequestHandler):
                 self._send_json(400, {"ok": False, "output": "Invalid SSH host alias for onboard."})
                 return
             cmd.append(host)
-        elif action in {"start", "stop", "restart", "upgrade", "rescan"}:
+        elif action in {"start", "stop", "restart", "upgrade", "rescan", "hub-rescan"}:
             if host:
                 if host not in FLEET_HOSTS and host != HUB_SSH:
                     self._send_json(400, {"ok": False, "output": f"Unknown fleet host '{host}'."})
                     return
                 cmd.append(host)
-            elif action not in {"restart", "upgrade", "rescan"}:
+            elif action not in {"restart", "upgrade", "rescan", "hub-rescan"}:
                 self._send_json(400, {"ok": False, "output": f"Host is required for '{action}'."})
                 return
 
@@ -820,6 +820,22 @@ with ReusableTCPServer(("127.0.0.1", PORT), LoopbackProxy) as httpd:
     except KeyboardInterrupt:
         pass
 PY
+}
+
+cmd_hub_rescan() {
+    require_hub
+    local target="${1:-}"
+    local ingest_tok
+    ingest_tok="$(read_hub_token hub_ingest_token)"
+    [ -n "$ingest_tok" ] || die "Could not read hub_ingest_token from $HUB_SSH:~/.config/sentinel-monitor/hub.toml"
+    local body="{}"
+    if [ -n "$target" ]; then
+        body="$(python3 -c 'import json,sys; print(json.dumps({"hostname": sys.argv[1]}))' "$target")"
+    fi
+    printf 'header = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\n' "$ingest_tok" \
+        | ssh "${SSH_OPTS[@]}" "$HUB_SSH" \
+            "curl -fsS -X POST -K - -d '${body}' 'http://${HUB_BIND}/api/v1/hub-rescan'"
+    echo ""
 }
 
 cmd_tunnel() {
@@ -1236,6 +1252,7 @@ case "$cmd" in
     open|report) cmd_open "$@" ;;
     tunnel) cmd_tunnel ;;
     hub-status) cmd_hub_action status ;;
+    hub-rescan) cmd_hub_rescan "${2:-}" ;;
     hub-start) cmd_hub_action start ;;
     hub-stop) cmd_hub_action stop ;;
     hub-restart) cmd_hub_action restart ;;

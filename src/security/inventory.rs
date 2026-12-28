@@ -553,16 +553,14 @@ async fn is_distro_managed_binary(binary: &str) -> bool {
     };
 
     if Path::new("/var/lib/dpkg/status").exists() {
-        for p in &paths {
-            if let Ok(Ok(out)) = timeout(
-                Duration::from_secs(2),
-                Command::new("dpkg").arg("-S").arg(p).output(),
-            )
-            .await
-            {
-                if out.status.success() {
-                    return true;
-                }
+        if let Ok(Ok(out)) = timeout(
+            Duration::from_secs(2),
+            Command::new("dpkg").arg("-S").args(&paths).output(),
+        )
+        .await
+        {
+            if out.status.success() || !out.stdout.is_empty() {
+                return true;
             }
         }
     } else if Path::new("/lib/apk/db/installed").exists() {

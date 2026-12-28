@@ -239,7 +239,7 @@ impl SentinelMcpServer {
     }
 
     #[tool(
-        description = "List active cached CVE findings affecting this server, filterable by severity (CRITICAL, HIGH, MEDIUM, LOW) and CISA KEV status."
+        description = "List active cached CVE findings and distro security advisories (OSV.dev, NVD 2.0, CISA KEV, DNF/YUM, APT) affecting this server, filterable by severity (CRITICAL, HIGH, MEDIUM, LOW) and CISA KEV status."
     )]
     async fn get_cve_report(
         &self,
@@ -318,7 +318,7 @@ impl SentinelMcpServer {
     }
 
     #[tool(
-        description = "Trigger an immediate, rate-limited non-root software inventory, CVE, DNF advisory, and EOL refresh."
+        description = "Trigger an immediate, rate-limited non-root software inventory, CVE (OSV.dev, NVD 2.0, CISA KEV), DNF/YUM & APT security advisory, and endoflife.date EOL refresh."
     )]
     async fn run_security_scan(&self) -> CallToolResult {
         match self.scanner.run_scan(true).await {
@@ -339,7 +339,7 @@ impl ServerHandler for SentinelMcpServer {
 }
 
 fn ok_json<T: serde::Serialize>(value: &T) -> CallToolResult {
-    match serde_json::to_string_pretty(value) {
+    match serde_json::to_string(value) {
         Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
         Err(err) => CallToolResult::error(vec![ContentBlock::text(format!(
             "failed to serialize response: {err}"

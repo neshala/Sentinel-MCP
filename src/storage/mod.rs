@@ -1512,27 +1512,81 @@ impl Storage {
             }
         }
 
+        let now = chrono::Utc::now().timestamp();
+        let span_secs = now.saturating_sub(since_ts).max(60);
+        let bucket_secs: i64 = if max_points_per_host > 1 {
+            (span_secs / (max_points_per_host as i64)).max(1)
+        } else {
+            1
+        };
+
         let mut grouped: BTreeMap<String, Vec<FleetNodeHistoryPoint>> =
             self.with_reader(|conn| {
                 let mut map: BTreeMap<String, Vec<FleetNodeHistoryPoint>> = BTreeMap::new();
                 if let Some(list) = hosts_filter {
-                    let placeholders: Vec<String> =
-                        (0..list.len()).map(|i| format!("?{}", i + 2)).collect();
-                    let sql = format!(
-                        "SELECT hostname, ts, cpu, ram, disk, critical_cves, kev_cves \
-                         FROM fleet_node_history \
-                         WHERE ts >= ?1 AND hostname IN ({}) \
-                         ORDER BY hostname ASC, ts ASC",
-                        placeholders.join(", ")
-                    );
+                    let placeholders: Vec<String> = if bucket_secs > 60 {
+                        (0..list.len()).map(|i| format!("?{}", i + 3)).collect()
+                    } else {
+                        (0..list.len()).map(|i| format!("?{}", i + 2)).collect()
+                    };
+                    let sql = if bucket_secs > 60 {
+                        format!(
+                            "SELECT hostname, MAX(ts), AVG(cpu), AVG(ram), AVG(disk), \
+                                    MAX(critical_cves), MAX(kev_cves) \
+                             FROM fleet_node_history \
+                             WHERE ts >= ?1 AND hostname IN ({}) \
+                             GROUP BY hostname, (ts / ?2) \
+                             ORDER BY hostname ASC, MAX(ts) ASC",
+                            placeholders.join(", ")
+                        )
+                    } else {
+                        format!(
+                            "SELECT hostname, ts, cpu, ram, disk, critical_cves, kev_cves \
+                             FROM fleet_node_history \
+                             WHERE ts >= ?1 AND hostname IN ({}) \
+                             ORDER BY hostname ASC, ts ASC",
+                            placeholders.join(", ")
+                        )
+                    };
                     let mut stmt = conn.prepare(&sql)?;
                     let mut dyn_params: Vec<&dyn rusqlite::ToSql> =
-                        Vec::with_capacity(list.len() + 1);
+                        Vec::with_capacity(list.len() + 2);
                     dyn_params.push(&since_ts);
+                    if bucket_secs > 60 {
+                        dyn_params.push(&bucket_secs);
+                    }
                     for h in list {
                         dyn_params.push(h);
                     }
                     let rows = stmt.query_map(dyn_params.as_slice(), |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            FleetNodeHistoryPoint {
+                                ts: r.get(1)?,
+                                cpu: r.get::<_, f64>(2)? as f32,
+                                ram: r.get::<_, f64>(3)? as f32,
+                                disk: r.get::<_, f64>(4)? as f32,
+                                critical_cves: r.get::<_, i64>(5)?.max(0) as usize,
+                                kev_cves: r.get::<_, i64>(6)?.max(0) as usize,
+                            },
+                        ))
+                    })?;
+                    for row in rows {
+                        let (host, pt) = row?;
+                        map.entry(host).or_default().push(pt);
+                    }
+                } else if bucket_secs > 60 {
+                    let mut stmt = conn.prepare_cached(
+                        r#"
+                        SELECT hostname, MAX(ts), AVG(cpu), AVG(ram), AVG(disk),
+                               MAX(critical_cves), MAX(kev_cves)
+                        FROM fleet_node_history
+                        WHERE ts >= ?1
+                        GROUP BY hostname, (ts / ?2)
+                        ORDER BY hostname ASC, MAX(ts) ASC
+                        "#,
+                    )?;
+                    let rows = stmt.query_map(params![since_ts, bucket_secs], |r| {
                         Ok((
                             r.get::<_, String>(0)?,
                             FleetNodeHistoryPoint {
@@ -1633,30 +1687,67 @@ impl Storage {
         since_ts: i64,
         max_points: usize,
     ) -> Result<Vec<FleetHistoryPoint>, StorageError> {
+        let now = chrono::Utc::now().timestamp();
+        let span_secs = now.saturating_sub(since_ts).max(60);
+        let bucket_secs: i64 = if max_points > 1 {
+            (span_secs / (max_points as i64)).max(1)
+        } else {
+            1
+        };
+
         let mut points = self.with_reader(|conn| {
-            let mut stmt = conn.prepare_cached(
-                r#"
-                SELECT ts, nodes_online, nodes_total, avg_cpu, avg_ram, max_disk, total_critical, total_kev
-                FROM fleet_history
-                WHERE ts >= ?1
-                ORDER BY ts ASC
-                "#,
-            )?;
-            let rows = stmt.query_map(params![since_ts], |r| {
-                Ok(FleetHistoryPoint {
-                    ts: r.get(0)?,
-                    nodes_online: r.get::<_, i64>(1)?.max(0) as usize,
-                    nodes_total: r.get::<_, i64>(2)?.max(0) as usize,
-                    avg_cpu: r.get::<_, f64>(3)? as f32,
-                    avg_ram: r.get::<_, f64>(4)? as f32,
-                    max_disk: r.get::<_, f64>(5)? as f32,
-                    total_critical: r.get::<_, i64>(6)?.max(0) as usize,
-                    total_kev: r.get::<_, i64>(7)?.max(0) as usize,
-                })
-            })?;
             let mut out = Vec::new();
-            for row in rows {
-                out.push(row?);
+            if bucket_secs > 60 {
+                let mut stmt = conn.prepare_cached(
+                    r#"
+                    SELECT MAX(ts), MAX(nodes_online), MAX(nodes_total),
+                           AVG(avg_cpu), AVG(avg_ram), MAX(max_disk),
+                           MAX(total_critical), MAX(total_kev)
+                    FROM fleet_history
+                    WHERE ts >= ?1
+                    GROUP BY (ts / ?2)
+                    ORDER BY MAX(ts) ASC
+                    "#,
+                )?;
+                let rows = stmt.query_map(params![since_ts, bucket_secs], |r| {
+                    Ok(FleetHistoryPoint {
+                        ts: r.get(0)?,
+                        nodes_online: r.get::<_, i64>(1)?.max(0) as usize,
+                        nodes_total: r.get::<_, i64>(2)?.max(0) as usize,
+                        avg_cpu: r.get::<_, f64>(3)? as f32,
+                        avg_ram: r.get::<_, f64>(4)? as f32,
+                        max_disk: r.get::<_, f64>(5)? as f32,
+                        total_critical: r.get::<_, i64>(6)?.max(0) as usize,
+                        total_kev: r.get::<_, i64>(7)?.max(0) as usize,
+                    })
+                })?;
+                for row in rows {
+                    out.push(row?);
+                }
+            } else {
+                let mut stmt = conn.prepare_cached(
+                    r#"
+                    SELECT ts, nodes_online, nodes_total, avg_cpu, avg_ram, max_disk, total_critical, total_kev
+                    FROM fleet_history
+                    WHERE ts >= ?1
+                    ORDER BY ts ASC
+                    "#,
+                )?;
+                let rows = stmt.query_map(params![since_ts], |r| {
+                    Ok(FleetHistoryPoint {
+                        ts: r.get(0)?,
+                        nodes_online: r.get::<_, i64>(1)?.max(0) as usize,
+                        nodes_total: r.get::<_, i64>(2)?.max(0) as usize,
+                        avg_cpu: r.get::<_, f64>(3)? as f32,
+                        avg_ram: r.get::<_, f64>(4)? as f32,
+                        max_disk: r.get::<_, f64>(5)? as f32,
+                        total_critical: r.get::<_, i64>(6)?.max(0) as usize,
+                        total_kev: r.get::<_, i64>(7)?.max(0) as usize,
+                    })
+                })?;
+                for row in rows {
+                    out.push(row?);
+                }
             }
             Ok(out)
         })?;
