@@ -1,5 +1,6 @@
 use std::collections::HashSet;
-use std::time::Duration;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use reqwest::Client;
 use serde::Deserialize;
@@ -7,6 +8,9 @@ use tracing::warn;
 
 pub const DEFAULT_CISA_KEV_URL: &str =
     "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json";
+
+type KevCacheEntry = (String, Instant, HashSet<String>);
+static KEV_CACHE: LazyLock<Mutex<Option<KevCacheEntry>>> = LazyLock::new(|| Mutex::new(None));
 
 #[derive(Deserialize)]
 struct KevFeed {
@@ -22,9 +26,23 @@ struct KevEntry {
 
 /// Fetch the CISA Known Exploited Vulnerabilities catalog and return the set of CVE IDs.
 ///
+/// Caches successful non-empty upstream responses in memory for the configured scan interval
+/// so Hub-side multi-node scans do not re-download the catalog for every node.
 /// Fails softly (returning an empty set with a warning) so offline hosts or transient
 /// upstream outages do not break local CVE scanning.
 pub async fn fetch_kev_set(client: &Client, url: &str) -> HashSet<String> {
+    let is_local_mock = url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost");
+    let ttl = Duration::from_secs(super::nvd::nvd_cache_ttl_secs());
+    if !is_local_mock {
+        if let Ok(guard) = KEV_CACHE.lock() {
+            if let Some((cached_url, ts, set)) = guard.as_ref() {
+                if cached_url == url && ts.elapsed() < ttl {
+                    return set.clone();
+                }
+            }
+        }
+    }
+
     let resp = match client
         .get(url)
         .timeout(Duration::from_secs(15))
@@ -42,7 +60,7 @@ pub async fn fetch_kev_set(client: &Client, url: &str) -> HashSet<String> {
         }
     };
 
-    match super::read_bounded_bytes(resp, 16 * 1024 * 1024).await {
+    let parsed = match super::read_bounded_bytes(resp, 16 * 1024 * 1024).await {
         Ok(bytes) => match std::str::from_utf8(&bytes) {
             Ok(body) => parse_kev_feed(body),
             Err(_) => {
@@ -54,7 +72,14 @@ pub async fn fetch_kev_set(client: &Client, url: &str) -> HashSet<String> {
             warn!(error = %err, "failed to read bounded CISA KEV response body");
             HashSet::new()
         }
+    };
+
+    if !is_local_mock && !parsed.is_empty() {
+        if let Ok(mut guard) = KEV_CACHE.lock() {
+            *guard = Some((url.to_string(), Instant::now(), parsed.clone()));
+        }
     }
+    parsed
 }
 
 /// Parse CISA KEV JSON text into a lookup set of uppercase CVE IDs.

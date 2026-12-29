@@ -887,7 +887,11 @@ async fn handle_ingest(
         }
 
         // Extract optional offline inventory before persisting so SQLite stays compact.
-        let offline_inv = std::mem::take(&mut report.offline_inventory);
+        const MAX_OFFLINE_INVENTORY_PACKAGES: usize = 2_000;
+        let mut offline_inv = std::mem::take(&mut report.offline_inventory);
+        if offline_inv.len() > MAX_OFFLINE_INVENTORY_PACKAGES {
+            offline_inv.truncate(MAX_OFFLINE_INVENTORY_PACKAGES);
+        }
         let offline_os = report.offline_os_target.take();
 
         if !offline_inv.is_empty() {

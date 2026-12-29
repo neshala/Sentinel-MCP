@@ -9,10 +9,15 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   check:
     name: Format, Clippy & Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -36,5 +41,23 @@ jobs:
       - name: Run unit tests
         run: cargo test --locked
 
-      - name: Lint non-root installer script
-        run: sh -n scripts/install.sh
+      - name: Lint shell scripts
+        run: |
+          sh -n scripts/install.sh
+          bash -n scripts/sentinel-fleet.sh
+
+      - name: Syntax-check inline dashboard JavaScript
+        run: |
+          python3 -c '
+          import re, subprocess, sys
+          s = open("src/fleet/hub/html.rs").read()
+          for name in ["THEME_INIT_SCRIPT", "FLEET_OVERVIEW_SCRIPT", "NODE_REPORT_SCRIPT"]:
+              m = re.search(rf"{name}: &str = r#\"(.*?)\"#;", s, re.S)
+              assert m, f"missing {name}"
+              p = f"/tmp/ci_{name}.js"
+              open(p, "w").write(m.group(1))
+              r = subprocess.run(["node", "--check", p], capture_output=True, text=True)
+              if r.returncode != 0:
+                  print(name, r.stderr, file=sys.stderr)
+                  sys.exit(1)
+          '

@@ -425,6 +425,20 @@ impl SecurityScanner {
         findings.extend(dnf_findings);
         findings.extend(apt_findings);
 
+        if !self.config.security.ignore_cves.is_empty() {
+            let ignored: std::collections::HashSet<String> = self
+                .config
+                .security
+                .ignore_cves
+                .iter()
+                .map(|s| s.trim().to_ascii_uppercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !ignored.is_empty() {
+                findings.retain(|f| !ignored.contains(&f.cve_id.trim().to_ascii_uppercase()));
+            }
+        }
+
         // Sanitize untrusted external feed fields, prioritize KEV/high-severity findings,
         // and enforce a hard cap before persisting so high-priority advisories are never truncated.
         sanitize_and_prioritize_findings(&mut findings);

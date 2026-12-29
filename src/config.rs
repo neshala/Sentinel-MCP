@@ -531,6 +531,8 @@ pub struct SecurityConfig {
     pub lockfile_scan_roots: Vec<PathBuf>,
     pub lockfile_scan_depth: usize,
     pub extra_runtime_commands: Vec<String>,
+    /// Optional list of CVE/advisory IDs to suppress (accepted risk or distro-backported).
+    pub ignore_cves: Vec<String>,
     pub watchlist_keywords: Vec<String>,
 }
 
@@ -547,6 +549,7 @@ impl Default for SecurityConfig {
             lockfile_scan_roots: Vec::new(),
             lockfile_scan_depth: 3,
             extra_runtime_commands: Vec::new(),
+            ignore_cves: Vec::new(),
             watchlist_keywords: vec![
                 "mcp".to_string(),
                 "model context protocol".to_string(),

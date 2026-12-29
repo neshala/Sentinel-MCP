@@ -1,9 +1,9 @@
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use chrono::NaiveDate;
 use reqwest::Client;
@@ -16,6 +16,10 @@ use crate::models::{EolCheckResult, EolStatus, InventoryPackage};
 
 pub const DEFAULT_ENDOFLIFE_BASE_URL: &str = "https://endoflife.date";
 const MAX_CONCURRENT_EOL_FETCHES: usize = 8;
+const EOL_CACHE_MAX_ENTRIES: usize = 128;
+
+type EolCacheMap = HashMap<(String, String), (Instant, Vec<EolCycle>)>;
+static EOL_CACHE: LazyLock<Mutex<EolCacheMap>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Target product + installed version pair to evaluate against `endoflife.date`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -219,14 +223,38 @@ pub async fn check_eol_targets(
     }
 
     let base = base_url.trim_end_matches('/').to_string();
+    let is_local_mock =
+        base.starts_with("http://127.0.0.1") || base.starts_with("http://localhost");
+    let ttl = Duration::from_secs(super::nvd::nvd_cache_ttl_secs());
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_EOL_FETCHES));
     let mut join_set = JoinSet::new();
 
     for (idx, target) in targets.iter().cloned().enumerate() {
         let client = client.clone();
+        let base_clone = base.clone();
         let url = format!("{base}/api/{}.json", target.product);
         let sem = sem.clone();
         join_set.spawn(async move {
+            let cache_key = (base_clone, target.product.clone());
+            if !is_local_mock {
+                if let Ok(guard) = EOL_CACHE.lock() {
+                    if let Some((ts, cycles)) = guard.get(&cache_key) {
+                        if ts.elapsed() < ttl {
+                            return Some((
+                                idx,
+                                evaluate_cycles(
+                                    &target.product,
+                                    &target.installed_version,
+                                    cycles,
+                                    warn_days as i64,
+                                    today,
+                                    checked_at,
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
             let _permit = sem.acquire_owned().await.ok();
             match client
                 .get(&url)
@@ -237,17 +265,35 @@ pub async fn check_eol_targets(
                 Ok(resp) if resp.status().is_success() => {
                     match super::read_bounded_bytes(resp, 2 * 1024 * 1024).await {
                         Ok(bytes) => match serde_json::from_slice::<Vec<EolCycle>>(&bytes) {
-                            Ok(cycles) => Some((
-                                idx,
-                                evaluate_cycles(
-                                    &target.product,
-                                    &target.installed_version,
-                                    &cycles,
-                                    warn_days as i64,
-                                    today,
-                                    checked_at,
-                                ),
-                            )),
+                            Ok(cycles) => {
+                                if !is_local_mock && !cycles.is_empty() {
+                                    if let Ok(mut guard) = EOL_CACHE.lock() {
+                                        if guard.len() >= EOL_CACHE_MAX_ENTRIES
+                                            && !guard.contains_key(&cache_key)
+                                        {
+                                            if let Some(oldest) = guard
+                                                .iter()
+                                                .min_by_key(|(_, (ts, _))| *ts)
+                                                .map(|(k, _)| k.clone())
+                                            {
+                                                guard.remove(&oldest);
+                                            }
+                                        }
+                                        guard.insert(cache_key, (Instant::now(), cycles.clone()));
+                                    }
+                                }
+                                Some((
+                                    idx,
+                                    evaluate_cycles(
+                                        &target.product,
+                                        &target.installed_version,
+                                        &cycles,
+                                        warn_days as i64,
+                                        today,
+                                        checked_at,
+                                    ),
+                                ))
+                            }
                             Err(err) => {
                                 warn!(product = %target.product, error = %err, "failed to decode endoflife.date response");
                                 None

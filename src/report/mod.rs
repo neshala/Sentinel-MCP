@@ -107,6 +107,116 @@ pub const SHARED_UI_JS: &str = r#"
   }
   window.__sentinelLocalizeTime = localizeTimeElements;
   localizeTimeElements();
+
+  // Lightweight styled hover/focus tooltips replacing delayed native `title` popups
+  // (WCAG 1.4.13 compliant: hoverable, dismissible via Escape, viewport-clamped).
+  const tipEl = document.createElement('div');
+  tipEl.id = 'sentinel-ui-tooltip';
+  tipEl.className = 'ui-tooltip';
+  tipEl.setAttribute('role', 'tooltip');
+  tipEl.hidden = true;
+  document.body.appendChild(tipEl);
+
+  let activeTipTarget = null;
+  let hideTipTimer = null;
+
+  function cancelTipHide() {
+    if (hideTipTimer) {
+      window.clearTimeout(hideTipTimer);
+      hideTipTimer = null;
+    }
+  }
+
+  function hideTooltip() {
+    cancelTipHide();
+    tipEl.hidden = true;
+    tipEl.classList.remove('ui-tooltip-visible');
+    activeTipTarget = null;
+  }
+
+  function scheduleTipHide() {
+    cancelTipHide();
+    hideTipTimer = window.setTimeout(hideTooltip, 110);
+  }
+
+  function positionTooltip(target) {
+    const rect = target.getBoundingClientRect();
+    const pad = 8;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    tipEl.style.left = '0px';
+    tipEl.style.top = '0px';
+    const tw = tipEl.offsetWidth;
+    const th = tipEl.offsetHeight;
+    let top = rect.top - th - 8;
+    let placedBelow = false;
+    if (top < pad) {
+      top = rect.bottom + 8;
+      placedBelow = true;
+    }
+    if (top + th > vh - pad) {
+      top = Math.max(pad, vh - th - pad);
+    }
+    let left = rect.left + (rect.width - tw) / 2;
+    if (left < pad) left = pad;
+    if (left + tw > vw - pad) left = Math.max(pad, vw - tw - pad);
+    tipEl.style.left = `${Math.round(left)}px`;
+    tipEl.style.top = `${Math.round(top)}px`;
+    tipEl.dataset.pos = placedBelow ? 'bottom' : 'top';
+  }
+
+  function showTooltip(target) {
+    if (!target) return;
+    const nativeTitle = target.getAttribute('title');
+    if (nativeTitle) {
+      target.setAttribute('data-tip', nativeTitle);
+      target.removeAttribute('title');
+    }
+    const text = (target.getAttribute('data-tip') || '').trim();
+    if (!text) return;
+    cancelTipHide();
+    activeTipTarget = target;
+    tipEl.textContent = text;
+    tipEl.hidden = false;
+    positionTooltip(target);
+    tipEl.classList.add('ui-tooltip-visible');
+  }
+
+  function findTipHost(node) {
+    if (!node || !(node instanceof Element)) return null;
+    return node.closest('[title], [data-tip]');
+  }
+
+  document.addEventListener('mouseover', (ev) => {
+    if (ev.target === tipEl || tipEl.contains(ev.target)) {
+      cancelTipHide();
+      return;
+    }
+    const host = findTipHost(ev.target);
+    if (host) showTooltip(host);
+    else if (activeTipTarget) scheduleTipHide();
+  });
+  document.addEventListener('mouseout', (ev) => {
+    const host = findTipHost(ev.target);
+    if (host && host === activeTipTarget) {
+      const next = ev.relatedTarget;
+      if (next && (next === tipEl || tipEl.contains(next) || host.contains(next))) return;
+      scheduleTipHide();
+    }
+  });
+  tipEl.addEventListener('mouseenter', cancelTipHide);
+  tipEl.addEventListener('mouseleave', scheduleTipHide);
+  document.addEventListener('focusin', (ev) => {
+    const host = findTipHost(ev.target);
+    if (host) showTooltip(host);
+  });
+  document.addEventListener('focusout', (ev) => {
+    if (activeTipTarget && ev.target === activeTipTarget) hideTooltip();
+  });
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && !tipEl.hidden) hideTooltip();
+  });
+  window.addEventListener('scroll', hideTooltip, { passive: true, capture: true });
 })();
 "#;
 
@@ -374,6 +484,26 @@ body {{
 .skip-link:focus-visible {{
   inset-block-start: 0.75rem;
 }}
+.ui-tooltip {{
+  position: fixed;
+  z-index: 120;
+  max-inline-size: min(300px, 86vw);
+  padding: 0.36rem 0.62rem;
+  border-radius: 7px;
+  background: light-dark(#0f172a, #1e293b);
+  color: #f8fafc;
+  border: 1px solid light-dark(rgba(15,23,42,0.18), rgba(148,163,184,0.28));
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.26);
+  font-size: 0.75rem;
+  font-weight: 500;
+  line-height: 1.35;
+  pointer-events: auto;
+  opacity: 0;
+  transform: translateY(3px);
+  transition: opacity 0.12s ease, transform 0.12s ease;
+}}
+.ui-tooltip.ui-tooltip-visible {{ opacity: 1; transform: translateY(0); }}
+@media (prefers-reduced-motion: reduce) {{ .ui-tooltip {{ transition: none; transform: none; }} }}
 a:focus,
 a:focus-visible,
 button:focus,

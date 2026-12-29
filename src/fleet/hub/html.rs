@@ -1067,17 +1067,8 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     lastControlTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
     setControlsDisabled(true);
-    if (ctrlOutputWrap && ctrlOutputCmd && ctrlOutputPre) {
-      ctrlOutputWrap.hidden = false;
-      const sp = document.createElement('span');
-      sp.className = 'spinner';
-      sp.setAttribute('aria-hidden', 'true');
-      const lbl = document.createElement('span');
-      lbl.textContent = host ? ` Running: sentinel-fleet.sh ${action} ${host} ...` : ` Running: sentinel-fleet.sh ${action} ...`;
-      ctrlOutputCmd.replaceChildren(sp, lbl);
-      ctrlOutputPre.textContent = 'Executing over SSH...';
-      ctrlOutputWrap.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    }
+    const labelCmd = host ? `${action} ${host}` : action;
+    const actionToast = showActionToast('info', `Running ${labelCmd}...`, 'Executing over SSH...', true);
     let succeeded = false;
     try {
       const resp = await fetch('/local/control/action', {
@@ -1090,11 +1081,12 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       });
       const data = await resp.json().catch(() => ({ ok: false, output: `HTTP ${resp.status}` }));
       succeeded = Boolean(data.ok);
-      if (ctrlOutputCmd && ctrlOutputPre) {
-        const prefix = data.ok ? 'OK' : `FAILED (exit ${data.exit_code ?? resp.status})`;
-        ctrlOutputCmd.textContent = `${prefix}: ${data.command || `sentinel-fleet.sh ${action} ${host || ''}`.trim()}`;
-        ctrlOutputPre.textContent = (data.output || '(no output)').trim();
-      }
+      const cleanOut = (data.output || '').trim();
+      const firstLine = cleanOut.split(/\r?\n/)[0] || (data.ok ? 'Completed successfully.' : 'Command failed.');
+      const titleText = data.ok
+        ? `OK: ${labelCmd}`
+        : `Failed (${data.exit_code ?? resp.status}): ${labelCmd}`;
+      updateActionToast(actionToast, data.ok ? 'ok' : 'err', titleText, firstLine, cleanOut);
       if (action === 'onboard' && data.ok && ctrlOnboardInput) {
         if (host && !controlMeta.hosts.includes(host)) {
           controlMeta.hosts.push(host);
@@ -1114,10 +1106,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
         window.setTimeout(() => { void refreshNodes(false); }, 1800);
       }
     } catch (err) {
-      if (ctrlOutputCmd && ctrlOutputPre) {
-        ctrlOutputCmd.textContent = `ERROR: sentinel-fleet.sh ${action}`;
-        ctrlOutputPre.textContent = String(err);
-      }
+      updateActionToast(actionToast, 'err', `Error: ${labelCmd}`, String(err && err.message ? err.message : err), '');
     } finally {
       setControlsDisabled(false);
     }
@@ -2795,6 +2784,75 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     return 'chip-ok';
   }
 
+  function showActionToast(variant, title, summary, spinning) {
+    if (!toastRegion) return null;
+    const toast = document.createElement('div');
+    toast.className = `toast-card toast-${variant || 'info'}`;
+    toast.setAttribute('role', 'status');
+
+    const head = document.createElement('div');
+    head.className = 'toast-head';
+    if (spinning) {
+      const sp = document.createElement('span');
+      sp.className = 'spinner';
+      sp.setAttribute('aria-hidden', 'true');
+      head.appendChild(sp);
+    }
+    const titleEl = document.createElement('strong');
+    titleEl.textContent = title || 'Fleet Action';
+    head.appendChild(titleEl);
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'toast-close';
+    closeBtn.setAttribute('aria-label', 'Close notification');
+    closeBtn.textContent = '×';
+    head.appendChild(closeBtn);
+    toast.appendChild(head);
+
+    const body = document.createElement('div');
+    body.className = 'toast-body';
+    body.textContent = summary || '';
+    toast.appendChild(body);
+
+    toastRegion.appendChild(toast);
+    while (toastRegion.children.length > 4) {
+      toastRegion.firstElementChild.remove();
+    }
+    closeBtn.addEventListener('click', () => toast.remove());
+    return toast;
+  }
+
+  function updateActionToast(toast, variant, title, summary, fullOutput) {
+    if (!toast || !document.contains(toast)) {
+      toast = showActionToast(variant, title, summary, false);
+      if (!toast) return;
+    }
+    toast.className = `toast-card toast-${variant || 'info'}`;
+    const head = toast.querySelector('.toast-head');
+    if (head) {
+      const sp = head.querySelector('.spinner');
+      if (sp) sp.remove();
+      const titleEl = head.querySelector('strong');
+      if (titleEl) titleEl.textContent = title;
+    }
+    const body = toast.querySelector('.toast-body');
+    if (body) body.textContent = summary || '';
+    const existingDetails = toast.querySelector('details');
+    if (existingDetails) existingDetails.remove();
+    if (fullOutput && fullOutput.includes('\n')) {
+      const det = document.createElement('details');
+      det.className = 'toast-details';
+      const sum = document.createElement('summary');
+      sum.textContent = 'Details';
+      const pre = document.createElement('pre');
+      pre.textContent = fullOutput;
+      det.append(sum, pre);
+      toast.appendChild(det);
+    }
+    announceAlert(`${title}. ${summary}`);
+  }
+
   function showToast(ev) {
     if (!toastRegion) return;
     const toast = document.createElement('div');
@@ -3452,14 +3510,76 @@ pub(super) const NODE_REPORT_SCRIPT: &str = r#"
   }
   void fetchNodeHistory();
 
-  // 4. On-demand Rescan button (available when served through local Fleet proxy)
+  // 4. On-demand Rescan button & Toast notifications (available when served through local Fleet proxy)
   const rescanBtn = document.getElementById('node-rescan-btn');
   const rescanBanner = document.getElementById('node-rescan-banner');
   const rescanSpinner = document.getElementById('node-rescan-spinner');
   const rescanText = document.getElementById('node-rescan-text');
+  const nodeToastRegion = document.getElementById('node-toast-region');
   const isHubScanned = (document.body.dataset.scanSource || '') === 'hub';
+  const RESCAN_STATUS_KEY = `sentinel_node_rescan_status:${nodeHost}`;
   let localMeta = null;
   let sshAlias = null;
+
+  function showNodeToast(variant, title, bodyText, spinning) {
+    if (!nodeToastRegion) return null;
+    const toast = document.createElement('div');
+    toast.className = `toast-card toast-${variant || 'info'}`;
+    toast.setAttribute('role', 'status');
+    const head = document.createElement('div');
+    head.className = 'toast-head';
+    if (spinning) {
+      const sp = document.createElement('span');
+      sp.className = 'spinner';
+      sp.setAttribute('aria-hidden', 'true');
+      head.appendChild(sp);
+    }
+    const titleEl = document.createElement('strong');
+    titleEl.textContent = title;
+    head.appendChild(titleEl);
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'toast-close';
+    closeBtn.setAttribute('aria-label', 'Close notification');
+    closeBtn.textContent = '×';
+    closeBtn.addEventListener('click', () => toast.remove());
+    head.appendChild(closeBtn);
+    toast.appendChild(head);
+    if (bodyText) {
+      const body = document.createElement('div');
+      body.className = 'toast-body';
+      body.textContent = bodyText;
+      toast.appendChild(body);
+    }
+    nodeToastRegion.appendChild(toast);
+    while (nodeToastRegion.children.length > 3) {
+      nodeToastRegion.firstElementChild.remove();
+    }
+    return toast;
+  }
+
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && nodeToastRegion) {
+      for (const t of Array.from(nodeToastRegion.querySelectorAll('.toast-card'))) t.remove();
+    }
+  });
+
+  // Restore post-reload rescan completion toast
+  try {
+    const rawSaved = window.sessionStorage.getItem(RESCAN_STATUS_KEY);
+    if (rawSaved) {
+      window.sessionStorage.removeItem(RESCAN_STATUS_KEY);
+      const saved = JSON.parse(rawSaved);
+      if (saved && (Date.now() - Number(saved.ts || 0)) < 120000) {
+        showNodeToast(
+          saved.ok ? 'ok' : 'err',
+          saved.ok ? `Rescan completed: ${nodeHost}` : `Rescan failed: ${nodeHost}`,
+          saved.message || (saved.ok ? 'Page refreshed with the latest CVE, KEV & EOL findings.' : 'See details.'),
+          false
+        );
+      }
+    }
+  } catch (_e) {}
 
   function resolveAlias(host, meta) {
     if (!meta || !host) return null;
@@ -3497,13 +3617,13 @@ pub(super) const NODE_REPORT_SCRIPT: &str = r#"
     rescanBtn.addEventListener('click', async () => {
       if (!localMeta || (!sshAlias && !isHubScanned)) return;
       rescanBtn.disabled = true;
-      if (rescanSpinner) rescanSpinner.hidden = false;
-      if (rescanBanner && rescanText) {
-        rescanText.textContent = isHubScanned
-          ? `Triggering Hub-assisted CVE, KEV & EOL scan for ${nodeHost}...`
-          : `Starting CVE, KEV & EOL rescan on ${nodeHost}...`;
-        rescanBanner.hidden = false;
-      }
+      if (rescanBanner) rescanBanner.hidden = true;
+      const liveToast = showNodeToast(
+        'info',
+        isHubScanned ? `Hub rescanning ${nodeHost}...` : `Rescanning ${nodeHost}...`,
+        'Triggering fresh CVE, KEV & EOL scan...',
+        true
+      );
       try {
         const payload = isHubScanned
           ? { action: 'hub-rescan', host: nodeHost }
@@ -3518,18 +3638,29 @@ pub(super) const NODE_REPORT_SCRIPT: &str = r#"
         });
         const data = await resp.json().catch(() => ({ ok: false, output: `HTTP ${resp.status}` }));
         if (data.ok) {
-          if (rescanText) {
-            rescanText.textContent = `Rescan started for ${nodeHost}. Fresh findings will appear in ~15-60s (reloading in 12s)...`;
+          const cleanOut = String(data.output || '').trim().split(/\r?\n/)[0] || '';
+          if (liveToast) {
+            const b = liveToast.querySelector('.toast-body');
+            if (b) b.textContent = 'Scan triggered. Refreshing page in 12s with latest findings...';
           }
+          try {
+            window.sessionStorage.setItem(RESCAN_STATUS_KEY, JSON.stringify({
+              ok: true,
+              ts: Date.now(),
+              message: cleanOut
+                ? `Latest findings loaded (${cleanOut}).`
+                : 'Page refreshed with the latest CVE, KEV & EOL findings.',
+            }));
+          } catch (_e) {}
           window.setTimeout(() => window.location.reload(), 12000);
         } else {
-          if (rescanSpinner) rescanSpinner.hidden = true;
-          if (rescanText) rescanText.textContent = `Rescan failed: ${data.output || 'unknown error'}`;
+          if (liveToast) liveToast.remove();
+          showNodeToast('err', `Rescan failed: ${nodeHost}`, data.output || 'Unknown error', false);
           rescanBtn.disabled = false;
         }
       } catch (err) {
-        if (rescanSpinner) rescanSpinner.hidden = true;
-        if (rescanText) rescanText.textContent = `Rescan error: ${err.message || err}`;
+        if (liveToast) liveToast.remove();
+        showNodeToast('err', `Rescan error: ${nodeHost}`, String(err && err.message ? err.message : err), false);
         rescanBtn.disabled = false;
       }
     });
@@ -3774,13 +3905,22 @@ dialog.settings-modal::backdrop {{ background: rgba(0, 0, 0, 0.55); }}
 .modal-actions {{ display: flex; align-items: center; gap: 0.45rem; }}
 .modal-status {{ font-size: 0.79rem; color: var(--muted); }}
 .mcp-pre {{ margin: 0; padding: 0.68rem 0.78rem; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.78rem; overflow: auto; white-space: pre-wrap; }}
-.toast-stack {{ position: fixed; inset-block-end: 0.9rem; inset-inline-end: 0.9rem; z-index: 80; display: flex; flex-direction: column; gap: 0.5rem; max-inline-size: min(360px, 92vw); pointer-events: none; }}
+.toast-stack {{ position: fixed; inset-block-end: 0.9rem; inset-inline-end: 0.9rem; z-index: 80; display: flex; flex-direction: column; gap: 0.5rem; max-inline-size: min(380px, 92vw); pointer-events: none; }}
 .toast-card {{ position: relative; inset: auto; margin: 0; pointer-events: auto; background: var(--surface); color: var(--text); border: 1px solid var(--crit-bd); border-inline-start: 4px solid #dc2626; border-radius: 9px; padding: 0.65rem 0.8rem; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.32); display: flex; flex-direction: column; gap: 0.3rem; }}
-.toast-head {{ display: flex; align-items: center; gap: 0.4rem; font-size: 0.82rem; }}
-.toast-close {{ margin-inline-start: auto; background: transparent; border: 1px solid var(--control-border); color: var(--text); border-radius: 5px; inline-size: 1.5rem; block-size: 1.5rem; cursor: pointer; font-weight: 700; line-height: 1; }}
+.toast-card.toast-ok {{ border-color: var(--ok-bd); border-inline-start-color: #16a34a; }}
+.toast-card.toast-info {{ border-color: var(--border); border-inline-start-color: var(--accent); }}
+.toast-card.toast-err {{ border-color: var(--crit-bd); border-inline-start-color: #dc2626; }}
+.toast-head {{ display: flex; align-items: center; gap: 0.45rem; font-size: 0.82rem; }}
+.toast-close {{ margin-inline-start: auto; background: transparent; border: 1px solid var(--control-border); color: var(--text); border-radius: 5px; inline-size: 1.5rem; block-size: 1.5rem; cursor: pointer; font-weight: 700; line-height: 1; flex-shrink: 0; }}
 .toast-body {{ font-size: 0.78rem; color: var(--muted); word-break: break-word; }}
+.toast-details {{ margin-top: 0.2rem; font-size: 0.74rem; color: var(--muted); }}
+.toast-details summary {{ cursor: pointer; color: var(--accent); font-weight: 600; }}
+.toast-details pre {{ margin: 0.35rem 0 0; padding: 0.45rem 0.55rem; max-block-size: 150px; overflow: auto; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--text); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.72rem; white-space: pre-wrap; }}
 .toast-link {{ font-size: 0.78rem; font-weight: 600; color: var(--accent); text-decoration: none; }}
 .toast-link:hover {{ text-decoration: underline; }}
+.ui-tooltip {{ position: fixed; z-index: 120; max-inline-size: min(300px, 86vw); padding: 0.36rem 0.62rem; border-radius: 7px; background: light-dark(#0f172a, #1e293b); color: #f8fafc; border: 1px solid light-dark(rgba(15,23,42,0.18), rgba(148,163,184,0.28)); box-shadow: 0 8px 22px rgba(0, 0, 0, 0.26); font-size: 0.75rem; font-weight: 500; line-height: 1.35; pointer-events: auto; opacity: 0; transform: translateY(3px); transition: opacity 0.12s ease, transform 0.12s ease; }}
+.ui-tooltip.ui-tooltip-visible {{ opacity: 1; transform: translateY(0); }}
+@media (prefers-reduced-motion: reduce) {{ .ui-tooltip {{ transition: none; transform: none; }} }}
 .sr-only {{ position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }}
 .skip-link {{ position: absolute; inset-block-start: -100px; inset-inline-start: 1rem; z-index: 100; padding: 0.45rem 0.8rem; border-radius: 7px; background: #0f172a; color: #ffffff; font-weight: 700; text-decoration: none; }}
 .skip-link:focus-visible {{ inset-block-start: 0.6rem; }}
@@ -4341,6 +4481,17 @@ tbody tr:hover {{ background: var(--surface-alt); }}
 .rescan-banner {{ display: flex; align-items: center; gap: 0.55rem; padding: 0.5rem 0.85rem; margin-bottom: 0.75rem; border: 1px solid var(--accent); border-radius: 8px; background: var(--surface); color: var(--text); font-size: 0.83rem; font-weight: 600; }}
 .spinner {{ inline-size: 14px; block-size: 14px; border: 2px solid var(--border); border-top-color: var(--accent); border-radius: 50%; animation: spin 0.75s linear infinite; flex-shrink: 0; }}
 @keyframes spin {{ to {{ transform: rotate(360deg); }} }}
+.toast-stack {{ position: fixed; inset-block-end: 0.9rem; inset-inline-end: 0.9rem; z-index: 80; display: flex; flex-direction: column; gap: 0.5rem; max-inline-size: min(380px, 92vw); pointer-events: none; }}
+.toast-card {{ position: relative; inset: auto; margin: 0; pointer-events: auto; background: var(--surface); color: var(--text); border: 1px solid var(--border); border-inline-start: 4px solid var(--accent); border-radius: 9px; padding: 0.65rem 0.8rem; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.32); display: flex; flex-direction: column; gap: 0.3rem; }}
+.toast-card.toast-ok {{ border-color: var(--ok-bd); border-inline-start-color: #16a34a; }}
+.toast-card.toast-info {{ border-color: var(--border); border-inline-start-color: var(--accent); }}
+.toast-card.toast-err {{ border-color: var(--crit-bd); border-inline-start-color: #dc2626; }}
+.toast-head {{ display: flex; align-items: center; gap: 0.45rem; font-size: 0.82rem; }}
+.toast-close {{ margin-inline-start: auto; background: transparent; border: 1px solid var(--control-border); color: var(--text); border-radius: 5px; inline-size: 1.5rem; block-size: 1.5rem; cursor: pointer; font-weight: 700; line-height: 1; flex-shrink: 0; }}
+.toast-body {{ font-size: 0.78rem; color: var(--muted); word-break: break-word; }}
+.ui-tooltip {{ position: fixed; z-index: 120; max-inline-size: min(300px, 86vw); padding: 0.36rem 0.62rem; border-radius: 7px; background: light-dark(#0f172a, #1e293b); color: #f8fafc; border: 1px solid light-dark(rgba(15,23,42,0.18), rgba(148,163,184,0.28)); box-shadow: 0 8px 22px rgba(0, 0, 0, 0.26); font-size: 0.75rem; font-weight: 500; line-height: 1.35; pointer-events: auto; opacity: 0; transform: translateY(3px); transition: opacity 0.12s ease, transform 0.12s ease; }}
+.ui-tooltip.ui-tooltip-visible {{ opacity: 1; transform: translateY(0); }}
+@media (prefers-reduced-motion: reduce) {{ .ui-tooltip {{ transition: none; transform: none; }} }}
 .sr-only {{ position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }}
 .skip-link {{ position: absolute; inset-block-start: -100px; inset-inline-start: 1rem; z-index: 100; padding: 0.45rem 0.8rem; border-radius: 7px; background: #0f172a; color: #ffffff; font-weight: 700; text-decoration: none; }}
 .skip-link:focus-visible {{ inset-block-start: 0.6rem; }}
@@ -4728,7 +4879,7 @@ tbody tr:hover {{ background: var(--surface-alt); }}
         html.push_str("</tbody></table></div></div></section>");
     }
 
-    html.push_str("</main></div>\n<script>");
+    html.push_str("</main></div>\n<div id=\"node-toast-region\" role=\"region\" aria-label=\"Notifications\" class=\"toast-stack\"></div>\n<script>");
     html.push_str(SHARED_UI_JS);
     html.push_str("</script>\n<script>");
     html.push_str(NODE_REPORT_SCRIPT);

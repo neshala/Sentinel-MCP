@@ -336,21 +336,32 @@ impl Storage {
             "DELETE FROM database_checks WHERE recorded_at < ?1",
             params![cutoff_unix_secs],
         )?;
-        let _ = tx.execute(
+        let alerts_deleted = tx.execute(
             "DELETE FROM alert_history WHERE recorded_at < ?1",
             params![cutoff_unix_secs],
         )?;
-        let _ = tx.execute(
+        let cooldowns_deleted = tx.execute(
+            "DELETE FROM alert_cooldowns WHERE last_sent_at < ?1",
+            params![cutoff_unix_secs],
+        )?;
+        let events_deleted = tx.execute(
             "DELETE FROM fleet_events WHERE created_at < ?1",
             params![cutoff_unix_secs],
         )?;
         let stale_seen_cutoff = cutoff_unix_secs.saturating_sub(90 * 86_400);
-        let _ = tx.execute(
+        let seen_deleted = tx.execute(
             "DELETE FROM fleet_seen_advisories WHERE first_seen_at < ?1",
             params![stale_seen_cutoff],
         )?;
         tx.commit()?;
-        if snapshots_deleted > 0 || endpoints_deleted > 0 || db_deleted > 0 {
+        if snapshots_deleted > 0
+            || endpoints_deleted > 0
+            || db_deleted > 0
+            || alerts_deleted > 0
+            || cooldowns_deleted > 0
+            || events_deleted > 0
+            || seen_deleted > 0
+        {
             let _ = conn
                 .execute_batch("PRAGMA incremental_vacuum(200); PRAGMA wal_checkpoint(TRUNCATE);");
         }

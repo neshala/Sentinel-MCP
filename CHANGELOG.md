@@ -2,6 +2,20 @@
 
 All notable changes to Sentinel-Monitor are documented in this file.
 
+## [0.6.23] - 2026-12-29
+
+### Added
+- **Toast Feedback for Fleet Actions & Post-Reload Node Rescan (`src/fleet/hub/html.rs`):** Fleet toolbar and row actions (`Hub Status`, `Rescan`, `Restart`, `Upgrade`, etc.) now display non-blocking toast notifications with live spinners, color-coded `OK`/`Failed` states, and collapsible `Details` for multi-line output instead of shifting the dashboard layout. Node Detail rescans persist status across the page reload via `sessionStorage` and display a completion toast once fresh findings load.
+- **Custom Styled Hover Tooltips (`src/report/mod.rs`, `src/fleet/hub/html.rs`):** Replaced delayed native browser `title` popups with instant, theme-aware CSS/JS tooltips (hoverable, viewport-clamped, dismissible via `Escape`) across Fleet Overview, Node Detail, and Standalone Reports.
+- **CVE Suppression List (`[security] ignore_cves`):** Added `security.ignore_cves = ["CVE-..."]` in `config.toml` to silence accepted-risk or distro-backported CVEs across CLI, TUI, Web UI, and alerts.
+- **In-Memory CISA KEV & `endoflife.date` Caches (`src/security/kev.rs`, `src/security/eol.rs`):** Cached successful upstream KEV and EOL product responses for `security.scan_interval_hours` so multi-node Hub scans do not re-download them per host.
+
+### Fixed & Security
+- **SSH Noise Filtering in Web UI Controls (`scripts/sentinel-fleet.sh`):** Strips repetitive SSH MOTD and host-key/post-quantum warning boilerplate from successful Web UI control outputs so toast summaries stay clean and readable.
+- **HMAC Secret Out of `argv` (`scripts/sentinel-fleet.sh`):** Passed `hmac_sec` to `python3` via `SENTINEL_HMAC_SECRET` environment variable instead of `sys.argv` in `cmd_hub_rescan`.
+- **Bounded Hub Offline Inventories & Alert Cooldown Pruning (`src/fleet/hub/mod.rs`, `src/storage/mod.rs`):** Capped `offline_inventory` at 2,000 packages per host on ingest, pruned expired `alert_cooldowns` rows in `prune_before()`, and included alert/event deletions in the `incremental_vacuum` + `wal_checkpoint(TRUNCATE)` trigger.
+- **CI Guardrails (`.github/workflows/ci.yml`):** Added `concurrency`, `timeout-minutes`, `bash -n scripts/sentinel-fleet.sh`, and automated `node --check` syntax verification on all inline dashboard JS scripts.
+
 ## [0.6.22] - 2026-12-29
 
 ### Fixed

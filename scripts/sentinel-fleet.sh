@@ -758,6 +758,43 @@ class LoopbackProxy(http.server.BaseHTTPRequestHandler):
                 return
 
         display_cmd = f"sentinel-fleet.sh {action} {host}".strip()
+        def _clean_ssh_noise(text, ok):
+            if not text:
+                return ""
+            noise_prefixes = (
+                "@@@@@",
+                "@    WARNING:",
+                "IT IS POSSIBLE THAT SOMEONE",
+                "Someone could be eavesdropping",
+                "It is also possible that a host key",
+                "The fingerprint for the ",
+                "Please contact your system administrator",
+                "Add correct host key in ",
+                "Offending ",
+                "Password authentication is disabled",
+                "Keyboard-interactive authentication is disabled",
+                "UpdateHostkeys is disabled",
+                "** WARNING: connection is not using a post-quantum",
+                "** This session may be vulnerable",
+                "** The server may need to be upgraded",
+                "Warning: Unauthorized access to this system",
+                "by law! By logging in, you agree",
+                "unauthorized usage is suspected.",
+                "\\S",
+                "Kernel \\r on an \\m",
+            )
+            cleaned = []
+            for raw_line in text.splitlines():
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                if stripped.startswith(noise_prefixes) or (stripped.startswith("SHA256:") and len(stripped) > 40):
+                    continue
+                cleaned.append(raw_line)
+            if cleaned:
+                return "\n".join(cleaned)
+            return "" if ok else text.strip()
+
         try:
             proc = subprocess.run(
                 cmd,
@@ -766,7 +803,8 @@ class LoopbackProxy(http.server.BaseHTTPRequestHandler):
                 timeout=180,
                 check=False,
             )
-            combined = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
+            combined_raw = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
+            combined = _clean_ssh_noise(combined_raw, proc.returncode == 0)
             if action == "onboard" and proc.returncode == 0 and host not in FLEET_HOSTS:
                 FLEET_HOSTS.append(host)
             self._send_json(
@@ -775,7 +813,7 @@ class LoopbackProxy(http.server.BaseHTTPRequestHandler):
                     "ok": proc.returncode == 0,
                     "exit_code": proc.returncode,
                     "command": display_cmd,
-                    "output": combined or "(completed with no output)",
+                    "output": combined or "(completed)",
                 },
             )
         except subprocess.TimeoutExpired:
@@ -868,7 +906,7 @@ cmd_hub_rescan() {
     local sig_hdr=""
     if [ -n "$hmac_sec" ]; then
         local sig
-        sig="$(python3 -c 'import hashlib,hmac,sys; print("sha256=" + hmac.new(sys.argv[1].encode(), sys.argv[2].encode(), hashlib.sha256).hexdigest())' "$hmac_sec" "$body")"
+        sig="$(SENTINEL_HMAC_SECRET="$hmac_sec" python3 -c 'import hashlib,hmac,os,sys; print("sha256=" + hmac.new(os.environ["SENTINEL_HMAC_SECRET"].encode(), sys.argv[1].encode(), hashlib.sha256).hexdigest())' "$body")"
         sig_hdr="header = \"X-Sentinel-Signature-256: ${sig}\""
     fi
     {
