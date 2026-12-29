@@ -183,6 +183,9 @@ pub struct CveFinding {
     pub in_kev: bool,
     pub ai_watchlist_match: bool,
     pub summary: String,
+    /// Optional upstream publication date (`YYYY-MM-DD`, from NVD 2.0 or OSV.dev).
+    #[serde(default)]
+    pub published_at: Option<String>,
     pub first_seen_at: i64,
     pub last_seen_at: i64,
 }

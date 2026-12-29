@@ -779,16 +779,17 @@ impl Storage {
                 INSERT OR IGNORE INTO cve_cache (
                     cve_id, package_name, package_version, fixed_version, ecosystem,
                     severity, severity_rank, in_kev, ai_watchlist_match, summary,
-                    first_seen_at, last_seen_at, raw_json
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, '{}')
+                    published_at, first_seen_at, last_seen_at, raw_json
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, '{}')
                 "#,
             )?;
             let mut update_stmt = tx.prepare_cached(
                 r#"
                 UPDATE cve_cache
                 SET severity = ?1, severity_rank = ?2, in_kev = ?3, ai_watchlist_match = ?4,
-                    summary = ?5, fixed_version = ?6, last_seen_at = ?7
-                WHERE cve_id = ?8 AND package_name = ?9 AND package_version = ?10 AND ecosystem = ?11
+                    summary = ?5, fixed_version = ?6, published_at = COALESCE(?7, published_at),
+                    last_seen_at = ?8
+                WHERE cve_id = ?9 AND package_name = ?10 AND package_version = ?11 AND ecosystem = ?12
                 "#,
             )?;
 
@@ -805,6 +806,7 @@ impl Storage {
                     i32::from(item.in_kev),
                     i32::from(item.ai_watchlist_match),
                     item.summary,
+                    item.published_at,
                     item.first_seen_at,
                     item.last_seen_at,
                 ])?;
@@ -819,6 +821,7 @@ impl Storage {
                         i32::from(item.ai_watchlist_match),
                         item.summary,
                         item.fixed_version,
+                        item.published_at,
                         now_secs,
                         item.cve_id,
                         item.package_name,
@@ -867,6 +870,7 @@ impl Storage {
                 in_kev: r.get::<_, i32>(5)? != 0,
                 ai_watchlist_match: r.get::<_, i32>(6)? != 0,
                 summary: r.get(7)?,
+                published_at: r.get(11)?,
                 first_seen_at: r.get(8)?,
                 last_seen_at: r.get(9)?,
             })
@@ -880,7 +884,7 @@ impl Storage {
                         r#"
                         SELECT cve_id, package_name, package_version, ecosystem,
                                severity, in_kev, ai_watchlist_match, summary,
-                               first_seen_at, last_seen_at, fixed_version
+                               first_seen_at, last_seen_at, fixed_version, published_at
                         FROM cve_cache
                         ORDER BY in_kev DESC, severity_rank ASC, last_seen_at DESC
                         "#,
@@ -894,7 +898,7 @@ impl Storage {
                         r#"
                         SELECT cve_id, package_name, package_version, ecosystem,
                                severity, in_kev, ai_watchlist_match, summary,
-                               first_seen_at, last_seen_at, fixed_version
+                               first_seen_at, last_seen_at, fixed_version, published_at
                         FROM cve_cache
                         WHERE in_kev = 1
                         ORDER BY severity_rank ASC, last_seen_at DESC
@@ -909,7 +913,7 @@ impl Storage {
                         r#"
                         SELECT cve_id, package_name, package_version, ecosystem,
                                severity, in_kev, ai_watchlist_match, summary,
-                               first_seen_at, last_seen_at, fixed_version
+                               first_seen_at, last_seen_at, fixed_version, published_at
                         FROM cve_cache
                         WHERE severity = ?1
                         ORDER BY in_kev DESC, last_seen_at DESC
@@ -924,7 +928,7 @@ impl Storage {
                         r#"
                         SELECT cve_id, package_name, package_version, ecosystem,
                                severity, in_kev, ai_watchlist_match, summary,
-                               first_seen_at, last_seen_at, fixed_version
+                               first_seen_at, last_seen_at, fixed_version, published_at
                         FROM cve_cache
                         WHERE severity = ?1 AND in_kev = 1
                         ORDER BY last_seen_at DESC
@@ -2264,6 +2268,14 @@ fn apply_schema_and_migrations(conn: &Connection) -> Result<(), StorageError> {
     if !has_fixed_version {
         conn.execute("ALTER TABLE cve_cache ADD COLUMN fixed_version TEXT", [])?;
     }
+    let has_published_at: bool = conn
+        .prepare("PRAGMA table_info(cve_cache)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .flatten()
+        .any(|col| col == "published_at");
+    if !has_published_at {
+        conn.execute("ALTER TABLE cve_cache ADD COLUMN published_at TEXT", [])?;
+    }
 
     // Create composite CVE indexes after `severity_rank` is guaranteed to exist on both fresh
     // and migrated pre-v0.5.8 databases.
@@ -2558,6 +2570,7 @@ mod tests {
                 in_kev: true,
                 ai_watchlist_match: false,
                 summary: "Critical RCE".to_string(),
+                published_at: None,
                 first_seen_at: 0,
                 last_seen_at: 0,
             },
@@ -2571,6 +2584,7 @@ mod tests {
                 in_kev: false,
                 ai_watchlist_match: true,
                 summary: "MCP issue".to_string(),
+                published_at: None,
                 first_seen_at: 0,
                 last_seen_at: 0,
             },

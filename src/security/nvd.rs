@@ -233,6 +233,8 @@ struct NvdVulnerabilityWrapper {
 #[derive(Deserialize)]
 struct NvdCveItem {
     id: String,
+    #[serde(default)]
+    published: Option<String>,
     #[serde(default, rename = "vulnStatus")]
     vuln_status: Option<String>,
     #[serde(default)]
@@ -634,6 +636,13 @@ fn parse_nvd_response(
             .iter()
             .any(|kw| haystack.contains(kw.as_str()));
 
+        let published_at = cve
+            .published
+            .as_deref()
+            .and_then(|s| s.get(..10))
+            .filter(|d| d.len() == 10 && d.as_bytes()[4] == b'-' && d.as_bytes()[7] == b'-')
+            .map(str::to_string);
+
         findings.push(CveFinding {
             cve_id,
             package_name: target.runtime_name.clone(),
@@ -644,6 +653,7 @@ fn parse_nvd_response(
             in_kev,
             ai_watchlist_match,
             summary,
+            published_at,
             first_seen_at: now_secs,
             last_seen_at: now_secs,
         });

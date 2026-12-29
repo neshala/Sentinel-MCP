@@ -94,6 +94,31 @@ pub const SHARED_UI_JS: &str = r#"
     if (ev.key === THEME_KEY) applyTheme(getStoredTheme(), false);
   });
 
+  function formatRelativeAge(dateObj) {
+    const secs = Math.max(0, Math.floor((Date.now() - dateObj.getTime()) / 1000));
+    if (secs < 60) return 'just now';
+    if (secs < 3600) return `${Math.floor(secs / 60)}m ago`;
+    if (secs < 86400) {
+      const h = Math.floor(secs / 3600);
+      const m = Math.floor((secs % 3600) / 60);
+      return m > 0 ? `${h}h ${m}m ago` : `${h}h ago`;
+    }
+    const totalDays = Math.floor(secs / 86400);
+    if (totalDays < 7) {
+      const h = Math.floor((secs % 86400) / 3600);
+      return h > 0 ? `${totalDays}d ${h}h ago` : `${totalDays}d ago`;
+    }
+    if (totalDays < 30) return `${totalDays}d ago`;
+    if (totalDays < 365) {
+      const mo = Math.floor(totalDays / 30);
+      const remD = totalDays % 30;
+      return remD > 0 ? `${mo}mo ${remD}d ago` : `${mo}mo ago`;
+    }
+    const y = Math.floor(totalDays / 365);
+    const mo = Math.floor((totalDays % 365) / 30);
+    return mo > 0 ? `${y}y ${mo}mo ago` : `${y}y ago`;
+  }
+
   function localizeTimeElements(root) {
     const scope = root || document;
     for (const el of scope.querySelectorAll('time[data-iso]')) {
@@ -101,8 +126,34 @@ pub const SHARED_UI_JS: &str = r#"
       if (!iso) continue;
       const d = new Date(iso);
       if (Number.isNaN(d.getTime())) continue;
-      el.textContent = el.dataset.format === 'time' ? d.toLocaleTimeString() : d.toLocaleString();
-      el.title = iso;
+      if (el.dataset.format === 'relative') {
+        el.textContent = formatRelativeAge(d);
+        const lines = [`Last scan: ${d.toLocaleString()} (${formatRelativeAge(d)})`];
+        if (el.dataset.feeds) {
+          try {
+            const feeds = JSON.parse(el.dataset.feeds);
+            if (Array.isArray(feeds)) {
+              for (const entry of feeds) {
+                if (Array.isArray(entry) && entry.length === 2) {
+                  const fd = new Date(Number(entry[1]) * 1000);
+                  if (!Number.isNaN(fd.getTime())) {
+                    lines.push(`• ${entry[0]}: ${formatRelativeAge(fd)} (${fd.toLocaleTimeString()})`);
+                  }
+                }
+              }
+            }
+          } catch (_e) {}
+        }
+        if (el.dataset.scanVia) {
+          lines.push(`Scanned by: ${el.dataset.scanVia}`);
+        }
+        const tip = lines.join('\n');
+        if (el.hasAttribute('data-tip')) el.setAttribute('data-tip', tip);
+        else el.title = tip;
+      } else {
+        el.textContent = el.dataset.format === 'time' ? d.toLocaleTimeString() : d.toLocaleString();
+        el.title = `${d.toLocaleString()} (${formatRelativeAge(d)})`;
+      }
     }
   }
   window.__sentinelLocalizeTime = localizeTimeElements;
@@ -172,11 +223,112 @@ pub const SHARED_UI_JS: &str = r#"
       target.setAttribute('data-tip', nativeTitle);
       target.removeAttribute('title');
     }
+    const feedsAttr = target.getAttribute('data-feeds');
+    const firstSeenAttr = target.getAttribute('data-first-seen');
     const text = (target.getAttribute('data-tip') || '').trim();
-    if (!text) return;
+    if (!feedsAttr && !firstSeenAttr && !text) return;
+
     cancelTipHide();
     activeTipTarget = target;
-    tipEl.textContent = text;
+    tipEl.replaceChildren();
+
+    if (feedsAttr) {
+      const iso = target.getAttribute('data-iso') || '';
+      const d = iso ? new Date(iso) : null;
+      const head = document.createElement('div');
+      head.className = 'tip-head';
+      const titleSpan = document.createElement('strong');
+      titleSpan.textContent = 'Last Security Scan';
+      head.appendChild(titleSpan);
+      if (d && !Number.isNaN(d.getTime())) {
+        const tsSpan = document.createElement('span');
+        tsSpan.className = 'tip-muted';
+        tsSpan.textContent = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+        head.appendChild(tsSpan);
+      }
+      tipEl.appendChild(head);
+
+      try {
+        const feeds = JSON.parse(feedsAttr);
+        if (Array.isArray(feeds) && feeds.length > 0) {
+          const list = document.createElement('div');
+          list.className = 'tip-grid';
+          for (const entry of feeds) {
+            if (!Array.isArray(entry) || entry.length !== 2) continue;
+            const fd = new Date(Number(entry[1]) * 1000);
+            if (Number.isNaN(fd.getTime())) continue;
+            const row = document.createElement('div');
+            row.className = 'tip-row';
+            const k = document.createElement('span');
+            k.className = 'tip-key';
+            k.textContent = String(entry[0]);
+            const v = document.createElement('span');
+            v.className = 'tip-val';
+            v.textContent = formatRelativeAge(fd);
+            row.append(k, v);
+            list.appendChild(row);
+          }
+          tipEl.appendChild(list);
+        }
+      } catch (_e) {}
+
+      const via = target.getAttribute('data-scan-via');
+      if (via) {
+        const foot = document.createElement('div');
+        foot.className = 'tip-foot';
+        foot.textContent = `Source: ${via}`;
+        tipEl.appendChild(foot);
+      }
+    } else if (firstSeenAttr) {
+      const pub = target.getAttribute('data-published') || '';
+      const fs = Number(firstSeenAttr);
+      const ls = Number(target.getAttribute('data-last-seen') || '0');
+      const list = document.createElement('div');
+      list.className = 'tip-grid';
+      if (pub) {
+        const pd = new Date(`${pub}T00:00:00Z`);
+        const row = document.createElement('div');
+        row.className = 'tip-row';
+        const k = document.createElement('span');
+        k.className = 'tip-key';
+        k.textContent = 'Published';
+        const v = document.createElement('span');
+        v.className = 'tip-val';
+        v.textContent = !Number.isNaN(pd.getTime()) ? `${pub} (${formatRelativeAge(pd)})` : pub;
+        row.append(k, v);
+        list.appendChild(row);
+      }
+      if (fs > 0) {
+        const fd = new Date(fs * 1000);
+        const row = document.createElement('div');
+        row.className = 'tip-row';
+        const k = document.createElement('span');
+        k.className = 'tip-key';
+        k.textContent = 'First seen';
+        const v = document.createElement('span');
+        v.className = 'tip-val';
+        v.textContent = `${formatRelativeAge(fd)} (${fd.toLocaleDateString()})`;
+        row.append(k, v);
+        list.appendChild(row);
+      }
+      if (ls > 0) {
+        const ld = new Date(ls * 1000);
+        const row = document.createElement('div');
+        row.className = 'tip-row';
+        const k = document.createElement('span');
+        k.className = 'tip-key';
+        k.textContent = 'Last checked';
+        const v = document.createElement('span');
+        v.className = 'tip-val';
+        v.textContent = formatRelativeAge(ld);
+        row.append(k, v);
+        list.appendChild(row);
+      }
+      tipEl.appendChild(list);
+    } else {
+      tipEl.textContent = text;
+    }
+
     tipEl.hidden = false;
     positionTooltip(target);
     tipEl.classList.add('ui-tooltip-visible');
@@ -184,7 +336,7 @@ pub const SHARED_UI_JS: &str = r#"
 
   function findTipHost(node) {
     if (!node || !(node instanceof Element)) return null;
-    return node.closest('[title], [data-tip]');
+    return node.closest('[title], [data-tip], [data-feeds], [data-first-seen]');
   }
 
   document.addEventListener('mouseover', (ev) => {
@@ -490,19 +642,27 @@ body {{
   max-inline-size: min(300px, 86vw);
   padding: 0.36rem 0.62rem;
   border-radius: 7px;
-  background: light-dark(#0f172a, #1e293b);
+  background: light-dark(#334155, #1e293b);
   color: #f8fafc;
-  border: 1px solid light-dark(rgba(15,23,42,0.18), rgba(148,163,184,0.28));
+  border: 1px solid light-dark(rgba(51,65,85,0.22), rgba(148,163,184,0.28));
   box-shadow: 0 8px 22px rgba(0, 0, 0, 0.26);
   font-size: 0.75rem;
   font-weight: 500;
-  line-height: 1.35;
-  pointer-events: auto;
+  line-height: 1.4;
+  white-space: pre-line;
+  pointer-events: none;
   opacity: 0;
   transform: translateY(3px);
   transition: opacity 0.12s ease, transform 0.12s ease;
 }}
 .ui-tooltip.ui-tooltip-visible {{ opacity: 1; transform: translateY(0); }}
+.tip-head {{ display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; padding-bottom: 0.3rem; margin-bottom: 0.3rem; border-bottom: 1px solid rgba(148,163,184,0.22); font-size: 0.76rem; }}
+.tip-muted {{ color: #94a3b8; font-size: 0.71rem; font-variant-numeric: tabular-nums; }}
+.tip-grid {{ display: flex; flex-direction: column; gap: 0.2rem; }}
+.tip-row {{ display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; }}
+.tip-key {{ color: #cbd5e1; }}
+.tip-val {{ color: #93c5fd; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }}
+.tip-foot {{ margin-top: 0.32rem; padding-top: 0.28rem; border-top: 1px solid rgba(148,163,184,0.22); color: #fcd34d; font-size: 0.71rem; font-weight: 600; }}
 @media (prefers-reduced-motion: reduce) {{ .ui-tooltip {{ transition: none; transform: none; }} }}
 a:focus,
 a:focus-visible,
@@ -1257,6 +1417,7 @@ mod tests {
                 in_kev: false,
                 ai_watchlist_match: false,
                 summary: "Injection test <script>alert(1)</script>".to_string(),
+                published_at: None,
                 first_seen_at: 1000,
                 last_seen_at: 1000,
             }],

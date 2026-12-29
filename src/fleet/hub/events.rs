@@ -446,6 +446,7 @@ mod tests {
                     in_kev: true,
                     ai_watchlist_match: false,
                     summary: "Existing KEV".to_string(),
+                    published_at: None,
                     first_seen_at: 900,
                     last_seen_at: 900,
                 },
@@ -459,6 +460,7 @@ mod tests {
                     in_kev: false,
                     ai_watchlist_match: false,
                     summary: "Existing HIGH".to_string(),
+                    published_at: None,
                     first_seen_at: 900,
                     last_seen_at: 900,
                 },
@@ -500,6 +502,7 @@ mod tests {
             in_kev: true,
             ai_watchlist_match: false,
             summary: "New KEV should not double-count as regular CRITICAL".to_string(),
+            published_at: None,
             first_seen_at: 2_000,
             last_seen_at: 2_000,
         });
@@ -513,6 +516,7 @@ mod tests {
             in_kev: false,
             ai_watchlist_match: false,
             summary: "New non-KEV Critical".to_string(),
+            published_at: None,
             first_seen_at: 2_000,
             last_seen_at: 2_000,
         });
@@ -526,6 +530,7 @@ mod tests {
             in_kev: false,
             ai_watchlist_match: false,
             summary: "New High".to_string(),
+            published_at: None,
             first_seen_at: 2_000,
             last_seen_at: 2_000,
         });
@@ -590,6 +595,7 @@ mod tests {
             in_kev: true,
             ai_watchlist_match: false,
             summary: "Pre-existing KEV".to_string(),
+            published_at: None,
             first_seen_at: 2_000,
             last_seen_at: 2_000,
         });

@@ -2,6 +2,18 @@
 
 All notable changes to Sentinel-Monitor are documented in this file.
 
+## [0.6.25] - 2026-12-29
+
+### Added
+- **Real Completion Polling for Node Detail Rescan (`src/fleet/hub/html.rs`):** Replaced the fixed 12s reload timer with live polling of `/api/v1/nodes/{hostname}` every 4s (up to 150s) until a fresher scan timestamp arrives, showing elapsed time while scanning and an accurate success/error toast only when the scan actually finishes.
+- **Node Header `Last scan` with Per-Feed Breakdown Tooltip (`src/fleet/hub/html.rs`, `src/report/mod.rs`):** Displays `Last scan: <age>` in each Node Detail header; hovering reveals a structured two-column tooltip showing exact relative ages for each scanned upstream feed (`NVD 2.0`, `OSV.dev`, `Distro (DNF/APT)`, `CISA KEV`, `endoflife.date`) and `Source: Fleet Hub` when Hub-scanned.
+- **CVE Publication Date (`published_at`) & Hover Tooltip (`src/models.rs`, `src/security/nvd.rs`, `src/security/osv.rs`, `src/storage/`):** Extracts upstream publication dates (`YYYY-MM-DD`) directly from NVD 2.0 and OSV.dev responses, persists `published_at` in SQLite `cve_cache` (with automatic migration), and displays `Published` (with years/months age, e.g. `1y 3mo ago`), `First seen`, and `Last checked` on CVE link hover.
+- **Minimalist KPI Card Icons & Hover Descriptions (`src/fleet/hub/html.rs`):** Added subtle themed stroke icons (neutral/white for Nodes, soft red for Critical CVEs, purple for CISA KEV, amber for EOL / Outdated) and explanatory hover tooltips on all 4 Fleet Overview KPI cards.
+
+### Fixed
+- **Non-Blocking Tooltips & Readable Timestamps (`src/report/mod.rs`, `src/fleet/hub/html.rs`):** Set `pointer-events: none` on `.ui-tooltip` so tooltips never block hovering adjacent elements, softened light-mode tooltip colors, and formatted `Updated` header tooltips as readable local date/time instead of raw ISO strings.
+- **Prevent Version Flicker After Per-Row Upgrade (`src/fleet/hub/html.rs`):** Added a 90s grace window (`recentlyUpgraded`) and follow-up refreshes at `2.5s` and `10s` so upgraded server rows do not briefly flash back to the previous version before the restarted agent pushes its first heartbeat.
+
 ## [0.6.24] - 2026-12-29
 
 ### Added

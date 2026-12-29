@@ -1930,6 +1930,7 @@ mod tests {
                 in_kev: true,
                 ai_watchlist_match: false,
                 summary: "Apache mod_rewrite issue".to_string(),
+                published_at: None,
                 first_seen_at: 1000,
                 last_seen_at: 1000,
             }],
@@ -2063,6 +2064,7 @@ mod tests {
             in_kev: true,
             ai_watchlist_match: false,
             summary: "New KEV vulnerability".to_string(),
+            published_at: None,
             first_seen_at: 2000,
             last_seen_at: 2000,
         });
@@ -2076,6 +2078,7 @@ mod tests {
             in_kev: false,
             ai_watchlist_match: false,
             summary: "New Critical vulnerability".to_string(),
+            published_at: None,
             first_seen_at: 2000,
             last_seen_at: 2000,
         });

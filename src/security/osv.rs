@@ -55,6 +55,8 @@ struct OsvVulnStub {
 pub struct OsvVulnDetail {
     pub id: String,
     #[serde(default)]
+    pub published: Option<String>,
+    #[serde(default)]
     pub aliases: Vec<String>,
     #[serde(default)]
     pub summary: Option<String>,
@@ -322,6 +324,11 @@ pub async fn query_osv_batch(
             .any(|kw| haystack.contains(kw.as_str()));
 
         let fixed_version = detail.and_then(|d| extract_fixed_version(d, &pkg.name));
+        let published_at = detail
+            .and_then(|d| d.published.as_deref())
+            .and_then(|s| s.get(..10))
+            .filter(|d| d.len() == 10 && d.as_bytes()[4] == b'-' && d.as_bytes()[7] == b'-')
+            .map(str::to_string);
 
         findings.push(CveFinding {
             cve_id,
@@ -333,6 +340,7 @@ pub async fn query_osv_batch(
             in_kev,
             ai_watchlist_match,
             summary,
+            published_at,
             first_seen_at: now_secs,
             last_seen_at: now_secs,
         });
@@ -591,6 +599,7 @@ mod tests {
     fn extracts_severity_from_debian_urgency_and_cvss_v3_vectors() {
         let deb_detail = OsvVulnDetail {
             id: "DEBIAN-CVE-2026-0001".to_string(),
+            published: None,
             aliases: vec!["CVE-2026-0001".to_string()],
             summary: None,
             details: None,
@@ -602,6 +611,7 @@ mod tests {
 
         let cvss_detail = OsvVulnDetail {
             id: "GHSA-test".to_string(),
+            published: None,
             aliases: Vec::new(),
             summary: None,
             details: None,

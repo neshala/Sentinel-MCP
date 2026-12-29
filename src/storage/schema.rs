@@ -86,6 +86,7 @@ CREATE TABLE IF NOT EXISTS cve_cache (
     in_kev INTEGER NOT NULL DEFAULT 0,
     ai_watchlist_match INTEGER NOT NULL DEFAULT 0,
     summary TEXT NOT NULL,
+    published_at TEXT,
     first_seen_at INTEGER NOT NULL,
     last_seen_at INTEGER NOT NULL,
     raw_json TEXT NOT NULL,

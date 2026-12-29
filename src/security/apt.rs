@@ -113,6 +113,7 @@ pub fn parse_apt_simulated_upgrade(
             in_kev: false,
             ai_watchlist_match,
             summary,
+            published_at: None,
             first_seen_at: now_secs,
             last_seen_at: now_secs,
         });

@@ -167,6 +167,7 @@ pub fn parse_dnf_advisory_output(
             in_kev,
             ai_watchlist_match,
             summary,
+            published_at: None,
             first_seen_at: now_secs,
             last_seen_at: now_secs,
         });

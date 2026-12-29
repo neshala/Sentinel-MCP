@@ -1102,6 +1102,10 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
             void fetchHistory();
           }, delay);
         }
+      } else if (action === 'upgrade') {
+        for (const delay of [2500, 10000]) {
+          window.setTimeout(() => { void refreshNodes(false); }, delay);
+        }
       } else if (action !== 'all-stop' && action !== 'hub-status') {
         window.setTimeout(() => { void refreshNodes(false); }, 1800);
       }
@@ -2448,25 +2452,37 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     return td;
   }
 
+  const recentlyUpgraded = new Map();
+
   function buildVersionCell(host, ver) {
     const tdVer = document.createElement('td');
     tdVer.className = 'muted-cell ver-cell';
     const wrap = document.createElement('span');
     wrap.className = 'ver-wrap';
+    const hostKey = String(host || '').toLowerCase();
+    const pendingUp = recentlyUpgraded.get(hostKey);
+    let displayVer = ver || '-';
+    if (pendingUp) {
+      if (!isOlderVersion(ver, pendingUp.version) || Date.now() > pendingUp.until) {
+        recentlyUpgraded.delete(hostKey);
+      } else {
+        displayVer = pendingUp.version;
+      }
+    }
     const codeVer = document.createElement('code');
-    codeVer.textContent = ver || '-';
+    codeVer.textContent = displayVer;
     wrap.appendChild(codeVer);
     const alias = controlMeta ? matchSshAlias(host) : null;
-    if (alias && HUB_VERSION && isOlderVersion(ver, HUB_VERSION)) {
+    if (alias && HUB_VERSION && isOlderVersion(displayVer, HUB_VERSION)) {
       const upBtn = document.createElement('button');
       upBtn.type = 'button';
       upBtn.className = 'ver-upgrade-btn';
-      upBtn.title = `Update ${host} from ${ver} to ${HUB_VERSION}`;
+      upBtn.title = `Update ${host} from ${displayVer} to ${HUB_VERSION}`;
       upBtn.setAttribute('aria-label', `Update ${host} to ${HUB_VERSION}`);
       upBtn.disabled = controlBusy;
       upBtn.appendChild(makeUpgradeIcon(12));
       upBtn.addEventListener('click', async () => {
-        if (!window.confirm(`Upgrade ${host} from v${ver} to v${HUB_VERSION}?`)) return;
+        if (!window.confirm(`Upgrade ${host} from v${displayVer} to v${HUB_VERSION}?`)) return;
         upBtn.disabled = true;
         const sp = document.createElement('span');
         sp.className = 'spinner';
@@ -2474,6 +2490,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
         upBtn.replaceChildren(sp);
         const ok = await runFleetAction('upgrade', alias);
         if (ok) {
+          recentlyUpgraded.set(hostKey, { version: HUB_VERSION, until: Date.now() + 90000 });
           codeVer.textContent = HUB_VERSION;
           upBtn.remove();
         } else {
@@ -3608,6 +3625,30 @@ pub(super) const NODE_REPORT_SCRIPT: &str = r#"
     } catch (_e) {}
   }
 
+  function latestScanTimestamp(node) {
+    if (!node) return 0;
+    let maxTs = 0;
+    if (Array.isArray(node.top_cves)) {
+      for (const c of node.top_cves) {
+        const t = Number((c && c.last_seen_at) || 0);
+        if (t > maxTs) maxTs = t;
+      }
+    }
+    if (Array.isArray(node.eol_findings)) {
+      for (const e of node.eol_findings) {
+        const t = Number((e && e.checked_at) || 0);
+        if (t > maxTs) maxTs = t;
+      }
+    }
+    return maxTs;
+  }
+
+  async function fetchNodeSnapshot() {
+    const resp = await fetch(`/api/v1/nodes/${encodeURIComponent(nodeHost)}`, { cache: 'no-store' });
+    if (!resp.ok) return null;
+    return resp.json().catch(() => null);
+  }
+
   if (rescanBtn) {
     rescanBtn.addEventListener('click', async () => {
       if (!localMeta || (!sshAlias && !isHubScanned)) return;
@@ -3620,6 +3661,11 @@ pub(super) const NODE_REPORT_SCRIPT: &str = r#"
         true
       );
       try {
+        const beforeNode = await fetchNodeSnapshot().catch(() => null);
+        const baselineScanTs = latestScanTimestamp(beforeNode);
+        const baselineReportedAt = Number((beforeNode && beforeNode.reported_at) || 0);
+        const hadAnySecurity = baselineScanTs > 0;
+
         const payload = isHubScanned
           ? { action: 'hub-rescan', host: nodeHost }
           : { action: 'rescan', host: sshAlias };
@@ -3632,27 +3678,59 @@ pub(super) const NODE_REPORT_SCRIPT: &str = r#"
           body: JSON.stringify(payload),
         });
         const data = await resp.json().catch(() => ({ ok: false, output: `HTTP ${resp.status}` }));
-        if (data.ok) {
-          const cleanOut = String(data.output || '').trim().split(/\r?\n/)[0] || '';
-          if (liveToast) {
-            const b = liveToast.querySelector('.toast-body');
-            if (b) b.textContent = 'Scan triggered. Refreshing page in 12s with latest findings...';
-          }
-          try {
-            window.sessionStorage.setItem(RESCAN_STATUS_KEY, JSON.stringify({
-              ok: true,
-              ts: Date.now(),
-              message: cleanOut
-                ? `Latest findings loaded (${cleanOut}).`
-                : 'Page refreshed with the latest CVE, KEV & EOL findings.',
-            }));
-          } catch (_e) {}
-          window.setTimeout(() => window.location.reload(), 12000);
-        } else {
+        if (!data.ok) {
           if (liveToast) liveToast.remove();
           showNodeToast('err', `Rescan failed: ${nodeHost}`, data.output || 'Unknown error', false);
           rescanBtn.disabled = false;
+          return;
         }
+
+        const startedMs = Date.now();
+        const maxWaitMs = 150000;
+        const pollIntervalMs = 4000;
+        const pollForCompletion = async () => {
+          const elapsedSec = Math.max(1, Math.round((Date.now() - startedMs) / 1000));
+          if (liveToast && document.contains(liveToast)) {
+            const b = liveToast.querySelector('.toast-body');
+            if (b) b.textContent = `Scanning in background (${elapsedSec}s)... waiting for fresh scan results...`;
+          }
+          const curNode = await fetchNodeSnapshot().catch(() => null);
+          if (curNode) {
+            const curScanTs = latestScanTimestamp(curNode);
+            const curReportedAt = Number(curNode.reported_at || 0);
+            const scanFinished = curScanTs > baselineScanTs
+              || (!hadAnySecurity && curReportedAt > baselineReportedAt && elapsedSec >= 6)
+              || (Boolean(curNode.scan_error) && curReportedAt > baselineReportedAt);
+            if (scanFinished) {
+              const hasErr = Boolean(curNode.scan_error);
+              const summaryMsg = hasErr
+                ? String(curNode.scan_error)
+                : `Fresh scan received (C:${curNode.critical_cves || 0} H:${curNode.high_cves || 0} KEV:${curNode.kev_cves || 0} EOL:${curNode.eol_issues || 0}) in ${elapsedSec}s.`;
+              try {
+                window.sessionStorage.setItem(RESCAN_STATUS_KEY, JSON.stringify({
+                  ok: !hasErr,
+                  ts: Date.now(),
+                  message: summaryMsg,
+                }));
+              } catch (_e) {}
+              window.location.reload();
+              return;
+            }
+          }
+          if (Date.now() - startedMs >= maxWaitMs) {
+            if (liveToast) liveToast.remove();
+            showNodeToast(
+              'info',
+              `Rescan still running: ${nodeHost}`,
+              'Scan is still running in the background after 150s. Refresh shortly to see updated findings.',
+              false
+            );
+            rescanBtn.disabled = false;
+            return;
+          }
+          window.setTimeout(() => { void pollForCompletion(); }, pollIntervalMs);
+        };
+        window.setTimeout(() => { void pollForCompletion(); }, pollIntervalMs);
       } catch (err) {
         if (liveToast) liveToast.remove();
         showNodeToast('err', `Rescan error: ${nodeHost}`, String(err && err.message ? err.message : err), false);
@@ -3735,8 +3813,13 @@ h1 {{ margin: 0; font-size: 1.18rem; font-weight: 700; letter-spacing: -0.015em;
 @keyframes sm-spin {{ to {{ transform: rotate(360deg); }} }}
 .kpi-grid {{ display: grid; grid-template-columns: repeat(4, minmax(145px, 1fr)); gap: 0.65rem; margin-bottom: 0.65rem; }}
 @media (max-width: 720px) {{ .kpi-grid {{ grid-template-columns: repeat(2, 1fr); }} }}
-.card {{ background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 0.55rem 0.9rem; display: flex; justify-content: space-between; align-items: baseline; gap: 0.5rem; }}
-.kpi-label {{ font-size: 0.73rem; text-transform: uppercase; letter-spacing: 0.04em; font-weight: 600; color: var(--muted); }}
+.card {{ background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 0.55rem 0.9rem; display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; }}
+.kpi-label {{ display: inline-flex; align-items: center; gap: 0.45rem; font-size: 0.73rem; text-transform: uppercase; letter-spacing: 0.04em; font-weight: 600; color: var(--muted); }}
+.kpi-ico {{ inline-size: 24px; block-size: 24px; border-radius: 6px; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; border: 1px solid var(--border); }}
+.kpi-ico-nodes {{ color: var(--text); background: var(--surface-alt); border-color: var(--border); }}
+.kpi-ico-crit {{ color: var(--crit-fg); background: var(--crit-bg); border-color: var(--crit-bd); }}
+.kpi-ico-kev {{ color: var(--kev-fg); background: var(--kev-bg); border-color: var(--kev-bd); }}
+.kpi-ico-warn {{ color: var(--warn-fg); background: var(--warn-bg); border-color: var(--warn-bd); }}
 .kpi-value {{ font-size: 1.25rem; font-weight: 700; font-variant-numeric: tabular-nums; }}
 .kpi-crit {{ color: var(--crit-fg); }}
 .kpi-kev {{ color: var(--kev-fg); }}
@@ -3913,8 +3996,15 @@ dialog.settings-modal::backdrop {{ background: rgba(0, 0, 0, 0.55); }}
 .toast-details pre {{ margin: 0.35rem 0 0; padding: 0.45rem 0.55rem; max-block-size: 150px; overflow: auto; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--text); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.72rem; white-space: pre-wrap; }}
 .toast-link {{ font-size: 0.78rem; font-weight: 600; color: var(--accent); text-decoration: none; }}
 .toast-link:hover {{ text-decoration: underline; }}
-.ui-tooltip {{ position: fixed; z-index: 120; max-inline-size: min(300px, 86vw); padding: 0.36rem 0.62rem; border-radius: 7px; background: light-dark(#0f172a, #1e293b); color: #f8fafc; border: 1px solid light-dark(rgba(15,23,42,0.18), rgba(148,163,184,0.28)); box-shadow: 0 8px 22px rgba(0, 0, 0, 0.26); font-size: 0.75rem; font-weight: 500; line-height: 1.35; pointer-events: auto; opacity: 0; transform: translateY(3px); transition: opacity 0.12s ease, transform 0.12s ease; }}
+.ui-tooltip {{ position: fixed; z-index: 120; max-inline-size: min(340px, 88vw); padding: 0.42rem 0.68rem; border-radius: 7px; background: light-dark(#334155, #1e293b); color: #f8fafc; border: 1px solid light-dark(rgba(51,65,85,0.22), rgba(148,163,184,0.28)); box-shadow: 0 8px 22px rgba(0, 0, 0, 0.22); font-size: 0.75rem; font-weight: 500; line-height: 1.4; white-space: pre-line; pointer-events: none; opacity: 0; transform: translateY(3px); transition: opacity 0.12s ease, transform 0.12s ease; }}
 .ui-tooltip.ui-tooltip-visible {{ opacity: 1; transform: translateY(0); }}
+.tip-head {{ display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; padding-bottom: 0.3rem; margin-bottom: 0.3rem; border-bottom: 1px solid rgba(148,163,184,0.22); font-size: 0.76rem; }}
+.tip-muted {{ color: #94a3b8; font-size: 0.71rem; font-variant-numeric: tabular-nums; }}
+.tip-grid {{ display: flex; flex-direction: column; gap: 0.2rem; }}
+.tip-row {{ display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; }}
+.tip-key {{ color: #cbd5e1; }}
+.tip-val {{ color: #93c5fd; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }}
+.tip-foot {{ margin-top: 0.32rem; padding-top: 0.28rem; border-top: 1px solid rgba(148,163,184,0.22); color: #fcd34d; font-size: 0.71rem; font-weight: 600; }}
 @media (prefers-reduced-motion: reduce) {{ .ui-tooltip {{ transition: none; transform: none; }} }}
 .sr-only {{ position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }}
 .skip-link {{ position: absolute; inset-block-start: -100px; inset-inline-start: 1rem; z-index: 100; padding: 0.45rem 0.8rem; border-radius: 7px; background: #0f172a; color: #ffffff; font-weight: 700; text-decoration: none; }}
@@ -3964,10 +4054,10 @@ dialog.settings-modal::backdrop {{ background: rgba(0, 0, 0, 0.55); }}
 </header>
 <main id="main-content" tabindex="-1">
 <div class="kpi-grid">
-  <div class="card"><span class="kpi-label">Nodes</span><span id="kpi-nodes" class="kpi-value">{online} / {total}</span></div>
-  <div class="card"><span class="kpi-label">Critical CVEs</span><span id="kpi-critical" class="kpi-value kpi-crit">{total_critical}</span></div>
-  <div class="card"><span class="kpi-label">CISA KEV</span><span id="kpi-kev" class="kpi-value kpi-kev">{total_kev}</span></div>
-  <div class="card"><span class="kpi-label">EOL / Outdated</span><span id="kpi-eol" class="kpi-value kpi-warn">{total_eol}</span></div>
+  <div class="card" title="Online servers currently reporting telemetry to the Fleet Hub"><span class="kpi-label"><span class="kpi-ico kpi-ico-nodes" aria-hidden="true"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="6" rx="1.5"/><rect x="3" y="14" width="18" height="6" rx="1.5"/><circle cx="7" cy="7" r="0.8" fill="currentColor"/><circle cx="7" cy="17" r="0.8" fill="currentColor"/></svg></span>Nodes</span><span id="kpi-nodes" class="kpi-value">{online} / {total}</span></div>
+  <div class="card" title="Critical vulnerabilities (CVSS 9.0-10.0) detected across all fleet servers"><span class="kpi-label"><span class="kpi-ico kpi-ico-crit" aria-hidden="true"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 4.8-3 8.8-7 10-4-1.2-7-5.2-7-10V6l7-3z"/><line x1="12" y1="8.5" x2="12" y2="13"/><circle cx="12" cy="16.2" r="0.7" fill="currentColor"/></svg></span>Critical CVEs</span><span id="kpi-critical" class="kpi-value kpi-crit">{total_critical}</span></div>
+  <div class="card" title="CISA Known Exploited Vulnerabilities confirmed as actively exploited in the wild"><span class="kpi-label"><span class="kpi-ico kpi-ico-kev" aria-hidden="true"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 4 14 12 14 11 22 20 10 12 10 13 2"/></svg></span>CISA KEV</span><span id="kpi-kev" class="kpi-value kpi-kev">{total_kev}</span></div>
+  <div class="card" title="Operating systems and runtimes that reached End-of-Life or are behind their latest patch"><span class="kpi-label"><span class="kpi-ico kpi-ico-warn" aria-hidden="true"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg></span>EOL / Outdated</span><span id="kpi-eol" class="kpi-value kpi-warn">{total_eol}</span></div>
 </div>
 <div id="fleet-error-banner" class="error-banner" role="alert" hidden>
   <span id="fleet-error-text"></span>
@@ -4332,6 +4422,120 @@ pub fn render_fleet_node_html(node: &FleetNodeReport, stale_after_secs: i64) -> 
     let reported_iso = chrono::DateTime::from_timestamp(node.reported_at, 0)
         .map(|dt| dt.to_rfc3339())
         .unwrap_or_else(|| node.reported_at.to_string());
+    let nvd_ts = node
+        .top_cves
+        .iter()
+        .filter(|c| c.ecosystem.eq_ignore_ascii_case("NVD/Runtime") && c.last_seen_at > 0)
+        .map(|c| c.last_seen_at)
+        .max();
+    let osv_ts = node
+        .top_cves
+        .iter()
+        .filter(|c| {
+            let eco = c.ecosystem.to_ascii_uppercase();
+            !eco.starts_with("NVD")
+                && !eco.starts_with("DNF")
+                && !eco.starts_with("APT")
+                && c.last_seen_at > 0
+        })
+        .map(|c| c.last_seen_at)
+        .max();
+    let distro_ts = node
+        .top_cves
+        .iter()
+        .filter(|c| {
+            let eco = c.ecosystem.to_ascii_uppercase();
+            (eco.starts_with("DNF") || eco.starts_with("APT")) && c.last_seen_at > 0
+        })
+        .map(|c| c.last_seen_at)
+        .max();
+    let kev_ts = node
+        .top_cves
+        .iter()
+        .filter(|c| c.in_kev && c.last_seen_at > 0)
+        .map(|c| c.last_seen_at)
+        .max();
+    let eol_ts = node
+        .eol_findings
+        .iter()
+        .filter(|e| e.checked_at > 0)
+        .map(|e| e.checked_at)
+        .max();
+    let last_scan_ts = [nvd_ts, osv_ts, distro_ts, kev_ts, eol_ts]
+        .into_iter()
+        .flatten()
+        .max();
+    let fmt_rel = |ts: i64| -> String {
+        let age = now.saturating_sub(ts);
+        if age < 60 {
+            "just now".to_string()
+        } else if age < 3600 {
+            format!("{}m ago", age / 60)
+        } else if age < 86_400 {
+            let h = age / 3600;
+            let m = (age % 3600) / 60;
+            if m > 0 {
+                format!("{h}h {m}m ago")
+            } else {
+                format!("{h}h ago")
+            }
+        } else {
+            let d = age / 86_400;
+            let h = (age % 86_400) / 3600;
+            if h > 0 {
+                format!("{d}d {h}h ago")
+            } else {
+                format!("{d}d ago")
+            }
+        }
+    };
+    let last_scan_html = match last_scan_ts {
+        Some(ts) => {
+            let iso = chrono::DateTime::from_timestamp(ts, 0)
+                .map(|dt| dt.to_rfc3339())
+                .unwrap_or_else(|| ts.to_string());
+            let rel = fmt_rel(ts);
+            let mut feed_entries: Vec<(&str, i64)> = Vec::new();
+            if let Some(t) = nvd_ts {
+                feed_entries.push(("NVD 2.0", t));
+            }
+            if let Some(t) = osv_ts {
+                feed_entries.push(("OSV.dev", t));
+            }
+            if let Some(t) = distro_ts {
+                feed_entries.push(("Distro (DNF/APT)", t));
+            }
+            if let Some(t) = kev_ts {
+                feed_entries.push(("CISA KEV", t));
+            }
+            if let Some(t) = eol_ts {
+                feed_entries.push(("endoflife.date", t));
+            }
+            let feeds_json = serde_json::to_string(&feed_entries).unwrap_or_else(|_| "[]".into());
+            let mut tip_lines = vec![format!("Last scan: {rel}")];
+            for (name, fts) in &feed_entries {
+                tip_lines.push(format!("- {name}: {}", fmt_rel(*fts)));
+            }
+            if node.scan_source.as_deref() == Some("hub") {
+                tip_lines.push("Scanned by: Fleet Hub".to_string());
+            }
+            let fallback_tip = tip_lines.join("\n");
+            let scan_via_attr = if node.scan_source.as_deref() == Some("hub") {
+                " data-scan-via=\"Fleet Hub\""
+            } else {
+                ""
+            };
+            format!(
+                " · Last scan: <time data-iso=\"{iso}\" data-format=\"relative\" data-feeds=\"{feeds}\"{scan_via} title=\"{tip}\">{rel}</time>",
+                iso = escape_html(&iso),
+                feeds = escape_html(&feeds_json),
+                scan_via = scan_via_attr,
+                tip = escape_html(&fallback_tip),
+                rel = escape_html(&rel),
+            )
+        }
+        None => String::new(),
+    };
     let tags = if node.tags.is_empty() {
         "none".to_string()
     } else {
@@ -4484,8 +4688,15 @@ tbody tr:hover {{ background: var(--surface-alt); }}
 .toast-head {{ display: flex; align-items: center; gap: 0.45rem; font-size: 0.82rem; }}
 .toast-close {{ margin-inline-start: auto; background: transparent; border: 1px solid var(--control-border); color: var(--text); border-radius: 5px; inline-size: 1.5rem; block-size: 1.5rem; cursor: pointer; font-weight: 700; line-height: 1; flex-shrink: 0; }}
 .toast-body {{ font-size: 0.78rem; color: var(--muted); word-break: break-word; }}
-.ui-tooltip {{ position: fixed; z-index: 120; max-inline-size: min(300px, 86vw); padding: 0.36rem 0.62rem; border-radius: 7px; background: light-dark(#0f172a, #1e293b); color: #f8fafc; border: 1px solid light-dark(rgba(15,23,42,0.18), rgba(148,163,184,0.28)); box-shadow: 0 8px 22px rgba(0, 0, 0, 0.26); font-size: 0.75rem; font-weight: 500; line-height: 1.35; pointer-events: auto; opacity: 0; transform: translateY(3px); transition: opacity 0.12s ease, transform 0.12s ease; }}
+.ui-tooltip {{ position: fixed; z-index: 120; max-inline-size: min(340px, 88vw); padding: 0.42rem 0.68rem; border-radius: 7px; background: light-dark(#334155, #1e293b); color: #f8fafc; border: 1px solid light-dark(rgba(51,65,85,0.22), rgba(148,163,184,0.28)); box-shadow: 0 8px 22px rgba(0, 0, 0, 0.22); font-size: 0.75rem; font-weight: 500; line-height: 1.4; white-space: pre-line; pointer-events: none; opacity: 0; transform: translateY(3px); transition: opacity 0.12s ease, transform 0.12s ease; }}
 .ui-tooltip.ui-tooltip-visible {{ opacity: 1; transform: translateY(0); }}
+.tip-head {{ display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; padding-bottom: 0.3rem; margin-bottom: 0.3rem; border-bottom: 1px solid rgba(148,163,184,0.22); font-size: 0.76rem; }}
+.tip-muted {{ color: #94a3b8; font-size: 0.71rem; font-variant-numeric: tabular-nums; }}
+.tip-grid {{ display: flex; flex-direction: column; gap: 0.2rem; }}
+.tip-row {{ display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; }}
+.tip-key {{ color: #cbd5e1; }}
+.tip-val {{ color: #93c5fd; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }}
+.tip-foot {{ margin-top: 0.32rem; padding-top: 0.28rem; border-top: 1px solid rgba(148,163,184,0.22); color: #fcd34d; font-size: 0.71rem; font-weight: 600; }}
 @media (prefers-reduced-motion: reduce) {{ .ui-tooltip {{ transition: none; transform: none; }} }}
 .sr-only {{ position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }}
 .skip-link {{ position: absolute; inset-block-start: -100px; inset-inline-start: 1rem; z-index: 100; padding: 0.45rem 0.8rem; border-radius: 7px; background: #0f172a; color: #ffffff; font-weight: 700; text-decoration: none; }}
@@ -4503,7 +4714,7 @@ tbody tr:hover {{ background: var(--surface-alt); }}
     </a>
     <div>
       <h1><code>{host}</code> <span class="status-dot-wrap {st_cls}"><span class="status-dot" aria-hidden="true"></span>{st_lbl}</span></h1>
-      <div class="meta">Reported <time data-iso="{reported_iso}">{reported_iso}</time> · Tags: {tags} · v{ver}</div>
+      <div class="meta">Reported <time data-iso="{reported_iso}">{reported_iso}</time>{last_scan_html} · Tags: {tags} · v{ver}</div>
     </div>
   </div>
   <div style="display:flex;align-items:center;gap:0.55rem;flex-wrap:wrap;">
@@ -4598,6 +4809,7 @@ tbody tr:hover {{ background: var(--surface-alt); }}
         st_cls = st_cls,
         st_lbl = st_lbl,
         reported_iso = escape_html(&reported_iso),
+        last_scan_html = last_scan_html,
         scan_banner = if let Some(ref err) = node.scan_error {
             format!(
                 "<div class=\"scan-banner\" role=\"alert\">Security feed unreachable on this node ({}). Waiting for Hub-assisted scan or internet access - CVE and EOL counts below are not verified.</div>",
@@ -4677,13 +4889,24 @@ tbody tr:hover {{ background: var(--surface-alt); }}
             ""
         };
         let escaped_id = escape_html(&f.cve_id);
+        let pub_attr = f
+            .published_at
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|p| format!(" data-published=\"{}\"", escape_html(p)))
+            .unwrap_or_default();
+        let seen_attrs = format!(
+            " data-first-seen=\"{}\" data-last-seen=\"{}\"{}",
+            f.first_seen_at, f.last_seen_at, pub_attr
+        );
         let id_cell = match advisory_reference_url(&f.cve_id) {
             Some(url) => format!(
-                "<a class=\"cve-ref-link\" href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\"><code>{}</code></a>",
+                "<a class=\"cve-ref-link\" href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\"{}><code>{}</code></a>",
                 escape_html(&url),
+                seen_attrs,
                 escaped_id
             ),
-            None => format!("<code>{escaped_id}</code>"),
+            None => format!("<code{seen_attrs}>{escaped_id}</code>"),
         };
         let summary_cell = if f.summary.chars().count() > 160 {
             let short: String = f.summary.chars().take(155).collect();
