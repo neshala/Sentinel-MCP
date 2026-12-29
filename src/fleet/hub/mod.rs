@@ -3,7 +3,7 @@ mod html;
 
 pub use html::{render_fleet_export_html, render_fleet_html, render_fleet_node_html};
 
-use events::{collect_advisory_keys, detect_fleet_events_with_seen};
+use events::{collect_advisory_keys, collect_tls_advisory_keys, detect_fleet_events_with_seen};
 use html::{FLEET_OVERVIEW_SCRIPT, NODE_REPORT_SCRIPT, THEME_INIT_SCRIPT};
 
 use std::collections::HashMap;
@@ -139,6 +139,7 @@ type OfflineInventoryEntry = (
 struct IngestState {
     storage: Storage,
     hmac_secret: Option<Arc<String>>,
+    nvd_api_key: Option<Arc<String>>,
     stale_after_secs: i64,
     last_agg_ts: Arc<std::sync::atomic::AtomicI64>,
     last_node_ts: Arc<Mutex<HashMap<String, i64>>>,
@@ -486,6 +487,7 @@ pub fn build_hub_router(
         bearer_token,
         ingest_token,
         hmac_secret,
+        None,
         stale_after_secs,
         None,
         ct,
@@ -493,11 +495,13 @@ pub fn build_hub_router(
 }
 
 /// Build the Fleet Hub router with optional Hub-level outbound alerting (`[[alerts.webhooks]]` / `[alerts.telegram]`).
+#[allow(clippy::too_many_arguments)]
 pub fn build_hub_router_with_alerts(
     storage: Storage,
     bearer_token: String,
     ingest_token: String,
     hmac_secret: Option<String>,
+    nvd_api_key: Option<String>,
     stale_after_secs: i64,
     alerts: Option<Arc<AlertEngine>>,
     ct: CancellationToken,
@@ -527,6 +531,7 @@ pub fn build_hub_router_with_alerts(
     let ingest_state = IngestState {
         storage,
         hmac_secret: hmac_secret.filter(|s| !s.trim().is_empty()).map(Arc::new),
+        nvd_api_key: nvd_api_key.filter(|s| !s.trim().is_empty()).map(Arc::new),
         stale_after_secs,
         last_agg_ts: Arc::new(std::sync::atomic::AtomicI64::new(0)),
         last_node_ts: Arc::new(Mutex::new(HashMap::new())),
@@ -595,6 +600,7 @@ pub async fn serve_hub(
     bearer_token: String,
     ingest_token: String,
     hmac_secret: Option<String>,
+    nvd_api_key: Option<String>,
     stale_after_secs: i64,
     alerts: Option<Arc<AlertEngine>>,
     ct: CancellationToken,
@@ -605,6 +611,7 @@ pub async fn serve_hub(
         bearer_token,
         ingest_token,
         hmac_secret,
+        nvd_api_key,
         stale_after_secs,
         alerts.clone(),
         ct.clone(),
@@ -796,6 +803,7 @@ async fn handle_ingest(
     let in_flight_hub_scans = state.in_flight_hub_scans.clone();
     let hub_scan_sem = state.hub_scan_sem.clone();
     let hub_scan_client = state.hub_scan_client.clone();
+    let nvd_api_key_for_hub_scan = state.nvd_api_key.clone();
     let alerts_engine = state.alerts.clone();
     let storage_for_hub_scan = state.storage.clone();
     let alerts_for_hub_scan = state.alerts.clone();
@@ -860,16 +868,16 @@ async fn handle_ingest(
             }
         }
 
-        // If this node is offline/air-gapped (or just restarted before its local scan finished)
-        // and the Hub already completed a Hub-side scan for it, preserve the Hub-scanned CVE/EOL
-        // results so pre-scan or stale-cache heartbeats never wipe them out.
+        // If this node is offline/air-gapped, Hub-delegated (`scan_via_hub = true`), or just
+        // restarted before its local scan finished, and the Hub already completed a Hub-side scan
+        // for it, preserve the Hub-scanned CVE/EOL results so heartbeats never wipe them out.
         if let Ok(Some(prev_stored)) = storage.get_fleet_node(&report.hostname) {
-            if prev_stored.scan_source.as_deref() == Some("hub")
-                && prev_stored.scan_error.is_none()
-                && (report.scan_error.is_some()
-                    || !report.security_scan_completed
-                    || (report.eol_findings.is_empty() && !prev_stored.eol_findings.is_empty()))
-            {
+            let hub_delegated = !offline_inv.is_empty()
+                || report.scan_source.as_deref() == Some("hub")
+                || report.scan_error.is_some()
+                || !report.security_scan_completed
+                || (report.eol_findings.is_empty() && !prev_stored.eol_findings.is_empty());
+            if prev_stored.scan_source.as_deref() == Some("hub") && hub_delegated {
                 report.critical_cves = prev_stored.critical_cves;
                 report.high_cves = prev_stored.high_cves;
                 report.medium_cves = prev_stored.medium_cves;
@@ -878,9 +886,9 @@ async fn handle_ingest(
                 report.eol_issues = prev_stored.eol_issues;
                 report.top_cves = prev_stored.top_cves;
                 report.eol_findings = prev_stored.eol_findings;
-                report.scan_error = None;
+                report.scan_error = prev_stored.scan_error;
                 report.scan_source = Some("hub".to_string());
-                report.security_scan_completed = true;
+                report.security_scan_completed = prev_stored.security_scan_completed;
             }
         }
 
@@ -909,14 +917,28 @@ async fn handle_ingest(
                     || prev.as_ref().is_some_and(|p| {
                         !p.security_scan_completed && report.security_scan_completed
                     });
-                let unseen = if !report.security_unchanged && report.scan_error.is_none() {
-                    let keys = collect_advisory_keys(&report);
-                    storage
-                        .filter_new_fleet_advisories(&hostname, &keys, now, is_baseline)
-                        .ok()
-                } else {
-                    None
-                };
+                let mut unseen: Option<std::collections::HashSet<String>> =
+                    if !report.security_unchanged && report.scan_error.is_none() {
+                        let keys = collect_advisory_keys(&report);
+                        storage
+                            .filter_new_fleet_advisories(&hostname, &keys, now, is_baseline)
+                            .ok()
+                    } else {
+                        None
+                    };
+                // Always deduplicate TLS expiry keys on every heartbeat (including delta
+                // heartbeats where `security_unchanged` is true) so SSL alerts never duplicate.
+                let tls_keys = collect_tls_advisory_keys(&report);
+                if !tls_keys.is_empty() && unseen.is_none() {
+                    if let Ok(new_tls) = storage.filter_new_fleet_advisories(
+                        &hostname,
+                        &tls_keys,
+                        now,
+                        prev.is_none(),
+                    ) {
+                        unseen = Some(new_tls);
+                    }
+                }
                 let events =
                     detect_fleet_events_with_seen(prev.as_ref(), &report, now, unseen.as_ref());
                 if !events.is_empty() {
@@ -992,6 +1014,7 @@ async fn handle_ingest(
                 alerts_for_hub_scan,
                 hub_scan_sem,
                 in_flight_hub_scans,
+                nvd_api_key_for_hub_scan,
                 target_host,
                 inv,
                 os_target,
@@ -1003,6 +1026,19 @@ async fn handle_ingest(
     }
 }
 
+struct InFlightGuard {
+    set: Arc<Mutex<std::collections::HashSet<String>>>,
+    host: String,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.set.lock() {
+            guard.remove(&self.host);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_hub_side_scan(
     hub_scan_client: reqwest::Client,
@@ -1010,18 +1046,24 @@ fn spawn_hub_side_scan(
     alerts: Option<Arc<AlertEngine>>,
     hub_scan_sem: Arc<tokio::sync::Semaphore>,
     in_flight_hub_scans: Arc<Mutex<std::collections::HashSet<String>>>,
+    nvd_api_key: Option<Arc<String>>,
     target_host: String,
     inv: Vec<crate::models::InventoryPackage>,
     os_target: Option<(String, String)>,
-) {
+) -> bool {
     let inserted = in_flight_hub_scans
         .lock()
         .map(|mut set| set.insert(target_host.clone()))
         .unwrap_or(false);
     if !inserted {
-        return;
+        return false;
     }
+    let guard = InFlightGuard {
+        set: in_flight_hub_scans,
+        host: target_host.clone(),
+    };
     tokio::spawn(async move {
+        let _in_flight_guard = guard;
         let _permit = hub_scan_sem.acquire_owned().await.ok();
         info!(hostname = %target_host, packages = inv.len(), "starting Hub-side CVE/EOL scan for offline node");
         let scan_now = Utc::now().timestamp();
@@ -1029,6 +1071,7 @@ fn spawn_hub_side_scan(
             &hub_scan_client,
             &inv,
             os_target.as_ref(),
+            nvd_api_key.as_deref().map(String::as_str),
             scan_now,
         )
         .await
@@ -1126,10 +1169,8 @@ fn spawn_hub_side_scan(
                 warn!(hostname = %target_host, error = %err, "Hub-side scan for offline node failed");
             }
         }
-        if let Ok(mut set) = in_flight_hub_scans.lock() {
-            set.remove(&target_host);
-        }
     });
+    true
 }
 
 #[derive(Deserialize, Default)]
@@ -1193,7 +1234,17 @@ async fn handle_hub_rescan(
     let now = Utc::now().timestamp();
     let mut queued_hosts = Vec::with_capacity(jobs.len());
     let mut skipped_cooldown = Vec::new();
+    let mut skipped_in_flight = Vec::new();
     for (host, (inv, os)) in jobs {
+        let already_running = state
+            .in_flight_hub_scans
+            .lock()
+            .map(|set| set.contains(&host))
+            .unwrap_or(false);
+        if already_running {
+            skipped_in_flight.push(host);
+            continue;
+        }
         let cooled_down = state
             .last_hub_scan
             .lock()
@@ -1211,17 +1262,21 @@ async fn handle_hub_rescan(
             skipped_cooldown.push(host);
             continue;
         }
-        queued_hosts.push(host.clone());
-        spawn_hub_side_scan(
+        if spawn_hub_side_scan(
             state.hub_scan_client.clone(),
             state.storage.clone(),
             state.alerts.clone(),
             state.hub_scan_sem.clone(),
             state.in_flight_hub_scans.clone(),
-            host,
+            state.nvd_api_key.clone(),
+            host.clone(),
             inv,
             os,
-        );
+        ) {
+            queued_hosts.push(host);
+        } else {
+            skipped_in_flight.push(host);
+        }
     }
 
     (
@@ -1231,7 +1286,10 @@ async fn handle_hub_rescan(
             "queued": queued_hosts.len(),
             "hosts": queued_hosts,
             "skipped_cooldown": skipped_cooldown,
-            "message": if queued_hosts.is_empty() && !skipped_cooldown.is_empty() {
+            "skipped_in_flight": skipped_in_flight,
+            "message": if queued_hosts.is_empty() && !skipped_in_flight.is_empty() {
+                "Hub rescan is already running for the requested node(s)."
+            } else if queued_hosts.is_empty() && !skipped_cooldown.is_empty() {
                 "Hub rescan recently triggered (30s per-host cooldown active)."
             } else if queued_hosts.is_empty() {
                 "No offline/air-gapped nodes with cached inventory on the Hub yet."

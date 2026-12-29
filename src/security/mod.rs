@@ -537,6 +537,7 @@ pub async fn scan_remote_inventory_for_hub(
     client: &Client,
     inventory: &[InventoryPackage],
     os_target: Option<&(String, String)>,
+    nvd_api_key: Option<&str>,
     now_secs: i64,
 ) -> Result<(Vec<CveFinding>, Vec<EolCheckResult>, bool), String> {
     let today = Utc::now().date_naive();
@@ -593,7 +594,7 @@ pub async fn scan_remote_inventory_for_hub(
         nvd::query_nvd_runtimes_with_stats(
             client,
             nvd::DEFAULT_NVD_BASE_URL,
-            None,
+            nvd_api_key,
             inventory,
             &kev_ids,
             &watchlist,

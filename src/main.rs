@@ -598,6 +598,7 @@ async fn cmd_hub(path: &Path) -> Result<()> {
             bearer_token,
             ingest_token,
             hmac_secret,
+            cfg.security.nvd_api_key.clone(),
             stale_after,
             hub_alerts,
             hub_ct,
@@ -818,12 +819,17 @@ async fn cmd_run(path: &Path) -> Result<()> {
                     _ = ticker.tick() => {
                         let st = storage_push.clone();
                         let prev_scan_ts = last_loaded_scan_at;
+                        let scan_via_hub = cfg_push.fleet.scan_via_hub;
                         let offline = scanner_push.offline_state();
-                        let need_full_security = offline.is_some() || prev_scan_ts.is_none() || cached_counts.is_none();
+                        let need_full_security = !scan_via_hub
+                            && (offline.is_some() || prev_scan_ts.is_none() || cached_counts.is_none());
                         let bundle = tokio::task::spawn_blocking(move || {
                             let snap = st.latest_snapshot().ok().flatten()?;
                             let eps = st.latest_endpoint_checks().unwrap_or_default();
                             let dbs = st.latest_database_checks().unwrap_or_default();
+                            if scan_via_hub {
+                                return Some((snap, eps, dbs, Vec::new(), Vec::new(), false, None, true));
+                            }
                             let latest_scan_ts = st.last_security_scan_at().ok().flatten();
                             let scan_changed = latest_scan_ts != prev_scan_ts;
                             let (cves, eols, loaded_full) = if need_full_security || scan_changed {
@@ -861,11 +867,14 @@ async fn cmd_run(path: &Path) -> Result<()> {
                                 (r, true, None)
                             } else {
                                 let fp = fleet::compute_security_fingerprint(&cves, &eols);
-                                let unchanged = offline.is_none() && scan_done && last_security_fp == Some(fp);
+                                let unchanged = !scan_via_hub && offline.is_none() && scan_done && last_security_fp == Some(fp);
                                 let mut r = fleet::build_node_report_with_scan_state(
                                     &cfg_push, &snap, &eps, &dbs, &cves, &eols, scan_done,
                                 );
-                                if offline.is_none() && unchanged {
+                                if scan_via_hub {
+                                    r.scan_source = Some("hub".to_string());
+                                }
+                                if !scan_via_hub && offline.is_none() && unchanged {
                                     r.top_cves.clear();
                                     r.eol_findings.clear();
                                     r.security_unchanged = true;

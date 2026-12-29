@@ -741,13 +741,19 @@ class LoopbackProxy(http.server.BaseHTTPRequestHandler):
                 self._send_json(400, {"ok": False, "output": "Invalid SSH host alias for onboard."})
                 return
             cmd.append(host)
-        elif action in {"start", "stop", "restart", "upgrade", "rescan", "hub-rescan"}:
+        elif action == "hub-rescan":
+            if host:
+                if not HOST_RE.match(host):
+                    self._send_json(400, {"ok": False, "output": f"Invalid host '{host}'."})
+                    return
+                cmd.append(host)
+        elif action in {"start", "stop", "restart", "upgrade", "rescan"}:
             if host:
                 if host not in FLEET_HOSTS and host != HUB_SSH:
                     self._send_json(400, {"ok": False, "output": f"Unknown fleet host '{host}'."})
                     return
                 cmd.append(host)
-            elif action not in {"restart", "upgrade", "rescan", "hub-rescan"}:
+            elif action not in {"restart", "upgrade", "rescan"}:
                 self._send_json(400, {"ok": False, "output": f"Host is required for '{action}'."})
                 return
 
@@ -848,6 +854,9 @@ PY
 cmd_hub_rescan() {
     require_hub
     local target="${1:-}"
+    if [ -n "$target" ] && ! [[ "$target" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]]; then
+        die "Invalid target hostname for hub-rescan: $target"
+    fi
     local ingest_tok hmac_sec
     ingest_tok="$(read_hub_token hub_ingest_token)"
     [ -n "$ingest_tok" ] || die "Could not read hub_ingest_token from $HUB_SSH:~/.config/sentinel-monitor/hub.toml"
@@ -856,15 +865,18 @@ cmd_hub_rescan() {
     if [ -n "$target" ]; then
         body="$(python3 -c 'import json,sys; print(json.dumps({"hostname": sys.argv[1]}))' "$target")"
     fi
-    local sig_line=""
+    local sig_hdr=""
     if [ -n "$hmac_sec" ]; then
         local sig
         sig="$(python3 -c 'import hashlib,hmac,sys; print("sha256=" + hmac.new(sys.argv[1].encode(), sys.argv[2].encode(), hashlib.sha256).hexdigest())' "$hmac_sec" "$body")"
-        sig_line="header = \"X-Sentinel-Signature-256: ${sig}\"\n"
+        sig_hdr="header = \"X-Sentinel-Signature-256: ${sig}\""
     fi
-    printf "header = \"Authorization: Bearer %s\"\nheader = \"Content-Type: application/json\"\n${sig_line}" "$ingest_tok" \
-        | ssh "${SSH_OPTS[@]}" "$HUB_SSH" \
-            "curl -fsS -X POST -K - -d '${body}' 'http://${HUB_BIND}/api/v1/hub-rescan'"
+    {
+        printf 'header = "Authorization: Bearer %s"\n' "$ingest_tok"
+        printf 'header = "Content-Type: application/json"\n'
+        [ -n "$sig_hdr" ] && printf '%s\n' "$sig_hdr"
+    } | ssh "${SSH_OPTS[@]}" "$HUB_SSH" \
+        "curl -fsS -X POST -K - -d '${body}' 'http://${HUB_BIND}/api/v1/hub-rescan'"
     echo ""
 }
 
@@ -966,16 +978,17 @@ remote_agent_action() {
                 fi
                 ;;
             rescan)
-                \"\$HOME/.local/bin/sentinel-monitor\" --config \"\$HOME/.config/sentinel-monitor/config.toml\" scan >/dev/null
-                if [ \"\$has_sd\" -eq 1 ]; then
-                    systemctl --user restart sentinel-monitor
-                else
-                    stop_bg
-                    sleep 1
-                    mkdir -p \"\$HOME/.local/share/sentinel-monitor\"
-                    nohup \"\$HOME/.local/bin/sentinel-monitor\" --config \"\$HOME/.config/sentinel-monitor/config.toml\" run </dev/null >> \"\$HOME/.local/share/sentinel-monitor/sentinel.log\" 2>&1 &
-                fi
-                sleep 2
+                mkdir -p \"\$HOME/.local/share/sentinel-monitor\"
+                nohup sh -c '
+                    \"\$HOME/.local/bin/sentinel-monitor\" --config \"\$HOME/.config/sentinel-monitor/config.toml\" scan >/dev/null 2>&1 || true
+                    if command -v systemctl >/dev/null 2>&1 && systemctl --user status sentinel-monitor >/dev/null 2>&1; then
+                        systemctl --user restart sentinel-monitor >/dev/null 2>&1 || true
+                    else
+                        pkill -f \"sentinel-monitor.* run\" 2>/dev/null || true
+                        sleep 1
+                        nohup \"\$HOME/.local/bin/sentinel-monitor\" --config \"\$HOME/.config/sentinel-monitor/config.toml\" run </dev/null >> \"\$HOME/.local/share/sentinel-monitor/sentinel.log\" 2>&1 &
+                    fi
+                ' </dev/null >> \"\$HOME/.local/share/sentinel-monitor/sentinel.log\" 2>&1 &
                 ;;
             upgrade)
                 curl -fsSL \"https://raw.githubusercontent.com/neshala/sentinel-monitor/${ref}/scripts/install.sh\" | SENTINEL_VERSION='${ref}' sh >/dev/null
@@ -1029,7 +1042,7 @@ cmd_onboard() {
         mkdir -p \"\$CFG_DIR\" \"\$DATA_DIR\"
         chmod 700 \"\$CFG_DIR\" \"\$DATA_DIR\"
         if ! grep -Eq '^[[:space:]]*push_enabled[[:space:]]*=[[:space:]]*true' \"\$CFG_DIR/config.toml\" 2>/dev/null; then
-            MCP_TOK=\$(openssl rand -hex 32)
+            MCP_TOK=\$(openssl rand -hex 32 2>/dev/null || python3 -c 'import secrets; print(secrets.token_hex(32))' 2>/dev/null || od -An -tx1 -N32 /dev/urandom | tr -d ' \n')
             (
                 umask 077
                 cat > \"\$CFG_DIR/config.toml\" <<EOF
@@ -1085,8 +1098,10 @@ EOF
             if ! curl -fsS --max-time 2 http://127.0.0.1:8787/healthz >/dev/null 2>&1; then
                 nohup \"\$HOME/.local/bin/sentinel-monitor\" --config \"\$CFG_DIR/config.toml\" run </dev/null >> \"\$DATA_DIR/sentinel.log\" 2>&1 &
             fi
-            CRON_LINE=\"@reboot /bin/sh -c 'nohup \\\"\\\$HOME/.local/bin/sentinel-monitor\\\" --config \\\"\\\$HOME/.config/sentinel-monitor/config.toml\\\" run </dev/null >> \\\"\\\$HOME/.local/share/sentinel-monitor/sentinel.log\\\" 2>&1 &'\"
-            (crontab -l 2>/dev/null | grep -v 'sentinel-monitor' || true; echo \"\$CRON_LINE\") | crontab -
+            if command -v crontab >/dev/null 2>&1; then
+                CRON_LINE=\"@reboot /bin/sh -c 'nohup \\\"\\\$HOME/.local/bin/sentinel-monitor\\\" --config \\\"\\\$HOME/.config/sentinel-monitor/config.toml\\\" run </dev/null >> \\\"\\\$HOME/.local/share/sentinel-monitor/sentinel.log\\\" 2>&1 &'\"
+                (crontab -l 2>/dev/null | grep -v 'sentinel-monitor' || true; echo \"\$CRON_LINE\") | crontab -
+            fi
         fi
         sleep 2
         curl -fsS -o /dev/null -w 'agent_healthz=%{http_code}\n' http://127.0.0.1:8787/healthz
@@ -1282,7 +1297,7 @@ case "$cmd" in
     open|report) cmd_open "$@" ;;
     tunnel) cmd_tunnel ;;
     hub-status) cmd_hub_action status ;;
-    hub-rescan) cmd_hub_rescan "${2:-}" ;;
+    hub-rescan) cmd_hub_rescan "${1:-}" ;;
     hub-start) cmd_hub_action start ;;
     hub-stop) cmd_hub_action stop ;;
     hub-restart) cmd_hub_action restart ;;

@@ -2,6 +2,17 @@
 
 All notable changes to Sentinel-Monitor are documented in this file.
 
+## [0.6.20] - 2026-12-29
+
+### Fixed & Security
+- **Non-Blocking Web UI Rescan & Hub-Scanned Node Support:** `sentinel-fleet.sh rescan` now launches remote scans asynchronously in the background so reverse proxies (such as Cloudflare Tunnel's 100s timeout) never drop HTTP rescan requests. Node Detail pages for Hub-scanned hosts now trigger `hub-rescan` directly, and error states cleanly hide the loading spinner.
+- **Adblocker-Safe CVE Links:** Renamed `.adv-link` to `.cve-ref-link` on Node Detail pages so cosmetic adblocker rules (`##.adv-link`) no longer hide the `Advisory / CVE` column.
+- **Process-Global NVD 2.0 Rolling-Window Rate Limiter & Hub API Key Support:** Replaced per-task NVD delays with a shared rolling-window limiter (5 req / 30.5s unauthenticated, 45 req / 30.5s with API key) across concurrent and consecutive scans, and threaded `security.nvd_api_key` into Hub-side offline scans.
+- **`scan_via_hub = true` Cache Preservation & RAII In-Flight Guards:** Agents with `fleet.scan_via_hub = true` no longer overwrite Hub-side results with stale local SQLite caches, and `in_flight_hub_scans` now uses a `Drop` guard with accurate `skipped_in_flight` reporting on `POST /api/v1/hub-rescan`.
+- **TLS Expiry (<24h) & Delta Heartbeat Deduplication:** Certificates with `< 24h` remaining now report `"expires within 24 hours"` instead of `"expired 0 day(s) ago"`, and `tls:*` expiry alerts are deduplicated on every heartbeat including delta heartbeats.
+- **Settings GUI, Alerts Panel & Chart Fixes:** Fixed `.gui-endpoint-card` being serialized as a webhook, hardened the GUI TOML parser against `[[array]]` headers, inline `#` comments, and empty `tags = []`, fixed Safari `focusout` dismissal on the Alerts panel, cleared stale chart mouse/keyboard listeners on empty states, and percent-encoded SSR node report links.
+- **Fleet Script & Installer Hardening:** Fixed `sentinel-fleet.sh hub-rescan <host>` dropping the target host argument, validated hostnames before remote SSH interpolation, added `openssl`/`crontab` fallbacks in `cmd_onboard`, and replaced GNU-only `sha256sum --ignore-missing` in `scripts/install.sh` for Alpine/BusyBox compatibility.
+
 ## [0.6.19] - 2026-12-28
 
 ### Added

@@ -5,6 +5,19 @@ use chrono::Utc;
 use crate::models::{format_memory_pair, format_uptime, EolStatus, FleetNodeReport};
 use crate::report::{advisory_reference_url, escape_html, SHARED_UI_JS};
 
+/// Percent-encode a single URL path segment (RFC 3986 unreserved characters pass through).
+fn encode_url_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 /// Minimal inline script placed immediately after `<meta name="color-scheme">` to apply any
 /// stored user theme override before first paint (zero FOUC, pinned by SHA-256 CSP).
 pub(super) const THEME_INIT_SCRIPT: &str = r#"try{const s=localStorage.getItem('color-scheme');if(s==='light'||s==='dark'){document.querySelector('meta[name="color-scheme"]').content=s;}}catch(_e){}"#;
@@ -513,6 +526,11 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     const plotH = H - padT - padB;
 
     chartSvg.replaceChildren();
+    chartSvg.onmousemove = null;
+    chartSvg.onmouseleave = null;
+    chartSvg.onkeydown = null;
+    chartSvg.onfocus = null;
+    chartSvg.onblur = null;
     setChartTooltip('');
 
     const drawGrid = (yMin, ySpan) => {
@@ -1107,12 +1125,40 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
   }
 
   // --- Lightweight section-aware TOML helpers for GUI <-> Raw TOML sync ---
+  function stripTomlInlineComment(raw) {
+    const s = String(raw || '');
+    let inDouble = false;
+    let inSingle = false;
+    let escaped = false;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      if (inDouble) {
+        if (escaped) escaped = false;
+        else if (ch === '\\') escaped = true;
+        else if (ch === '"') inDouble = false;
+      } else if (inSingle) {
+        if (ch === "'") inSingle = false;
+      } else if (ch === '"') {
+        inDouble = true;
+      } else if (ch === "'") {
+        inSingle = true;
+      } else if (ch === '#') {
+        return s.slice(0, i).trim();
+      }
+    }
+    return s.trim();
+  }
+
   function readTomlVal(toml, section, key) {
     const lines = String(toml || '').split(/\r?\n/);
     let cur = '';
     const keyRe = new RegExp(`^\\s*${key}\\s*=\\s*(.+?)\\s*$`);
     for (const line of lines) {
-      const secMatch = line.match(/^\s*\[([^\]]+)\]\s*$/);
+      if (/^\s*\[\[/.test(line)) {
+        cur = '';
+        continue;
+      }
+      const secMatch = line.match(/^\s*\[([^\[\]]+)\]\s*(?:#.*)?$/);
       if (secMatch) {
         cur = secMatch[1].trim();
         continue;
@@ -1120,22 +1166,18 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       if (cur === section) {
         const km = line.match(keyRe);
         if (km) {
-          let val = km[1].trim();
-          // Strip inline comments outside quotes
-          if (!val.startsWith('"') && !val.startsWith('[')) {
-            val = val.split('#')[0].trim();
-          }
-          if (val.startsWith('"') && val.endsWith('"')) {
-            return val.slice(1, -1);
+          const val = stripTomlInlineComment(km[1]);
+          if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+            return decodeTomlString(val);
           }
           if (val.startsWith('[') && val.endsWith(']')) {
-            return val.slice(1, -1).split(',').map((s) => s.trim().replace(/^"|"$/g, '')).filter(Boolean).join(', ');
+            return val.slice(1, -1).split(',').map((s) => decodeTomlString(s.trim())).filter(Boolean).join(', ');
           }
           return val;
         }
       }
     }
-    return '';
+    return null;
   }
 
   function writeTomlVal(toml, section, key, rawFormatted) {
@@ -1147,7 +1189,12 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     const activeKeyRe = new RegExp(`^\\s*${key}\\s*=`);
 
     for (let i = 0; i < lines.length; i++) {
-      const secMatch = lines[i].match(/^\s*\[([^\]]+)\]\s*$/);
+      if (/^\s*\[\[/.test(lines[i])) {
+        if (cur === section && secEnd === lines.length) secEnd = i;
+        cur = '';
+        continue;
+      }
+      const secMatch = lines[i].match(/^\s*\[([^\[\]]+)\]\s*(?:#.*)?$/);
       if (secMatch) {
         if (cur === section && secEnd === lines.length) secEnd = i;
         cur = secMatch[1].trim();
@@ -1564,7 +1611,8 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       grid.className = 'gui-grid';
 
       for (const f of grp.fields) {
-        const curVal = readTomlVal(toml, f.section, f.key) || f.def;
+        const parsedVal = readTomlVal(toml, f.section, f.key);
+        const curVal = parsedVal !== null ? parsedVal : f.def;
         if (f.type === 'secret') {
           const fieldId = `gui-${f.section}-${f.key}`.replace(/[^a-zA-Z0-9_-]/g, '-');
           const wrap = document.createElement('div');
@@ -1858,7 +1906,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       toml = writeTomlVal(toml, section, key, formatTomlValue(ftype, val));
     }
 
-    const whCards = settingsGuiForm.querySelectorAll('.gui-webhook-card');
+    const whCards = settingsGuiForm.querySelectorAll('.gui-webhook-card:not(.gui-endpoint-card)');
     const hooks = [];
     for (const card of whCards) {
       const get = (k) => card.querySelector(`[data-wh-field="${k}"]`);
@@ -2922,14 +2970,12 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
         }
       }
     });
-    alertsPanel.addEventListener('focusout', () => {
-      window.setTimeout(() => {
-        const active = document.activeElement;
-        if (!alertsPanel.hidden && active && !alertsPanel.contains(active) && active !== alertsBtn) {
-          alertsPanel.hidden = true;
-          alertsBtn.setAttribute('aria-expanded', 'false');
-        }
-      }, 0);
+    alertsPanel.addEventListener('focusout', (ev) => {
+      const next = ev.relatedTarget;
+      if (!alertsPanel.hidden && next && !alertsPanel.contains(next) && next !== alertsBtn) {
+        alertsPanel.hidden = true;
+        alertsBtn.setAttribute('aria-expanded', 'false');
+      }
     });
   }
 
@@ -3236,6 +3282,11 @@ pub(super) const NODE_REPORT_SCRIPT: &str = r#"
     const W = 1000, H = 112, padL = 36, padR = 12, padT = 10, padB = 20;
     const pw = W - padL - padR, ph = H - padT - padB;
     chartSvg.replaceChildren();
+    chartSvg.onmousemove = null;
+    chartSvg.onmouseleave = null;
+    chartSvg.onkeydown = null;
+    chartSvg.onfocus = null;
+    chartSvg.onblur = null;
     if (!nodePoints.length) {
       if (chartHeadline) chartHeadline.textContent = `${m.label}: -`;
       if (chartSub) chartSub.textContent = 'Collecting history samples...';
@@ -3387,7 +3438,9 @@ pub(super) const NODE_REPORT_SCRIPT: &str = r#"
   // 4. On-demand Rescan button (available when served through local Fleet proxy)
   const rescanBtn = document.getElementById('node-rescan-btn');
   const rescanBanner = document.getElementById('node-rescan-banner');
+  const rescanSpinner = document.getElementById('node-rescan-spinner');
   const rescanText = document.getElementById('node-rescan-text');
+  const isHubScanned = (document.body.dataset.scanSource || '') === 'hub';
   let localMeta = null;
   let sshAlias = null;
 
@@ -3416,7 +3469,7 @@ pub(super) const NODE_REPORT_SCRIPT: &str = r#"
       const meta = await resp.json();
       if (!meta || !meta.enabled || !meta.csrf_token) return;
       const alias = resolveAlias(nodeHost, meta);
-      if (!alias) return;
+      if (!alias && !isHubScanned) return;
       localMeta = meta;
       sshAlias = alias;
       rescanBtn.hidden = false;
@@ -3425,30 +3478,40 @@ pub(super) const NODE_REPORT_SCRIPT: &str = r#"
 
   if (rescanBtn) {
     rescanBtn.addEventListener('click', async () => {
-      if (!localMeta || !sshAlias) return;
+      if (!localMeta || (!sshAlias && !isHubScanned)) return;
       rescanBtn.disabled = true;
+      if (rescanSpinner) rescanSpinner.hidden = false;
       if (rescanBanner && rescanText) {
-        rescanText.textContent = `Rescanning packages, NVD, OSV, CISA KEV & EOL on ${nodeHost}... This usually takes 5-20 seconds.`;
+        rescanText.textContent = isHubScanned
+          ? `Triggering Hub-assisted CVE, KEV & EOL scan for ${nodeHost}...`
+          : `Starting CVE, KEV & EOL rescan on ${nodeHost}...`;
         rescanBanner.hidden = false;
       }
       try {
+        const payload = isHubScanned
+          ? { action: 'hub-rescan', host: nodeHost }
+          : { action: 'rescan', host: sshAlias };
         const resp = await fetch('/local/control/action', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             'X-Fleet-Control-Token': localMeta.csrf_token,
           },
-          body: JSON.stringify({ action: 'rescan', host: sshAlias }),
+          body: JSON.stringify(payload),
         });
         const data = await resp.json().catch(() => ({ ok: false, output: `HTTP ${resp.status}` }));
         if (data.ok) {
-          if (rescanText) rescanText.textContent = `Rescan completed on ${nodeHost}. Reloading fresh findings...`;
-          window.setTimeout(() => window.location.reload(), 1200);
+          if (rescanText) {
+            rescanText.textContent = `Rescan started for ${nodeHost}. Fresh findings will appear in ~15-60s (reloading in 12s)...`;
+          }
+          window.setTimeout(() => window.location.reload(), 12000);
         } else {
+          if (rescanSpinner) rescanSpinner.hidden = true;
           if (rescanText) rescanText.textContent = `Rescan failed: ${data.output || 'unknown error'}`;
           rescanBtn.disabled = false;
         }
       } catch (err) {
+        if (rescanSpinner) rescanSpinner.hidden = true;
         if (rescanText) rescanText.textContent = `Rescan error: ${err.message || err}`;
         rescanBtn.disabled = false;
       }
@@ -3989,7 +4052,7 @@ dialog.settings-modal::backdrop {{ background: rgba(0, 0, 0, 0.55); }}
             ver_attr = escape_html(&n.sentinel_version),
             st_cls = st_cls,
             st_lbl = st_lbl,
-            host_href = escaped_host,
+            host_href = escape_html(&encode_url_segment(&n.hostname)),
             host = escaped_host,
             tags = escape_html(&tags),
             cpu = n.cpu_usage_percent,
@@ -4213,8 +4276,8 @@ th {{ background: var(--surface-alt); font-weight: 600; font-size: 0.73rem; text
 tbody tr:last-child td {{ border-bottom: none; }}
 tbody tr:hover {{ background: var(--surface-alt); }}
 .nowrap {{ white-space: nowrap; }}
-.adv-link {{ color: var(--accent); text-decoration: none; font-weight: 600; }}
-.adv-link:hover {{ text-decoration: underline; }}
+.cve-ref-link {{ color: var(--accent); text-decoration: none; font-weight: 600; }}
+.cve-ref-link:hover {{ text-decoration: underline; }}
 .section-head {{ margin: 1.2rem 0 0.55rem; }}
 .section-toggle-btn {{ padding: 0.15rem 0.25rem; margin-inline-start: -0.25rem; border: none; border-radius: 6px; background: transparent; color: var(--text); font: inherit; font-weight: 700; display: inline-flex; align-items: center; gap: 0.4rem; cursor: pointer; text-align: left; }}
 .section-toggle-btn:hover {{ color: var(--accent); }}
@@ -4267,7 +4330,7 @@ tbody tr:hover {{ background: var(--surface-alt); }}
 *:focus, *:focus-visible {{ outline: none; }}
 </style>
 </head>
-<body data-hostname="{host}">
+<body data-hostname="{host}" data-scan-source="{scan_source}">
 <a class="skip-link" href="#main-content">Skip to main content</a>
 <div class="container">
 <header>
@@ -4288,7 +4351,7 @@ tbody tr:hover {{ background: var(--surface-alt); }}
 </header>
 {scan_banner}
 <div id="node-rescan-banner" class="rescan-banner" role="status" aria-live="polite" hidden>
-  <span class="spinner" aria-hidden="true"></span>
+  <span id="node-rescan-spinner" class="spinner" aria-hidden="true"></span>
   <span id="node-rescan-text">Scanning...</span>
 </div>
 <nav class="jump-nav" aria-label="Report sections">
@@ -4368,6 +4431,7 @@ tbody tr:hover {{ background: var(--surface-alt); }}
         theme_init = THEME_INIT_SCRIPT,
         shield_svg = SHIELD_LOGO_SVG,
         host = escape_html(&node.hostname),
+        scan_source = escape_html(node.scan_source.as_deref().unwrap_or("")),
         st_cls = st_cls,
         st_lbl = st_lbl,
         reported_iso = escape_html(&reported_iso),
@@ -4452,7 +4516,7 @@ tbody tr:hover {{ background: var(--surface-alt); }}
         let escaped_id = escape_html(&f.cve_id);
         let id_cell = match advisory_reference_url(&f.cve_id) {
             Some(url) => format!(
-                "<a class=\"adv-link\" href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\"><code>{}</code></a>",
+                "<a class=\"cve-ref-link\" href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\"><code>{}</code></a>",
                 escape_html(&url),
                 escaped_id
             ),

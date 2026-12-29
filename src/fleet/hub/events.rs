@@ -44,7 +44,23 @@ pub(super) fn collect_advisory_keys(report: &FleetNodeReport) -> Vec<String> {
     }
     for ep in &report.endpoints {
         if let Some(days) = ep.tls_cert_days_remaining {
-            if days <= 0 {
+            if days < 0 {
+                keys.push(format!("tls:{}:expired", ep.name));
+            } else if days <= 14 {
+                keys.push(format!("tls:{}:expiring", ep.name));
+            }
+        }
+    }
+    keys
+}
+
+/// Extract only TLS certificate expiry dedup keys so delta heartbeats can deduplicate SSL
+/// alerts without touching CVE/EOL history.
+pub(super) fn collect_tls_advisory_keys(report: &FleetNodeReport) -> Vec<String> {
+    let mut keys = Vec::new();
+    for ep in &report.endpoints {
+        if let Some(days) = ep.tls_cert_days_remaining {
+            if days < 0 {
                 keys.push(format!("tls:{}:expired", ep.name));
             } else if days <= 14 {
                 keys.push(format!("tls:{}:expiring", ep.name));
@@ -323,7 +339,7 @@ pub(super) fn detect_fleet_events_with_seen(
     // Automatic SSL/TLS certificate expiry notifications from endpoint probes.
     for ep in &curr.endpoints {
         if let Some(days) = ep.tls_cert_days_remaining {
-            let (state, severity, title, summary) = if days <= 0 {
+            let (state, severity, title, summary) = if days < 0 {
                 (
                     "expired",
                     "critical",
@@ -339,16 +355,22 @@ pub(super) fn detect_fleet_events_with_seen(
                     ),
                 )
             } else if days <= 14 {
+                let sev = if days <= 3 { "critical" } else { "warning" };
+                let when = if days == 0 {
+                    "within 24h".to_string()
+                } else {
+                    format!("in {days}d")
+                };
                 (
                     "expiring",
-                    "warning",
+                    sev,
                     format!(
-                        "SSL certificate expiring in {}d for {} on {}",
-                        days, ep.name, curr.hostname
+                        "SSL certificate expiring {} for {} on {}",
+                        when, ep.name, curr.hostname
                     ),
                     format!(
-                        "TLS certificate for {} ({}) expires in {} day(s)",
-                        ep.name, ep.url, days
+                        "TLS certificate for {} ({}) expires {}",
+                        ep.name, ep.url, when
                     ),
                 )
             } else {
@@ -360,8 +382,8 @@ pub(super) fn detect_fleet_events_with_seen(
                 None => !old.endpoints.iter().any(|o| {
                     o.name == ep.name
                         && o.tls_cert_days_remaining.is_some_and(|d| {
-                            if days <= 0 {
-                                d <= 0
+                            if days < 0 {
+                                d < 0
                             } else {
                                 d <= 14
                             }

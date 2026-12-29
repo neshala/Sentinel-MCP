@@ -106,7 +106,13 @@ echo "Verifying SHA-256 checksum..."
 (
     cd "$TMP_DIR"
     if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum --ignore-missing -c SHA256SUMS.txt
+        EXPECTED="$(grep " ${ARCHIVE}\$" SHA256SUMS.txt | awk '{print $1}')"
+        ACTUAL="$(sha256sum "$ARCHIVE" | awk '{print $1}')"
+        if [ -z "$EXPECTED" ] || [ "$EXPECTED" != "$ACTUAL" ]; then
+            echo "Error: SHA-256 checksum mismatch for ${ARCHIVE}." >&2
+            exit 1
+        fi
+        echo "${ARCHIVE}: OK"
     elif command -v shasum >/dev/null 2>&1; then
         EXPECTED="$(grep " ${ARCHIVE}\$" SHA256SUMS.txt | awk '{print $1}')"
         ACTUAL="$(shasum -a 256 "$ARCHIVE" | awk '{print $1}')"
@@ -152,13 +158,13 @@ if [ "${SENTINEL_SERVICE:-0}" = "1" ]; then
     if command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload >/dev/null 2>&1; then
         systemctl --user enable --now sentinel-monitor
         if command -v loginctl >/dev/null 2>&1; then
-            loginctl enable-linger "$USER" >/dev/null 2>&1 || true
+            loginctl enable-linger "${USER:-$(id -un)}" >/dev/null 2>&1 || true
         fi
         echo "Enabled and started systemd --user service: sentinel-monitor."
     else
         echo "Note: systemd --user is unavailable in this session."
         echo "Start in background instead:"
-        echo "  nohup ${BIN_DIR}/sentinel-monitor --config ${CFG_DIR}/config.toml run >> /tmp/sentinel-monitor-${USER}.log 2>&1 &"
+        echo "  nohup ${BIN_DIR}/sentinel-monitor --config ${CFG_DIR}/config.toml run >> /tmp/sentinel-monitor-${USER:-$(id -un)}.log 2>&1 &"
     fi
 fi
 

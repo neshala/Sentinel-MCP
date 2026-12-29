@@ -245,15 +245,22 @@ impl RuleEvaluator {
                         } else {
                             AlertSeverity::Warning
                         };
-                        let title = if days <= 0 {
+                        let title = if days < 0 {
                             format!("TLS Certificate Expired: {}", res.name)
                         } else {
                             format!("TLS Certificate Expiring Soon: {}", res.name)
                         };
-                        let summary = if days <= 0 {
+                        let summary = if days < 0 {
                             format!(
-                                "TLS certificate for '{}' ({}) expired ({} days remaining)",
-                                res.name, res.url, days
+                                "TLS certificate for '{}' ({}) expired {} day(s) ago",
+                                res.name,
+                                res.url,
+                                days.abs()
+                            )
+                        } else if days == 0 {
+                            format!(
+                                "TLS certificate for '{}' ({}) expires within 24 hours (warning threshold {} days)",
+                                res.name, res.url, tls_warn_days
                             )
                         } else {
                             format!(

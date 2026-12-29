@@ -1,11 +1,11 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use reqwest::Client;
 use serde::Deserialize;
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tokio::task::JoinSet;
 use tracing::warn;
 
@@ -32,6 +32,58 @@ pub fn nvd_cache_ttl_secs() -> u64 {
 
 type NvdCacheMap = HashMap<(String, String), (Instant, Vec<CveFinding>)>;
 static NVD_CPE_CACHE: LazyLock<Mutex<NvdCacheMap>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Process-global NVD 2.0 rolling-window rate limiter shared across concurrent and consecutive
+/// scans (5 req / 30.5s without API key; 45 req / 30.5s with API key).
+static NVD_RATE_LIMITER: LazyLock<AsyncMutex<VecDeque<Instant>>> =
+    LazyLock::new(|| AsyncMutex::new(VecDeque::new()));
+
+async fn await_nvd_rate_slot(has_api_key: bool) {
+    let window = Duration::from_millis(30_500);
+    let max_requests = if has_api_key { 45 } else { 5 };
+    let min_spacing = if has_api_key {
+        Duration::from_millis(120)
+    } else {
+        Duration::from_millis(350)
+    };
+
+    loop {
+        let sleep_dur = {
+            let mut timestamps = NVD_RATE_LIMITER.lock().await;
+            let now = Instant::now();
+            while let Some(&front) = timestamps.front() {
+                if now.duration_since(front) >= window {
+                    timestamps.pop_front();
+                } else {
+                    break;
+                }
+            }
+            if timestamps.len() < max_requests {
+                if let Some(&last) = timestamps.back() {
+                    let elapsed = now.duration_since(last);
+                    if elapsed < min_spacing {
+                        Some(min_spacing - elapsed)
+                    } else {
+                        timestamps.push_back(now);
+                        None
+                    }
+                } else {
+                    timestamps.push_back(now);
+                    None
+                }
+            } else if let Some(&oldest) = timestamps.front() {
+                let wait = window.saturating_sub(now.duration_since(oldest));
+                Some(wait.max(Duration::from_millis(100)))
+            } else {
+                None
+            }
+        };
+        match sleep_dur {
+            Some(dur) => tokio::time::sleep(dur).await,
+            None => return,
+        }
+    }
+}
 
 /// Result of querying NVD 2.0 across all discovered runtimes, including how many
 /// runtime queries failed or were rate-limited after retries.
@@ -349,9 +401,9 @@ pub async fn query_nvd_runtimes_with_stats(
 
     let sem = Arc::new(Semaphore::new(max_conc));
     let mut join_set = JoinSet::new();
-    let pace_no_key = api_key_owned.is_none() && !is_local_mock;
+    let has_api_key = api_key_owned.is_some();
 
-    for (idx, target) in uncached_targets.into_iter().enumerate() {
+    for target in uncached_targets {
         let client = client.clone();
         let base = base.clone();
         let api_key = api_key_owned.clone();
@@ -361,15 +413,8 @@ pub async fn query_nvd_runtimes_with_stats(
 
         join_set.spawn(async move {
             let _permit = sem.acquire_owned().await.ok();
-            // Respect NVD's 5 req / 30s unauthenticated rolling window: allow a small burst
-            // for the first 4 targets, then pace at 6.2s per request so we never hit 429/403.
-            if pace_no_key && idx > 0 {
-                let delay = if idx < 4 {
-                    Duration::from_millis(450)
-                } else {
-                    Duration::from_millis(6_200)
-                };
-                tokio::time::sleep(delay).await;
+            if !is_local_mock {
+                await_nvd_rate_slot(has_api_key).await;
             }
             let cpe_key = (base.clone(), target.cpe_name());
             let res = fetch_nvd_for_target(

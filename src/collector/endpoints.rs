@@ -199,7 +199,7 @@ pub async fn probe_tls_cert_days_remaining(url: &str, max_wait: Duration) -> Opt
     let leaf = tls_stream.get_ref().1.peer_certificates()?.first()?;
     let not_after = parse_x509_not_after_timestamp(leaf.as_ref())?;
     let now = Utc::now().timestamp();
-    let days = (not_after - now) / 86_400;
+    let days = (not_after - now).div_euclid(86_400);
 
     if let Ok(mut guard) = cache.lock() {
         if guard.len() >= TLS_CERT_CACHE_MAX_ENTRIES && !guard.contains_key(&key) {
