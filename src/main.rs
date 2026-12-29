@@ -68,6 +68,16 @@ async fn main() -> Result<()> {
                 cmd_alert_test(&config_path, explicit_config, channel.as_deref()).await
             }
         },
+        Command::About => {
+            println!("Sentinel-Monitor v{}", env!("CARGO_PKG_VERSION"));
+            println!("Lightweight, non-root Linux server monitor, CVE/KEV/EOL watcher & read-only MCP server");
+            println!();
+            println!("Author:     Nenad Milosavljevic");
+            println!("GitHub:     https://github.com/neshala");
+            println!("Repository: https://github.com/neshala/sentinel-monitor");
+            println!("License:    MIT");
+            Ok(())
+        }
     }
 }
 
@@ -599,6 +609,7 @@ async fn cmd_hub(path: &Path) -> Result<()> {
             ingest_token,
             hmac_secret,
             cfg.security.nvd_api_key.clone(),
+            cfg.security.ignore_cves.clone(),
             stale_after,
             hub_alerts,
             hub_ct,

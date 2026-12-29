@@ -96,6 +96,8 @@ extra_runtime_commands = [
   "node -v",
   "openssl version",
 ]
+# Optional list of CVE/advisory IDs to suppress (accepted risk or distro-backported).
+ignore_cves = []
 # Keywords for tracking emerging AI, MCP, and supply-chain vulnerabilities.
 watchlist_keywords = [
   "mcp",

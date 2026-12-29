@@ -552,6 +552,7 @@ pub async fn scan_remote_inventory_for_hub(
     inventory: &[InventoryPackage],
     os_target: Option<&(String, String)>,
     nvd_api_key: Option<&str>,
+    ignore_cves: &[String],
     now_secs: i64,
 ) -> Result<(Vec<CveFinding>, Vec<EolCheckResult>, bool), String> {
     let today = Utc::now().date_naive();
@@ -633,6 +634,16 @@ pub async fn scan_remote_inventory_for_hub(
 
     let mut findings = osv_res?;
     findings.extend(nvd_outcome.findings);
+    if !ignore_cves.is_empty() {
+        let ignored: std::collections::HashSet<String> = ignore_cves
+            .iter()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !ignored.is_empty() {
+            findings.retain(|f| !ignored.contains(&f.cve_id.trim().to_ascii_uppercase()));
+        }
+    }
     sanitize_and_prioritize_findings(&mut findings);
     sanitize_eol_results(&mut eol_results);
     let scan_complete = nvd_outcome.failed_targets == 0 && !kev_ids.is_empty();

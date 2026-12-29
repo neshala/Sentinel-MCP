@@ -2,6 +2,18 @@
 
 All notable changes to Sentinel-Monitor are documented in this file.
 
+## [0.6.24] - 2026-12-29
+
+### Added
+- **CLI `about` Command (`sentinel-monitor about`):** Displays version, project description, author (`Nenad Milosavljevic`), GitHub profile, repository URL, and license.
+- **Quick Docker Fleet Demo in README (`README.md`):** Added a concise quick-start section showing how to spin up the local 1-Hub + 2-agent Docker Compose demo in `examples/docker-demo/docker-compose.yml`.
+
+### Fixed
+- **Clear Sticky Hub Scan Banner on Online Nodes (`src/fleet/hub/mod.rs`, `src/fleet/hub/html.rs`):** Delta heartbeats (`security_unchanged = true`) no longer keep `scan_source = "hub"` stuck permanently after a transient NVD rate limit; once a node completes a clean local scan with internet access, the Hub clears its cached offline inventory and restores local Rescan mode.
+- **Hub-Side `ignore_cves` Enforcement (`src/security/mod.rs`, `src/fleet/hub/mod.rs`, `config.example.toml`):** Hub-scanned offline nodes now respect the Hub's `[security] ignore_cves` suppression list, and `ignore_cves` is documented in `config.example.toml`.
+- **Single-Host Upgrade Button Toast & Narrow-Viewport Controls (`src/fleet/hub/html.rs`):** Removed the stale `#ctrl-output-wrap` panel opening from the per-row upgrade button (now toast-only) and added `flex-wrap: wrap` to `.refresh-controls` for narrow viewports.
+- **Updated Default Ansible Playbook Version (`deploy/ansible/playbook.yml`):** Updated default `sentinel_version` to `v0.6.24`.
+
 ## [0.6.23] - 2026-12-29
 
 ### Added

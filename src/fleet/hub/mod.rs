@@ -140,6 +140,7 @@ struct IngestState {
     storage: Storage,
     hmac_secret: Option<Arc<String>>,
     nvd_api_key: Option<Arc<String>>,
+    ignore_cves: Arc<Vec<String>>,
     stale_after_secs: i64,
     last_agg_ts: Arc<std::sync::atomic::AtomicI64>,
     last_node_ts: Arc<Mutex<HashMap<String, i64>>>,
@@ -488,6 +489,7 @@ pub fn build_hub_router(
         ingest_token,
         hmac_secret,
         None,
+        Vec::new(),
         stale_after_secs,
         None,
         ct,
@@ -502,6 +504,7 @@ pub fn build_hub_router_with_alerts(
     ingest_token: String,
     hmac_secret: Option<String>,
     nvd_api_key: Option<String>,
+    ignore_cves: Vec<String>,
     stale_after_secs: i64,
     alerts: Option<Arc<AlertEngine>>,
     ct: CancellationToken,
@@ -532,6 +535,7 @@ pub fn build_hub_router_with_alerts(
         storage,
         hmac_secret: hmac_secret.filter(|s| !s.trim().is_empty()).map(Arc::new),
         nvd_api_key: nvd_api_key.filter(|s| !s.trim().is_empty()).map(Arc::new),
+        ignore_cves: Arc::new(ignore_cves),
         stale_after_secs,
         last_agg_ts: Arc::new(std::sync::atomic::AtomicI64::new(0)),
         last_node_ts: Arc::new(Mutex::new(HashMap::new())),
@@ -601,6 +605,7 @@ pub async fn serve_hub(
     ingest_token: String,
     hmac_secret: Option<String>,
     nvd_api_key: Option<String>,
+    ignore_cves: Vec<String>,
     stale_after_secs: i64,
     alerts: Option<Arc<AlertEngine>>,
     ct: CancellationToken,
@@ -612,6 +617,7 @@ pub async fn serve_hub(
         ingest_token,
         hmac_secret,
         nvd_api_key,
+        ignore_cves,
         stale_after_secs,
         alerts.clone(),
         ct.clone(),
@@ -840,6 +846,7 @@ async fn handle_ingest(
     let hub_scan_sem = state.hub_scan_sem.clone();
     let hub_scan_client = state.hub_scan_client.clone();
     let nvd_api_key_for_hub_scan = state.nvd_api_key.clone();
+    let ignore_cves_for_hub_scan = state.ignore_cves.clone();
     let alerts_engine = state.alerts.clone();
     let storage_for_hub_scan = state.storage.clone();
     let alerts_for_hub_scan = state.alerts.clone();
@@ -906,6 +913,16 @@ async fn handle_ingest(
                     (offline_inv.clone(), offline_os.clone()),
                 );
             }
+        } else if !report.security_unchanged
+            && report.security_scan_completed
+            && report.scan_error.is_none()
+            && report.scan_source.as_deref() != Some("hub")
+        {
+            // Node completed a clean local scan with internet access; evict any stale
+            // offline inventory so it is no longer treated as Hub-scanned.
+            if let Ok(mut inv_map) = offline_inventories.lock() {
+                inv_map.remove(&report.hostname);
+            }
         }
 
         // If this node is offline/air-gapped, Hub-delegated (`scan_via_hub = true`), or just
@@ -915,8 +932,7 @@ async fn handle_ingest(
             let hub_delegated = !offline_inv.is_empty()
                 || report.scan_source.as_deref() == Some("hub")
                 || report.scan_error.is_some()
-                || !report.security_scan_completed
-                || (report.eol_findings.is_empty() && !prev_stored.eol_findings.is_empty());
+                || !report.security_scan_completed;
             if prev_stored.scan_source.as_deref() == Some("hub") && hub_delegated {
                 report.critical_cves = prev_stored.critical_cves;
                 report.high_cves = prev_stored.high_cves;
@@ -1055,6 +1071,7 @@ async fn handle_ingest(
                 hub_scan_sem,
                 in_flight_hub_scans,
                 nvd_api_key_for_hub_scan,
+                ignore_cves_for_hub_scan,
                 target_host,
                 inv,
                 os_target,
@@ -1087,6 +1104,7 @@ fn spawn_hub_side_scan(
     hub_scan_sem: Arc<tokio::sync::Semaphore>,
     in_flight_hub_scans: Arc<Mutex<std::collections::HashSet<String>>>,
     nvd_api_key: Option<Arc<String>>,
+    ignore_cves: Arc<Vec<String>>,
     target_host: String,
     inv: Vec<crate::models::InventoryPackage>,
     os_target: Option<(String, String)>,
@@ -1112,6 +1130,7 @@ fn spawn_hub_side_scan(
             &inv,
             os_target.as_ref(),
             nvd_api_key.as_deref().map(String::as_str),
+            &ignore_cves,
             scan_now,
         )
         .await
@@ -1309,6 +1328,7 @@ async fn handle_hub_rescan(
             state.hub_scan_sem.clone(),
             state.in_flight_hub_scans.clone(),
             state.nvd_api_key.clone(),
+            state.ignore_cves.clone(),
             host.clone(),
             inv,
             os,

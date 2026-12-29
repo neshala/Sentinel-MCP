@@ -2472,11 +2472,6 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
         sp.className = 'spinner';
         sp.setAttribute('aria-hidden', 'true');
         upBtn.replaceChildren(sp);
-        if (ctrlOutputWrap) {
-          ctrlOutputWrap.hidden = false;
-          ctrlOutputWrap.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-        }
-        if (ctrlOutputPre) ctrlOutputPre.focus({ preventScroll: true });
         const ok = await runFleetAction('upgrade', alias);
         if (ok) {
           codeVer.textContent = HUB_VERSION;
@@ -3785,7 +3780,7 @@ h1 {{ margin: 0; font-size: 1.18rem; font-weight: 700; letter-spacing: -0.015em;
 .toolbar {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.6rem; margin-bottom: 0.5rem; }}
 .search-wrap {{ display: flex; align-items: center; gap: 0.65rem; flex: 1 1 280px; }}
 .search-wrap input {{ inline-size: min(340px, 100%); padding: 0.38rem 0.7rem; border: 1px solid var(--control-border); border-radius: 7px; background: var(--surface); color: var(--text); font-size: 0.84rem; }}
-.refresh-controls {{ display: flex; align-items: center; gap: 0.45rem; }}
+.refresh-controls {{ display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem; }}
 .filter-status {{ margin: 0; font-size: 0.8rem; color: var(--muted); white-space: nowrap; }}
 .table-wrapper {{ overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); content-visibility: auto; contain-intrinsic-size: auto 460px; scroll-padding-top: 2.5rem; }}
 .chart-card {{ background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 0.6rem 0.85rem 0.45rem; margin-bottom: 0.65rem; }}
@@ -4609,7 +4604,7 @@ tbody tr:hover {{ background: var(--surface-alt); }}
                 escape_html(err)
             )
         } else if node.scan_source.as_deref() == Some("hub") {
-            "<div class=\"scan-banner\" role=\"status\">Security advisories scanned by the Fleet Hub on behalf of this offline/air-gapped server.</div>".to_string()
+            "<div class=\"scan-banner\" role=\"status\">Security advisories scanned by the Fleet Hub (offline/air-gapped or scan_via_hub enabled).</div>".to_string()
         } else if !node.security_scan_completed && node.top_cves.is_empty() {
             "<div class=\"scan-banner\" role=\"status\">Initial CVE &amp; EOL security scan is still running on this server. Results will appear automatically once the scan finishes.</div>".to_string()
         } else {

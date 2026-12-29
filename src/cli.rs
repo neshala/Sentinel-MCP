@@ -115,6 +115,9 @@ pub enum Command {
         #[command(subcommand)]
         action: AlertCommand,
     },
+
+    /// Display version, author, and GitHub repository information
+    About,
 }
 
 #[derive(Debug, Subcommand)]

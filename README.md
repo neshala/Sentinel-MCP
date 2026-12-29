@@ -367,6 +367,21 @@ Then run:
 
 ---
 
+## Quick Docker Fleet Demo
+
+Want to try the Fleet Hub dashboard locally without touching production servers? Spin up a 1-Hub + 2-agent stack with Docker Compose:
+
+```bash
+cd examples/docker-demo
+docker compose up -d
+# Open the live Fleet Hub dashboard (Bearer token is configured in docker-compose.yml):
+curl -H "Authorization: Bearer demo-read-token-change-me" http://127.0.0.1:8790/api/v1/nodes
+```
+
+Stop and clean up with `docker compose down -v`. See [examples/docker-demo/docker-compose.yml](examples/docker-demo/docker-compose.yml) to customize tokens, tags, or webhooks.
+
+---
+
 ## Development & Testing
 
 ```bash
