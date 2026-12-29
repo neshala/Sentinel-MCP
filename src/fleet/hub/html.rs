@@ -2771,7 +2771,6 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     if (Array.isArray(rawAckActive)) {
       ackActiveKeys = new Set(rawAckActive.filter((k) => typeof k === 'string'));
     }
-  } catch (_e) {}
   } catch (_e) {
     ackEventId = 0;
   }

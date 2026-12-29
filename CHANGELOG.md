@@ -2,6 +2,11 @@
 
 All notable changes to Sentinel-Monitor are documented in this file.
 
+## [0.6.22] - 2026-12-29
+
+### Fixed
+- **Fleet Dashboard JS Syntax Hotfix (`src/fleet/hub/html.rs`):** Removed a duplicate `catch` clause introduced in `v0.6.21` inside `FLEET_OVERVIEW_SCRIPT` that prevented the Fleet Overview inline script (historical chart, live refresh, and controls) from executing.
+
 ## [0.6.21] - 2026-12-29
 
 ### Fixed
