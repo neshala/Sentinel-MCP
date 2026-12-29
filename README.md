@@ -10,6 +10,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="License: MIT"></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-1.88%2B-orange?style=flat-square" alt="Rust"></a>
   <a href="DEPLOY.md"><img src="https://img.shields.io/badge/linux-x86__64%20%7C%20aarch64%20(musl)-lightgrey?style=flat-square" alt="Platform"></a>
+  <a href="https://www.tensorblock.co/mcp/servers/github-neshala-sentinel-monitor-7ef78f3f"><img src="https://mcp-index.tensorblock.co/v1/servers/github-neshala-sentinel-monitor-7ef78f3f/badge.svg" alt="Indexed on TensorBlock MCP Index" /></a>
 </p>
 
 **Sentinel-Monitor** is a lightweight (~13 MiB static binary / ~6 MiB compressed, ~11-18 MiB RAM), single-binary, **strictly non-root** Linux server monitor and **real-time CVE / security watcher** written in **Rust**.
