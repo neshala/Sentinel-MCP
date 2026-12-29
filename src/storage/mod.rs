@@ -2058,7 +2058,20 @@ fn private_local_fallback_path(requested: &Path) -> Option<PathBuf> {
     #[cfg(not(unix))]
     let dir_name = "sentinel-monitor".to_string();
 
-    let tmp_dir = std::env::temp_dir().join(dir_name);
+    // Prefer persistent `/var/tmp` over RAM-backed `/tmp` (tmpfs) on Unix so NFS fallback
+    // databases survive server reboots when local disk storage is available.
+    #[cfg(unix)]
+    {
+        let var_tmp = PathBuf::from("/var/tmp").join(&dir_name);
+        if Path::new("/var/tmp").is_dir()
+            && !is_network_filesystem(&var_tmp)
+            && ensure_verified_private_dir(&var_tmp).is_ok()
+        {
+            return Some(var_tmp.join(&safe_name));
+        }
+    }
+
+    let tmp_dir = std::env::temp_dir().join(&dir_name);
     if is_network_filesystem(&tmp_dir) {
         return None;
     }

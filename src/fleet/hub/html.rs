@@ -2758,12 +2758,20 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
   const alertLive = document.getElementById('fleet-alert-live');
   const BASE_TITLE = document.title;
   const ACK_KEY = 'sentinel_fleet_ack_event_id';
+  const ACK_ACTIVE_KEY = 'sentinel_fleet_ack_active_keys';
 
   let latestEventId = 0;
   let lastToastedEventId = null;
+  let currentUrgentKeys = [];
   let ackEventId = 0;
+  let ackActiveKeys = new Set();
   try {
     ackEventId = Number(window.localStorage.getItem(ACK_KEY) || '0') || 0;
+    const rawAckActive = JSON.parse(window.localStorage.getItem(ACK_ACTIVE_KEY) || '[]');
+    if (Array.isArray(rawAckActive)) {
+      ackActiveKeys = new Set(rawAckActive.filter((k) => typeof k === 'string'));
+    }
+  } catch (_e) {}
   } catch (_e) {
     ackEventId = 0;
   }
@@ -2871,7 +2879,9 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
 
     const unreadEvents = events.filter((e) => Number(e.id || 0) > ackEventId);
     const urgentActive = activeIssues.filter((i) => Boolean(i.urgent));
-    const badgeCount = unreadEvents.length + urgentActive.length;
+    currentUrgentKeys = urgentActive.map((i) => String(i.key || i.title || ''));
+    const unreadUrgent = urgentActive.filter((i) => !ackActiveKeys.has(String(i.key || i.title || '')));
+    const badgeCount = unreadEvents.length + unreadUrgent.length;
 
     const alertsSr = document.getElementById('fleet-alerts-sr');
     if (alertsBadge && alertsBtn) {
@@ -2911,8 +2921,10 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
         empty.textContent = 'No stale servers, failed checks, or active CISA KEVs.';
         frag.appendChild(empty);
       } else {
-        for (const issue of activeIssues) {
-          frag.appendChild(renderAlertRow(issue, Boolean(issue.urgent)));
+        const sortedIssues = activeIssues.slice().sort((a, b) => Number(Boolean(b.urgent)) - Number(Boolean(a.urgent)));
+        for (const issue of sortedIssues) {
+          const isUnreadUrgent = Boolean(issue.urgent) && !ackActiveKeys.has(String(issue.key || issue.title || ''));
+          frag.appendChild(renderAlertRow(issue, isUnreadUrgent));
         }
       }
       alertsActiveList.replaceChildren(frag);
@@ -2982,7 +2994,13 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
   if (alertsMarkReadBtn) {
     alertsMarkReadBtn.addEventListener('click', () => {
       ackEventId = Math.max(ackEventId, latestEventId);
-      try { window.localStorage.setItem(ACK_KEY, String(ackEventId)); } catch (_e) {}
+      for (const k of currentUrgentKeys) {
+        if (k) ackActiveKeys.add(k);
+      }
+      try {
+        window.localStorage.setItem(ACK_KEY, String(ackEventId));
+        window.localStorage.setItem(ACK_ACTIVE_KEY, JSON.stringify(Array.from(ackActiveKeys).slice(-64)));
+      } catch (_e) {}
       void fetchAlerts();
     });
   }

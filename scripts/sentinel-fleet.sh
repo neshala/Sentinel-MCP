@@ -984,7 +984,7 @@ remote_agent_action() {
                     if command -v systemctl >/dev/null 2>&1 && systemctl --user status sentinel-monitor >/dev/null 2>&1; then
                         systemctl --user restart sentinel-monitor >/dev/null 2>&1 || true
                     else
-                        pkill -f \"sentinel-monitor.* run\" 2>/dev/null || true
+                        pkill -x sentinel-monitor 2>/dev/null || true
                         sleep 1
                         nohup \"\$HOME/.local/bin/sentinel-monitor\" --config \"\$HOME/.config/sentinel-monitor/config.toml\" run </dev/null >> \"\$HOME/.local/share/sentinel-monitor/sentinel.log\" 2>&1 &
                     fi

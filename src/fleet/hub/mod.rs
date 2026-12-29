@@ -624,6 +624,8 @@ pub async fn serve_hub(
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(60));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut recorded_stale: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             loop {
                 tokio::select! {
                     _ = ct_w.cancelled() => break,
@@ -636,9 +638,28 @@ pub async fn serve_hub(
                         .unwrap_or_default();
                         let now = Utc::now().timestamp();
                         let mut pending = Vec::new();
+                        let mut new_events: Vec<FleetAlertEvent> = Vec::new();
                         for n in summaries {
                             let age = now.saturating_sub(n.reported_at);
                             if age > stale_after_secs {
+                                let title = format!("Fleet node offline/stale: {}", n.hostname);
+                                let summary = format!(
+                                    "No telemetry received from {} for {} minutes (threshold {}s)",
+                                    n.hostname,
+                                    age / 60,
+                                    stale_after_secs
+                                );
+                                if recorded_stale.insert(n.hostname.clone()) {
+                                    new_events.push(FleetAlertEvent {
+                                        id: 0,
+                                        created_at: now,
+                                        hostname: n.hostname.clone(),
+                                        severity: "critical".to_string(),
+                                        category: "endpoint".to_string(),
+                                        title: title.clone(),
+                                        summary: summary.clone(),
+                                    });
+                                }
                                 pending.push(PendingAlert {
                                     rule_key: format!("fleet:stale:{}", n.hostname),
                                     payload: AlertPayload {
@@ -647,13 +668,8 @@ pub async fn serve_hub(
                                         server: n.hostname.clone(),
                                         category: AlertCategory::Endpoint,
                                         severity: AlertSeverity::Critical,
-                                        title: format!("Fleet node offline/stale: {}", n.hostname),
-                                        summary: format!(
-                                            "No telemetry received from {} for {} minutes (threshold {}s)",
-                                            n.hostname,
-                                            age / 60,
-                                            stale_after_secs
-                                        ),
+                                        title,
+                                        summary,
                                         details: json!({
                                             "hostname": n.hostname,
                                             "last_seen_at": n.reported_at,
@@ -662,7 +678,27 @@ pub async fn serve_hub(
                                         }),
                                     },
                                 });
+                            } else if recorded_stale.remove(&n.hostname) {
+                                new_events.push(FleetAlertEvent {
+                                    id: 0,
+                                    created_at: now,
+                                    hostname: n.hostname.clone(),
+                                    severity: "info".to_string(),
+                                    category: "endpoint".to_string(),
+                                    title: format!("Fleet node back online: {}", n.hostname),
+                                    summary: format!(
+                                        "{} resumed sending telemetry to the Fleet Hub.",
+                                        n.hostname
+                                    ),
+                                });
                             }
+                        }
+                        if !new_events.is_empty() {
+                            let st_ev = storage_w.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = st_ev.insert_fleet_events(&new_events);
+                            })
+                            .await;
                         }
                         if !pending.is_empty() {
                             engine.dispatch_all(pending);

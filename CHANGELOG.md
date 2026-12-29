@@ -2,6 +2,15 @@
 
 All notable changes to Sentinel-Monitor are documented in this file.
 
+## [0.6.21] - 2026-12-29
+
+### Fixed
+- **Non-Systemd Async Rescan Self-Kill Fix (`scripts/sentinel-fleet.sh`):** Replaced `pkill -f "sentinel-monitor.* run"` with `pkill -x sentinel-monitor` inside the background `rescan` wrapper so non-systemd hosts no longer terminate their own `sh -c` restart script before relaunching the daemon.
+- **Fleet Alerts Panel Visibility & Mark-All-Read (`src/fleet/hub/mod.rs`, `src/fleet/hub/html.rs`):**
+  - Stale/offline transitions (`Fleet node offline/stale`) and recoveries (`Fleet node back online`) are now recorded directly in `fleet_events` so they appear immediately at the top of **Recent Events**.
+  - Urgent active issues are now sorted to the top of **Active Fleet Issues**, and clicking **Mark all read** acknowledges currently visible urgent issue keys in addition to recent events so the header badge clears cleanly.
+- **Persistent `/var/tmp` Fallback for NFS SQLite (`src/storage/mod.rs`):** When `sqlite_path` resides on an NFS/SMB mount, local fallback now prefers persistent `/var/tmp/sentinel-monitor-<uid>` over RAM-backed `/tmp` so metrics and alert history survive server reboots.
+
 ## [0.6.20] - 2026-12-29
 
 ### Fixed & Security
