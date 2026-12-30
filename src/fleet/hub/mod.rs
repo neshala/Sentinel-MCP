@@ -524,7 +524,14 @@ pub fn build_hub_router_with_alerts(
     oauth_state: Option<crate::mcp::oauth::OAuthState>,
     ct: CancellationToken,
 ) -> Router {
-    let http_config = StreamableHttpServerConfig::default().with_cancellation_token(ct);
+    let mut http_config = StreamableHttpServerConfig::default().with_cancellation_token(ct);
+    http_config.legacy_session_mode = false;
+    http_config.json_response = true;
+    if let Some(ref oauth) = oauth_state {
+        if let Some(host) = oauth.issuer_host() {
+            http_config.allowed_hosts.push(host);
+        }
+    }
     let mcp_server = FleetMcpServer::new(storage.clone(), stale_after_secs);
     let mcp_service: StreamableHttpService<FleetMcpServer, LocalSessionManager> =
         StreamableHttpService::new(
@@ -1866,7 +1873,7 @@ async fn handle_fleet_report(State(state): State<ReadState>) -> Html<String> {
 
 async fn hub_auth_middleware(
     State(auth): State<HubAuthState>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
     use axum::http::Method;
@@ -1901,7 +1908,32 @@ async fn hub_auth_middleware(
             if let Ok(mut limiter) = auth.rate_limiter.lock() {
                 limiter.clear(client_ip);
             }
+            let is_mcp = auth.oauth.is_some() || req.uri().path() == "/mcp";
+            let method = req.method().clone();
+            if is_mcp && method == Method::POST {
+                // Ensure remote MCP clients sending `Accept: application/json` or `*/*`
+                // are not rejected with 406 by rmcp's strict dual-media-type check.
+                let accept_ok = req
+                    .headers()
+                    .get(header::ACCEPT)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.contains("application/json") && s.contains("text/event-stream"))
+                    .unwrap_or(false);
+                if !accept_ok {
+                    req.headers_mut().insert(
+                        header::ACCEPT,
+                        HeaderValue::from_static("application/json, text/event-stream"),
+                    );
+                }
+            }
             let mut resp = next.run(req).await;
+            if is_mcp {
+                info!(
+                    method = %method,
+                    status = resp.status().as_u16(),
+                    "handled Fleet MCP HTTP request"
+                );
+            }
             if auth.oauth.is_some() {
                 crate::mcp::oauth::attach_cors_headers(&mut resp);
             }

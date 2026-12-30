@@ -161,7 +161,14 @@ pub fn build_http_router_with_oauth(
     oauth_state: Option<OAuthState>,
     ct: CancellationToken,
 ) -> Router {
-    let http_config = StreamableHttpServerConfig::default().with_cancellation_token(ct);
+    let mut http_config = StreamableHttpServerConfig::default().with_cancellation_token(ct);
+    http_config.legacy_session_mode = false;
+    http_config.json_response = true;
+    if let Some(ref oauth) = oauth_state {
+        if let Some(host) = oauth.issuer_host() {
+            http_config.allowed_hosts.push(host);
+        }
+    }
     let report_server = server.clone();
     let mcp_service: StreamableHttpService<SentinelMcpServer, LocalSessionManager> =
         StreamableHttpService::new(
@@ -304,7 +311,7 @@ fn extract_client_ip(req: &Request) -> IpAddr {
 
 async fn bearer_auth_middleware(
     State(auth): State<AuthState>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
     use axum::http::Method;
@@ -338,6 +345,20 @@ async fn bearer_auth_middleware(
         Some(token) if auth.verify_token(token) => {
             if let Ok(mut limiter) = auth.rate_limiter.lock() {
                 limiter.clear(client_ip);
+            }
+            if req.uri().path() == "/mcp" && req.method() == Method::POST {
+                let accept_ok = req
+                    .headers()
+                    .get(header::ACCEPT)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.contains("application/json") && s.contains("text/event-stream"))
+                    .unwrap_or(false);
+                if !accept_ok {
+                    req.headers_mut().insert(
+                        header::ACCEPT,
+                        HeaderValue::from_static("application/json, text/event-stream"),
+                    );
+                }
             }
             let mut resp = next.run(req).await;
             if auth.oauth.is_some() {

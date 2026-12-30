@@ -167,6 +167,34 @@ impl OAuthState {
         HeaderValue::from_str(&val).unwrap_or_else(|_| HeaderValue::from_static("Bearer"))
     }
 
+    /// Extract the authority/hostname from `issuer_url` so `rmcp`'s DNS rebinding protection
+    /// (`StreamableHttpServerConfig::allowed_hosts`) permits requests to the public MCP hostname.
+    pub fn issuer_host(&self) -> Option<String> {
+        let rest = self
+            .issuer_url
+            .strip_prefix("https://")
+            .or_else(|| self.issuer_url.strip_prefix("http://"))?;
+        let authority = rest.split('/').next()?.trim();
+        if authority.is_empty() {
+            return None;
+        }
+        // Strip port when present so both `host` and `host:443` match rmcp's portless host check.
+        let host = if authority.starts_with('[') {
+            authority
+                .split(']')
+                .next()
+                .map(|s| format!("{s}]"))
+                .unwrap_or_else(|| authority.to_string())
+        } else {
+            authority.split(':').next().unwrap_or(authority).to_string()
+        };
+        if host.is_empty() {
+            None
+        } else {
+            Some(host)
+        }
+    }
+
     /// Verify a presented OAuth 2.1 Bearer access token against SQLite `oauth_tokens`.
     pub fn verify_access_token(&self, token: &str) -> bool {
         if !token.starts_with("sm_at_") || token.len() < 32 || token.len() > 160 {
@@ -400,7 +428,7 @@ async fn handle_authorize_get(State(state): State<OAuthState>, uri: Uri) -> Resp
         .get("code_challenge_method")
         .map(String::as_str)
         .unwrap_or("");
-    let req_state = params.get("state").cloned().filter(|s| s.len() <= 512);
+    let req_state = params.get("state").cloned().filter(|s| s.len() <= 8192);
     let _scope = params
         .get("scope")
         .map(String::as_str)
@@ -792,11 +820,12 @@ button {{ flex: 1; padding: 0.55rem 0.9rem; border-radius: 8px; font-size: 0.88r
         csrf = escape_html(csrf_token),
     );
     let mut resp = Html(html).into_response();
-    // Override form-action so this consent page can POST to itself.
+    // Omit `form-action` on the OAuth consent page because browsers enforce `form-action`
+    // across cross-origin 302 redirects after form submission (blocking the OAuth callback).
     resp.headers_mut().insert(
         HeaderName::from_static("content-security-policy"),
         HeaderValue::from_static(
-            "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+            "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
         ),
     );
     resp
@@ -839,7 +868,7 @@ fn oauth_json_error(status: StatusCode, code: &str, desc: &str) -> Response {
 
 fn is_valid_redirect_uri(uri: &str) -> bool {
     if uri.is_empty()
-        || uri.len() > 512
+        || uri.len() > 2048
         || uri.contains('#')
         || uri.chars().any(|c| c.is_control() || c.is_whitespace())
     {

@@ -2,6 +2,14 @@
 
 All notable changes to Sentinel-Monitor are documented in this file.
 
+## [0.6.28] - 2026-12-30
+
+### Fixed
+- **Remote MCP & OAuth 2.1 Compatibility for Gemini Desktop / Cloud MCP Clients (`src/mcp/oauth.rs`, `src/fleet/hub/mod.rs`, `src/mcp/http.rs`):**
+  - Automatically adds the configured `oauth.issuer_url` hostname to `rmcp`'s `StreamableHttpServerConfig::allowed_hosts` so reverse-proxied public HTTPS hostnames are accepted instead of returning `403 Forbidden: Host header is not allowed`.
+  - Switched Streamable HTTP MCP servers to stateless JSON responses (`legacy_session_mode = false`, `json_response = true`) and normalized `Accept` headers on `POST /mcp` so remote clients sending `Accept: application/json` or `*/*` never hit `406 Not Acceptable`.
+  - Removed `form-action 'self'` from the `/oauth/authorize` consent page CSP so browsers allow cross-origin `302` redirects to OAuth client callback URLs, and raised OAuth `state` (8 KiB) and `redirect_uri` (2 KiB) caps for long encrypted provider state tokens.
+
 ## [0.6.27] - 2026-12-30
 
 ### Added
