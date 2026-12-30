@@ -228,7 +228,12 @@ fn walk_lockfiles(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<Path
         if ft.is_file() {
             if matches!(
                 name_str,
-                "Cargo.lock" | "package-lock.json" | "composer.lock"
+                "Cargo.lock"
+                    | "package-lock.json"
+                    | "composer.lock"
+                    | "requirements.txt"
+                    | "poetry.lock"
+                    | "go.mod"
             ) {
                 out.push(entry.path());
             }
@@ -336,7 +341,8 @@ async fn collect_rpm_packages() -> Option<Vec<InventoryPackage>> {
     Some(pkgs)
 }
 
-/// Dispatch lockfile parsing based on filename (`Cargo.lock`, `package-lock.json`, `composer.lock`).
+/// Dispatch lockfile parsing based on filename (`Cargo.lock`, `package-lock.json`,
+/// `composer.lock`, `requirements.txt`, `poetry.lock`, `go.mod`).
 pub fn parse_lockfile_path(path: &Path) -> Vec<InventoryPackage> {
     let Ok(content) = fs::read_to_string(path) else {
         return Vec::new();
@@ -351,8 +357,106 @@ pub fn parse_lockfile_path(path: &Path) -> Vec<InventoryPackage> {
         "Cargo.lock" => parse_cargo_lock(&content, &source),
         "package-lock.json" => parse_package_lock_json(&content, &source),
         "composer.lock" => parse_composer_lock(&content, &source),
+        "requirements.txt" => parse_requirements_txt(&content, &source),
+        "poetry.lock" => parse_poetry_lock(&content, &source),
+        "go.mod" => parse_go_mod(&content, &source),
         _ => Vec::new(),
     }
+}
+
+/// Parse pinned `package==version` entries from a Python `requirements.txt` for OSV `PyPI`.
+pub fn parse_requirements_txt(content: &str, source: &str) -> Vec<InventoryPackage> {
+    let mut pkgs = Vec::new();
+    for raw in content.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() || line.starts_with('-') {
+            continue;
+        }
+        // Strip PEP 508 environment markers (e.g. `; python_version < "3.12"`).
+        let spec = line.split(';').next().unwrap_or("").trim();
+        let Some((lhs, rhs)) = spec.split_once("==") else {
+            continue;
+        };
+        // Strip extras such as `uvicorn[standard]`.
+        let name = lhs.split('[').next().unwrap_or("").trim();
+        let version = rhs.split_whitespace().next().unwrap_or("").trim();
+        if !name.is_empty() && !version.is_empty() {
+            pkgs.push(InventoryPackage {
+                name: name.to_string(),
+                version: version.to_string(),
+                ecosystem: "PyPI".to_string(),
+                source: source.to_string(),
+            });
+        }
+    }
+    pkgs
+}
+
+/// Parse `[[package]]` entries from a Python `poetry.lock` TOML file for OSV `PyPI`.
+pub fn parse_poetry_lock(content: &str, source: &str) -> Vec<InventoryPackage> {
+    let Ok(parsed) = toml::from_str::<CargoLockFile>(content) else {
+        return Vec::new();
+    };
+    parsed
+        .package
+        .into_iter()
+        .filter(|p| !p.name.is_empty() && !p.version.is_empty())
+        .map(|p| InventoryPackage {
+            name: p.name,
+            version: p.version,
+            ecosystem: "PyPI".to_string(),
+            source: source.to_string(),
+        })
+        .collect()
+}
+
+/// Parse `require` directives from a Go `go.mod` file for OSV `Go`.
+pub fn parse_go_mod(content: &str, source: &str) -> Vec<InventoryPackage> {
+    let mut pkgs = Vec::new();
+    let mut in_require_block = false;
+    for raw in content.lines() {
+        let line = raw.split("//").next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if in_require_block {
+            if line == ")" {
+                in_require_block = false;
+                continue;
+            }
+            let mut parts = line.split_whitespace();
+            if let (Some(module), Some(ver)) = (parts.next(), parts.next()) {
+                if ver.starts_with('v') {
+                    pkgs.push(InventoryPackage {
+                        name: module.to_string(),
+                        version: ver.trim_start_matches('v').to_string(),
+                        ecosystem: "Go".to_string(),
+                        source: source.to_string(),
+                    });
+                }
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("require") {
+            let rest = rest.trim();
+            if rest.starts_with('(') {
+                in_require_block = true;
+            } else {
+                let mut parts = rest.split_whitespace();
+                if let (Some(module), Some(ver)) = (parts.next(), parts.next()) {
+                    if ver.starts_with('v') {
+                        pkgs.push(InventoryPackage {
+                            name: module.to_string(),
+                            version: ver.trim_start_matches('v').to_string(),
+                            ecosystem: "Go".to_string(),
+                            source: source.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    pkgs
 }
 
 #[derive(Deserialize)]
@@ -856,5 +960,53 @@ version = "3.17.0"
         let found = discover_lockfiles(&[tmp.path().to_path_buf()], 3);
         assert_eq!(found.len(), 1);
         assert!(found[0].ends_with("composer.lock"));
+    }
+
+    #[test]
+    fn parses_python_and_go_lockfiles() {
+        let reqs = "\
+# production deps
+requests==2.32.3
+uvicorn[standard]==0.30.6 ; python_version >= \"3.9\"
+-r base.txt
+flask>=3.0
+";
+        let py_reqs = parse_requirements_txt(reqs, "requirements.txt");
+        assert_eq!(py_reqs.len(), 2);
+        assert_eq!(py_reqs[0].name, "requests");
+        assert_eq!(py_reqs[0].version, "2.32.3");
+        assert_eq!(py_reqs[0].ecosystem, "PyPI");
+        assert_eq!(py_reqs[1].name, "uvicorn");
+        assert_eq!(py_reqs[1].version, "0.30.6");
+
+        let poetry = r#"
+[[package]]
+name = "django"
+version = "5.1.2"
+"#;
+        let py_poetry = parse_poetry_lock(poetry, "poetry.lock");
+        assert_eq!(py_poetry.len(), 1);
+        assert_eq!(py_poetry[0].name, "django");
+        assert_eq!(py_poetry[0].ecosystem, "PyPI");
+
+        let gomod = "\
+module example.com/app
+
+go 1.23
+
+require github.com/gin-gonic/gin v1.10.0
+
+require (
+\tgolang.org/x/crypto v0.28.0 // indirect
+\tgithub.com/google/uuid v1.6.0
+)
+";
+        let go_pkgs = parse_go_mod(gomod, "go.mod");
+        assert_eq!(go_pkgs.len(), 3);
+        assert_eq!(go_pkgs[0].name, "github.com/gin-gonic/gin");
+        assert_eq!(go_pkgs[0].version, "1.10.0");
+        assert_eq!(go_pkgs[0].ecosystem, "Go");
+        assert_eq!(go_pkgs[1].name, "golang.org/x/crypto");
+        assert_eq!(go_pkgs[1].version, "0.28.0");
     }
 }

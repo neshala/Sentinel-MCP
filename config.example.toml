@@ -85,9 +85,12 @@ lockfile_paths = [
   "/srv/app/Cargo.lock",
   "/srv/app/package-lock.json",
   "/srv/app/composer.lock",
+  "/srv/app/requirements.txt",
+  "/srv/app/poetry.lock",
+  "/srv/app/go.mod",
 ]
 # Optional directory roots to scan (bounded by lockfile_scan_depth) for auto-discovering
-# Cargo.lock, package-lock.json, and composer.lock without listing every project manually.
+# Cargo.lock, package-lock.json, composer.lock, requirements.txt, poetry.lock, and go.mod.
 lockfile_scan_roots = []
 lockfile_scan_depth = 3
 # Optional user-space runtime version commands to inspect (non-root only).

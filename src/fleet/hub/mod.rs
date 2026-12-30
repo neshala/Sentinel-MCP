@@ -945,6 +945,13 @@ async fn handle_ingest(
                 report.scan_error = prev_stored.scan_error;
                 report.scan_source = Some("hub".to_string());
                 report.security_scan_completed = prev_stored.security_scan_completed;
+                report.last_security_scan_at = prev_stored.last_security_scan_at;
+                if report.scan_interval_hours.is_none() {
+                    report.scan_interval_hours = prev_stored.scan_interval_hours;
+                }
+                // Security payload is unchanged from the previously stored Hub-side scan;
+                // skip redundant per-minute advisory deduplication inserts.
+                report.security_unchanged = true;
             }
         }
 
@@ -1177,6 +1184,10 @@ fn spawn_hub_side_scan(
                         };
                         node.scan_source = Some("hub".to_string());
                         node.security_scan_completed = scan_complete;
+                        node.last_security_scan_at = Some(scan_now);
+                        if node.scan_interval_hours.is_none() {
+                            node.scan_interval_hours = Some(6);
+                        }
                         node.security_unchanged = false;
                         if let Ok((true, _)) =
                             st.upsert_fleet_node_with_history(&node, Some(scan_now), false)
@@ -1553,6 +1564,8 @@ async fn handle_list_nodes(State(state): State<ReadState>) -> Json<serde_json::V
                 "security_scan_completed": n.security_scan_completed,
                 "scan_error": n.scan_error,
                 "scan_source": n.scan_source,
+                "last_security_scan_at": n.last_security_scan_at,
+                "scan_interval_hours": n.scan_interval_hours,
             })
         })
         .collect();
@@ -1909,6 +1922,10 @@ mod tests {
             ram_used_bytes: 8 * 1024 * 1024 * 1024,
             ram_total_bytes: 32 * 1024 * 1024 * 1024,
             disk_max_used_percent: 42.0,
+            net_rx_bytes_per_sec: 0.0,
+            net_tx_bytes_per_sec: 0.0,
+            disk_read_bytes_per_sec: 0.0,
+            disk_write_bytes_per_sec: 0.0,
             listening_ports_count: 12,
             endpoints_total: 2,
             endpoints_unhealthy: 0,
@@ -1953,6 +1970,8 @@ mod tests {
             security_scan_completed: true,
             scan_error: None,
             scan_source: None,
+            last_security_scan_at: None,
+            scan_interval_hours: None,
             offline_inventory: vec![],
             offline_os_target: None,
         };

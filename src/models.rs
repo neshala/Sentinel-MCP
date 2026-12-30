@@ -21,6 +21,14 @@ pub struct SystemSnapshot {
     pub top_cpu_processes: Vec<ProcessInfo>,
     pub top_memory_processes: Vec<ProcessInfo>,
     pub listening_ports: Vec<ListeningPort>,
+    #[serde(default)]
+    pub net_rx_bytes_per_sec: f64,
+    #[serde(default)]
+    pub net_tx_bytes_per_sec: f64,
+    #[serde(default)]
+    pub disk_read_bytes_per_sec: f64,
+    #[serde(default)]
+    pub disk_write_bytes_per_sec: f64,
 }
 
 impl SystemSnapshot {
@@ -277,6 +285,14 @@ pub struct FleetNodeReport {
     pub ram_used_bytes: u64,
     pub ram_total_bytes: u64,
     pub disk_max_used_percent: f64,
+    #[serde(default)]
+    pub net_rx_bytes_per_sec: f64,
+    #[serde(default)]
+    pub net_tx_bytes_per_sec: f64,
+    #[serde(default)]
+    pub disk_read_bytes_per_sec: f64,
+    #[serde(default)]
+    pub disk_write_bytes_per_sec: f64,
     pub listening_ports_count: usize,
     pub endpoints_total: usize,
     pub endpoints_unhealthy: usize,
@@ -312,6 +328,12 @@ pub struct FleetNodeReport {
     /// Indicates where the latest CVE/EOL results came from (e.g. `"hub"` for Hub-scanned offline nodes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scan_source: Option<String>,
+    /// Unix timestamp of the most recent completed security scan (CVE/EOL) for this node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_security_scan_at: Option<i64>,
+    /// Configured security scan cadence in hours (used by Hub UI to flag overdue/delayed scans).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_interval_hours: Option<u64>,
     /// Compact software inventory forwarded ONLY when `scan_error` is set so the Hub can scan
     /// this air-gapped node on its behalf. Cleared before persisting in Hub SQLite.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -359,6 +381,25 @@ impl FleetNodeReport {
         } else {
             (self.ram_used_bytes as f64 / self.ram_total_bytes as f64) * 100.0
         }
+    }
+}
+
+/// Format a byte-per-second throughput rate concisely (e.g. `"0 B/s"`, `"12.4 KB/s"`, `"3.2 MB/s"`).
+pub fn format_rate_bytes_per_sec(bps: f64) -> String {
+    if !bps.is_finite() || bps <= 0.5 {
+        return "0 B/s".to_string();
+    }
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    if bps >= GIB {
+        format!("{:.1} GB/s", bps / GIB)
+    } else if bps >= MIB {
+        format!("{:.1} MB/s", bps / MIB)
+    } else if bps >= KIB {
+        format!("{:.1} KB/s", bps / KIB)
+    } else {
+        format!("{:.0} B/s", bps)
     }
 }
 

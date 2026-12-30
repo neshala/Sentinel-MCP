@@ -69,6 +69,13 @@ pub fn build_node_report_with_scan_state(
         .map(|d| d.used_percent)
         .fold(0.0_f64, f64::max);
 
+    let last_security_scan_at = cves
+        .iter()
+        .map(|c| c.last_seen_at)
+        .chain(eol_findings.iter().map(|e| e.checked_at))
+        .max()
+        .filter(|&ts| ts > 0);
+
     FleetNodeReport {
         hostname: config.effective_hostname(),
         tags: config.server.tags.clone(),
@@ -80,6 +87,10 @@ pub fn build_node_report_with_scan_state(
         ram_used_bytes: snapshot.ram_used_bytes,
         ram_total_bytes: snapshot.ram_total_bytes,
         disk_max_used_percent,
+        net_rx_bytes_per_sec: snapshot.net_rx_bytes_per_sec,
+        net_tx_bytes_per_sec: snapshot.net_tx_bytes_per_sec,
+        disk_read_bytes_per_sec: snapshot.disk_read_bytes_per_sec,
+        disk_write_bytes_per_sec: snapshot.disk_write_bytes_per_sec,
         listening_ports_count: snapshot.listening_ports.len(),
         endpoints_total: endpoints.len(),
         endpoints_unhealthy: endpoints.iter().filter(|e| !e.healthy).count(),
@@ -100,6 +111,8 @@ pub fn build_node_report_with_scan_state(
         security_scan_completed,
         scan_error: None,
         scan_source: None,
+        last_security_scan_at,
+        scan_interval_hours: Some(config.security.scan_interval_hours.max(1)),
         offline_inventory: Vec::new(),
         offline_os_target: None,
     }

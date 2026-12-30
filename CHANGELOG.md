@@ -2,6 +2,21 @@
 
 All notable changes to Sentinel-Monitor are documented in this file.
 
+## [0.6.26] - 2026-12-30
+
+### Added
+- **Overdue Security Scan Indicator (`src/models.rs`, `src/fleet/`, `src/storage/mod.rs`, `src/fleet/hub/html.rs`):** Propagates `last_security_scan_at` and `scan_interval_hours` in `FleetNodeReport` so both the Fleet Overview table (`Scan delayed` badge with hover tooltip) and Node Detail view (amber overdue banner + `overdue` badge next to `Last scan`) immediately highlight servers whose security scan is past `scan_interval_hours + 1h`. Also enables `Last scan` and live rescan completion polling on clean 0-CVE / 0-EOL hosts.
+- **Lightweight Network & Disk I/O Telemetry (`src/collector/system.rs`, `src/models.rs`, `src/storage/mod.rs`, `src/main.rs`, `src/fleet/hub/html.rs`):** Collects RX/TX network throughput from `/proc/net/dev` and disk read/write throughput from `/proc/diskstats` with zero external dependencies, displaying rates in CLI `status` and Node Detail KPI cards.
+- **Python & Go Lockfile Scanning (`src/security/inventory.rs`, `config.example.toml`):** Scans `requirements.txt`, `poetry.lock`, and `go.mod` dependencies against OSV.dev alongside existing Node/Rust/PHP lockfiles.
+- **In-Memory OSV Vulnerability Detail Cache (`src/security/osv.rs`):** Caches `/v1/vulns/{id}` responses in memory for `security.scan_interval_hours` (capped at 1,024 entries, bypassed for local test mocks) so multi-node Hub scans avoid repeating up to 60 HTTP requests per node.
+
+### Fixed
+- **Settings GUI `[[endpoints]]` TOML Serialization (`src/fleet/hub/html.rs`):** Aligned endpoint form fields and TOML serialization with `EndpointConfig` (`url`, `expected_status`, `timeout_secs`, `tls_expiry_warn_days`) instead of mismatched `kind`/`target`/`tls_warn_days`.
+- **Fleet HTML Export Scan Errors & Fix Versions (`src/fleet/hub/html.rs`):** `render_fleet_export_html` now displays `Feed Error` / `Scanning` states instead of false-zero CVE counts, surfaces `scan_error` warnings per node, and includes `fixed_version` and `AI` watchlist badges in exported CVE tables.
+- **Fleet Search, Node AI Filter & Clean 0-CVE State (`src/fleet/hub/html.rs`):** Fleet table search now matches node status (`online`, `stale`, `offline`); Node Detail adds an `AI` filter button when AI watchlist findings exist and renders a clean empty row when no CVEs are present.
+- **Skip Redundant Advisory Deduplication on Unchanged Hub-Scanned Heartbeats (`src/fleet/hub/mod.rs`):** Sets `security_unchanged = true` when preserving unchanged Hub-scanned findings on 60s heartbeats.
+- **Docker Demo Quickstart Token, Dead UI Cleanup & CI JS Checks (`README.md`, `src/fleet/hub/html.rs`, `.github/workflows/ci.yml`):** Aligned the Docker demo Bearer token with `docker-compose.yml` (`demo-read-token`), removed unused `#ctrl-output-wrap` and `#node-rescan-banner` leftovers, and added `SHARED_UI_JS` and `REPORT_INLINE_SCRIPT` to CI `node --check`.
+
 ## [0.6.25] - 2026-12-29
 
 ### Added

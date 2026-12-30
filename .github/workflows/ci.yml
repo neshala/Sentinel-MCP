@@ -50,14 +50,19 @@ jobs:
         run: |
           python3 -c '
           import re, subprocess, sys
-          s = open("src/fleet/hub/html.rs").read()
-          for name in ["THEME_INIT_SCRIPT", "FLEET_OVERVIEW_SCRIPT", "NODE_REPORT_SCRIPT"]:
-              m = re.search(rf"{name}: &str = r#\"(.*?)\"#;", s, re.S)
-              assert m, f"missing {name}"
-              p = f"/tmp/ci_{name}.js"
-              open(p, "w").write(m.group(1))
-              r = subprocess.run(["node", "--check", p], capture_output=True, text=True)
-              if r.returncode != 0:
-                  print(name, r.stderr, file=sys.stderr)
-                  sys.exit(1)
+          checks = [
+              ("src/fleet/hub/html.rs", ["THEME_INIT_SCRIPT", "FLEET_OVERVIEW_SCRIPT", "NODE_REPORT_SCRIPT"]),
+              ("src/report/mod.rs", ["SHARED_UI_JS", "REPORT_INLINE_SCRIPT"]),
+          ]
+          for path, names in checks:
+              s = open(path).read()
+              for name in names:
+                  m = re.search(rf"{name}: &str = r#\"(.*?)\"#;", s, re.S)
+                  assert m, f"missing {name} in {path}"
+                  p = f"/tmp/ci_{name}.js"
+                  open(p, "w").write(m.group(1))
+                  r = subprocess.run(["node", "--check", p], capture_output=True, text=True)
+                  if r.returncode != 0:
+                      print(path, name, r.stderr, file=sys.stderr)
+                      sys.exit(1)
           '

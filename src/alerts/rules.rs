@@ -653,6 +653,10 @@ mod tests {
             top_cpu_processes: vec![],
             top_memory_processes: vec![],
             listening_ports: vec![],
+            net_rx_bytes_per_sec: 0.0,
+            net_tx_bytes_per_sec: 0.0,
+            disk_read_bytes_per_sec: 0.0,
+            disk_write_bytes_per_sec: 0.0,
         }
     }
 

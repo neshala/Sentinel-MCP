@@ -875,6 +875,7 @@ async fn cmd_run(path: &Path) -> Result<()> {
                                     r.eol_issues = eol_issues;
                                 }
                                 r.security_unchanged = true;
+                                r.last_security_scan_at = latest_scan_ts.or(r.last_security_scan_at);
                                 (r, true, None)
                             } else {
                                 let fp = fleet::compute_security_fingerprint(&cves, &eols);
@@ -882,6 +883,7 @@ async fn cmd_run(path: &Path) -> Result<()> {
                                 let mut r = fleet::build_node_report_with_scan_state(
                                     &cfg_push, &snap, &eps, &dbs, &cves, &eols, scan_done,
                                 );
+                                r.last_security_scan_at = latest_scan_ts.or(r.last_security_scan_at);
                                 if scan_via_hub {
                                     r.scan_source = Some("hub".to_string());
                                 }
@@ -1063,6 +1065,13 @@ fn print_human_status(
         snapshot.ram_usage_percent(),
         format_memory_pair(snapshot.ram_used_bytes, snapshot.ram_total_bytes),
         format_memory_pair(snapshot.swap_used_bytes, snapshot.swap_total_bytes),
+    );
+    println!(
+        "  I/O:    Net RX {} / TX {} | Disk R {} / W {}",
+        sentinel_monitor::models::format_rate_bytes_per_sec(snapshot.net_rx_bytes_per_sec),
+        sentinel_monitor::models::format_rate_bytes_per_sec(snapshot.net_tx_bytes_per_sec),
+        sentinel_monitor::models::format_rate_bytes_per_sec(snapshot.disk_read_bytes_per_sec),
+        sentinel_monitor::models::format_rate_bytes_per_sec(snapshot.disk_write_bytes_per_sec),
     );
 
     if !snapshot.disks.is_empty() {

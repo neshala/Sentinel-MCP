@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -15,6 +15,12 @@ const BATCH_CHUNK_SIZE: usize = 500;
 const MAX_CONCURRENT_BATCH_CHUNKS: usize = 4;
 const MAX_DETAIL_FETCHES: usize = 60;
 const MAX_CONCURRENT_DETAIL_FETCHES: usize = 8;
+const MAX_OSV_DETAIL_CACHE_ENTRIES: usize = 1024;
+
+type OsvDetailCacheMap = HashMap<(String, String), (Instant, OsvVulnDetail)>;
+
+static OSV_DETAIL_CACHE: LazyLock<Mutex<OsvDetailCacheMap>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Serialize)]
 struct OsvBatchRequest {
@@ -228,12 +234,25 @@ pub async fn query_osv_batch(
         return Ok(Vec::new());
     }
 
-    // Hydrate details for up to MAX_DETAIL_FETCHES unique vulnerability IDs concurrently.
+    // Hydrate details for up to MAX_DETAIL_FETCHES unique vulnerability IDs concurrently,
+    // reusing cached details across Hub multi-node scans (bypassed for local test mocks).
     let mut details_map: HashMap<String, OsvVulnDetail> = HashMap::new();
+    let use_cache = !base.starts_with("http://127.0.0.1") && !base.starts_with("http://localhost");
+    let cache_ttl = Duration::from_secs(super::nvd::nvd_cache_ttl_secs());
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_DETAIL_FETCHES));
     let mut join_set = JoinSet::new();
 
     for vuln_id in unique_vuln_ids.into_iter().take(MAX_DETAIL_FETCHES) {
+        if use_cache {
+            if let Ok(guard) = OSV_DETAIL_CACHE.lock() {
+                if let Some((ts, cached)) = guard.get(&(base.to_string(), vuln_id.clone())) {
+                    if ts.elapsed() < cache_ttl {
+                        details_map.insert(vuln_id, cached.clone());
+                        continue;
+                    }
+                }
+            }
+        }
         let client = client.clone();
         let url = format!("{base}/v1/vulns/{vuln_id}");
         let sem = sem.clone();
@@ -274,6 +293,26 @@ pub async fn query_osv_batch(
 
     while let Some(res) = join_set.join_next().await {
         if let Ok(Some((vuln_id, detail))) = res {
+            if use_cache {
+                if let Ok(mut guard) = OSV_DETAIL_CACHE.lock() {
+                    if guard.len() >= MAX_OSV_DETAIL_CACHE_ENTRIES {
+                        guard.retain(|_, (ts, _)| ts.elapsed() < cache_ttl);
+                        if guard.len() >= MAX_OSV_DETAIL_CACHE_ENTRIES {
+                            if let Some(oldest_key) = guard
+                                .iter()
+                                .min_by_key(|(_, (ts, _))| *ts)
+                                .map(|(k, _)| k.clone())
+                            {
+                                guard.remove(&oldest_key);
+                            }
+                        }
+                    }
+                    guard.insert(
+                        (base.to_string(), vuln_id.clone()),
+                        (Instant::now(), detail.clone()),
+                    );
+                }
+            }
             details_map.insert(vuln_id, detail);
         }
     }

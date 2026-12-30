@@ -237,6 +237,10 @@ impl Storage {
             top_cpu_processes: serde_json::from_str(&top_cpu_json)?,
             top_memory_processes: serde_json::from_str(&top_mem_json)?,
             listening_ports: serde_json::from_str(&ports_json)?,
+            net_rx_bytes_per_sec: 0.0,
+            net_tx_bytes_per_sec: 0.0,
+            disk_read_bytes_per_sec: 0.0,
+            disk_write_bytes_per_sec: 0.0,
         }))
     }
 
@@ -1012,6 +1016,12 @@ impl Storage {
             if merged.eol_findings.is_empty() {
                 merged.eol_findings = old.eol_findings.clone();
             }
+            if merged.last_security_scan_at.is_none() {
+                merged.last_security_scan_at = old.last_security_scan_at;
+            }
+            if merged.scan_interval_hours.is_none() {
+                merged.scan_interval_hours = old.scan_interval_hours;
+            }
             merged.security_unchanged = false;
             serde_json::to_string(&merged)?
         } else {
@@ -1196,7 +1206,9 @@ impl Storage {
                     COALESCE(CAST(json_extract(payload_json, '$.eol_issues') AS INTEGER), 0),
                     COALESCE(CAST(json_extract(payload_json, '$.security_scan_completed') AS INTEGER), 1),
                     CAST(json_extract(payload_json, '$.scan_error') AS TEXT),
-                    CAST(json_extract(payload_json, '$.scan_source') AS TEXT)
+                    CAST(json_extract(payload_json, '$.scan_source') AS TEXT),
+                    CAST(json_extract(payload_json, '$.last_security_scan_at') AS INTEGER),
+                    CAST(json_extract(payload_json, '$.scan_interval_hours') AS INTEGER)
                 FROM fleet_nodes
                 ORDER BY hostname ASC
                 "#,
@@ -1215,6 +1227,10 @@ impl Storage {
                     ram_used_bytes: r.get::<_, i64>(7)?.max(0) as u64,
                     ram_total_bytes: r.get::<_, i64>(8)?.max(0) as u64,
                     disk_max_used_percent: r.get(9)?,
+                    net_rx_bytes_per_sec: 0.0,
+                    net_tx_bytes_per_sec: 0.0,
+                    disk_read_bytes_per_sec: 0.0,
+                    disk_write_bytes_per_sec: 0.0,
                     listening_ports_count: r.get::<_, i64>(10)?.max(0) as usize,
                     endpoints_total: r.get::<_, i64>(11)?.max(0) as usize,
                     endpoints_unhealthy: r.get::<_, i64>(12)?.max(0) as usize,
@@ -1235,6 +1251,11 @@ impl Storage {
                     security_scan_completed: r.get::<_, i64>(21)? != 0,
                     scan_error: r.get::<_, Option<String>>(22)?.filter(|s| !s.is_empty()),
                     scan_source: r.get::<_, Option<String>>(23)?.filter(|s| !s.is_empty()),
+                    last_security_scan_at: r.get::<_, Option<i64>>(24)?.filter(|&ts| ts > 0),
+                    scan_interval_hours: r
+                        .get::<_, Option<i64>>(25)?
+                        .filter(|&h| h > 0)
+                        .map(|h| h as u64),
                     offline_inventory: Vec::new(),
                     offline_os_target: None,
                 })
@@ -2480,6 +2501,10 @@ mod tests {
                 pid: Some(4242),
                 process_name: Some("sentinel-monitor".to_string()),
             }],
+            net_rx_bytes_per_sec: 0.0,
+            net_tx_bytes_per_sec: 0.0,
+            disk_read_bytes_per_sec: 0.0,
+            disk_write_bytes_per_sec: 0.0,
         }
     }
 
@@ -2688,6 +2713,10 @@ mod tests {
             ram_used_bytes: 100,
             ram_total_bytes: 1000,
             disk_max_used_percent: 20.0,
+            net_rx_bytes_per_sec: 0.0,
+            net_tx_bytes_per_sec: 0.0,
+            disk_read_bytes_per_sec: 0.0,
+            disk_write_bytes_per_sec: 0.0,
             listening_ports_count: 2,
             endpoints_total: 0,
             endpoints_unhealthy: 0,
@@ -2708,6 +2737,8 @@ mod tests {
             security_scan_completed: true,
             scan_error: None,
             scan_source: None,
+            last_security_scan_at: None,
+            scan_interval_hours: None,
             offline_inventory: Vec::new(),
             offline_os_target: None,
         };

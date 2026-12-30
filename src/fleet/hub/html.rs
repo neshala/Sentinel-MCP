@@ -2,7 +2,9 @@ use std::fmt::Write as _;
 
 use chrono::Utc;
 
-use crate::models::{format_memory_pair, format_uptime, EolStatus, FleetNodeReport};
+use crate::models::{
+    format_memory_pair, format_rate_bytes_per_sec, format_uptime, EolStatus, FleetNodeReport,
+};
 use crate::report::{advisory_reference_url, escape_html, SHARED_UI_JS};
 
 /// Percent-encode a single URL path segment (RFC 3986 unreserved characters pass through).
@@ -237,10 +239,6 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
   const ctrlPanel = document.getElementById('fleet-controls-panel');
   const ctrlHostSelect = document.getElementById('ctrl-host-select');
   const ctrlOnboardInput = document.getElementById('ctrl-onboard-host');
-  const ctrlOutputWrap = document.getElementById('ctrl-output-wrap');
-  const ctrlOutputCmd = document.getElementById('ctrl-output-cmd');
-  const ctrlOutputPre = document.getElementById('ctrl-output-pre');
-  const ctrlClearBtn = document.getElementById('ctrl-output-clear');
   const ctrlColHeader = document.getElementById('ctrl-col-header');
   const hubSettingsBtn = document.getElementById('ctrl-hub-settings');
 
@@ -316,7 +314,8 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     const rows = dataRows();
     let shown = 0;
     for (const r of rows) {
-      const visible = !q || r.textContent.toLowerCase().includes(q);
+      const statusText = r.dataset.status === '1' ? 'online' : 'stale offline';
+      const visible = !q || r.textContent.toLowerCase().includes(q) || statusText.includes(q);
       r.hidden = !visible;
       if (visible) shown++;
     }
@@ -1753,10 +1752,10 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
         settingsDirty = true;
         renderEndpointCard({
           name: 'main-site',
-          kind: 'http',
-          target: 'https://example.com',
+          url: 'https://example.com',
+          expected_status: 200,
           timeout_secs: 5,
-          tls_warn_days: 14,
+          tls_expiry_warn_days: 14,
         }, epList);
       });
       epFs.append(epList, addEpBtn);
@@ -1773,7 +1772,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     for (const line of lines) {
       const trimmed = line.trim();
       if (/^\[\[\s*endpoints\s*\]\]$/.test(trimmed)) {
-        cur = { name: '', kind: 'http', target: '', timeout_secs: 5, tls_warn_days: 14 };
+        cur = { name: '', url: '', expected_status: 200, timeout_secs: 5, tls_expiry_warn_days: 14 };
         items.push(cur);
         continue;
       }
@@ -1787,10 +1786,10 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
       const k = m[1];
       const v = m[2].trim();
       if (k === 'name') cur.name = decodeTomlString(v);
-      else if (k === 'kind') cur.kind = decodeTomlString(v).toLowerCase() || 'http';
-      else if (k === 'target' || k === 'url') cur.target = decodeTomlString(v);
+      else if (k === 'url' || k === 'target') cur.url = decodeTomlString(v);
+      else if (k === 'expected_status') cur.expected_status = Math.max(100, parseNonNegInt(v, 200));
       else if (k === 'timeout_secs') cur.timeout_secs = Math.max(1, parseNonNegInt(v, 5));
-      else if (k === 'tls_warn_days') cur.tls_warn_days = parseNonNegInt(v, 14);
+      else if (k === 'tls_expiry_warn_days' || k === 'tls_warn_days') cur.tls_expiry_warn_days = parseNonNegInt(v, 14);
     }
     return items;
   }
@@ -1817,39 +1816,25 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     grid.className = 'gui-grid';
     const fields = [
       ['name', 'Check name', 'text', ep.name || '', 'e.g. prod-https'],
-      ['kind', 'Probe type', 'select', ep.kind || 'http', '', ['http', 'tcp']],
-      ['target', 'URL or host:port', 'text', ep.target || '', 'https://example.com'],
-      ['tls_warn_days', 'SSL alert days before expiry', 'number', String(ep.tls_warn_days ?? 14), '14'],
+      ['url', 'URL (https:// or http://)', 'text', ep.url || '', 'https://example.com'],
+      ['expected_status', 'Expected HTTP status', 'number', String(ep.expected_status ?? 200), '200'],
+      ['tls_expiry_warn_days', 'SSL alert days before expiry', 'number', String(ep.tls_expiry_warn_days ?? 14), '14'],
       ['timeout_secs', 'Timeout (s)', 'number', String(ep.timeout_secs ?? 5), '5'],
     ];
-    for (const [key, lblText, ftype, val, ph, opts] of fields) {
+    for (const [key, lblText, ftype, val, ph] of fields) {
       const wrap = document.createElement('label');
       wrap.className = 'gui-field';
       const sp = document.createElement('span');
       sp.className = 'gui-label';
       sp.textContent = lblText;
       wrap.appendChild(sp);
-      if (ftype === 'select') {
-        const sel = document.createElement('select');
-        sel.className = 'gui-input';
-        sel.dataset.epField = key;
-        for (const optVal of (opts || [])) {
-          const opt = document.createElement('option');
-          opt.value = optVal;
-          opt.textContent = optVal.toUpperCase();
-          if (optVal === val) opt.selected = true;
-          sel.appendChild(opt);
-        }
-        wrap.appendChild(sel);
-      } else {
-        const inp = document.createElement('input');
-        inp.className = 'gui-input';
-        inp.type = ftype;
-        inp.value = val;
-        if (ph) inp.placeholder = ph;
-        inp.dataset.epField = key;
-        wrap.appendChild(inp);
-      }
+      const inp = document.createElement('input');
+      inp.className = 'gui-input';
+      inp.type = ftype;
+      inp.value = val;
+      if (ph) inp.placeholder = ph;
+      inp.dataset.epField = key;
+      wrap.appendChild(inp);
       grid.appendChild(wrap);
     }
     card.appendChild(grid);
@@ -1873,14 +1858,14 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     }
     while (kept.length > 0 && kept[kept.length - 1].trim() === '') kept.pop();
     for (const ep of endpoints) {
-      if (!ep.target) continue;
+      if (!ep.url) continue;
       kept.push('');
       kept.push('[[endpoints]]');
       kept.push(`name = ${JSON.stringify(ep.name || 'endpoint')}`);
-      kept.push(`kind = ${JSON.stringify(ep.kind || 'http')}`);
-      kept.push(`target = ${JSON.stringify(ep.target)}`);
+      kept.push(`url = ${JSON.stringify(ep.url)}`);
+      kept.push(`expected_status = ${Math.max(100, parseNonNegInt(ep.expected_status, 200))}`);
       kept.push(`timeout_secs = ${Math.max(1, parseNonNegInt(ep.timeout_secs, 5))}`);
-      kept.push(`tls_warn_days = ${parseNonNegInt(ep.tls_warn_days, 14)}`);
+      kept.push(`tls_expiry_warn_days = ${parseNonNegInt(ep.tls_expiry_warn_days, 14)}`);
     }
     return `${kept.join('\n')}\n`;
   }
@@ -1927,9 +1912,9 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
         const get = (k) => card.querySelector(`[data-ep-field="${k}"]`);
         eps.push({
           name: (get('name')?.value || '').trim(),
-          kind: (get('kind')?.value || 'http').toLowerCase(),
-          target: (get('target')?.value || '').trim(),
-          tls_warn_days: parseNonNegInt(get('tls_warn_days')?.value, 14),
+          url: (get('url')?.value || '').trim(),
+          expected_status: Math.max(100, parseNonNegInt(get('expected_status')?.value, 200)),
+          tls_expiry_warn_days: parseNonNegInt(get('tls_expiry_warn_days')?.value, 14),
           timeout_secs: Math.max(1, parseNonNegInt(get('timeout_secs')?.value, 5)),
         });
       }
@@ -2577,17 +2562,6 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     });
   }
 
-  if (ctrlClearBtn && ctrlOutputWrap && ctrlOutputPre) {
-    ctrlClearBtn.addEventListener('click', () => {
-      ctrlOutputWrap.hidden = true;
-      ctrlOutputPre.textContent = '';
-      if (lastControlTrigger && document.contains(lastControlTrigger)) {
-        lastControlTrigger.focus();
-      } else if (ctrlHostSelect) {
-        ctrlHostSelect.focus();
-      }
-    });
-  }
   if (ctrlOnboardInput) {
     ctrlOnboardInput.addEventListener('input', () => {
       if (ctrlOnboardInput.value.trim()) {
@@ -2649,6 +2623,19 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     if (isHubHost(host) && controlMeta && controlMeta.hub_ssh) {
       tr.classList.add('is-hub-row');
       hostInner.appendChild(makeHubBadge(controlMeta.hub_ssh));
+    }
+    const lastScanTs = Number(n.last_security_scan_at || 0);
+    const scanIntH = Math.max(1, Number(n.scan_interval_hours || 6));
+    const nowSec = Math.floor(Date.now() / 1000);
+    const scanAgeSec = lastScanTs > 0 ? Math.max(0, nowSec - lastScanTs) : 0;
+    const isScanOverdue = lastScanTs > 0 && scanAgeSec > (scanIntH * 3600 + 3600);
+    if (isScanOverdue && !String(n.scan_error || '').trim()) {
+      const hrs = Math.floor(scanAgeSec / 3600);
+      const mins = Math.floor((scanAgeSec % 3600) / 60);
+      const ageLabel = hrs >= 24 ? `${Math.floor(hrs / 24)}d ${hrs % 24}h` : (mins > 0 ? `${hrs}h ${mins}m` : `${hrs}h`);
+      const delayChip = makeChip('chip-warn', 'Scan delayed');
+      delayChip.title = `Security scan is overdue: last completed ${ageLabel} ago (expected every ${scanIntH}h)`;
+      hostInner.appendChild(delayChip);
     }
     tdHost.appendChild(hostInner);
     tr.appendChild(tdHost);
@@ -3312,7 +3299,9 @@ pub(super) const NODE_REPORT_SCRIPT: &str = r#"
       for (const row of rows) {
         const sev = row.dataset.sev || '';
         const isKev = row.dataset.kev === '1';
-        const sevOk = activeSev === 'ALL' || (activeSev === 'KEV' ? isKev : sev === activeSev);
+        const isAi = row.dataset.ai === '1';
+        const sevOk = activeSev === 'ALL'
+          || (activeSev === 'KEV' ? isKev : activeSev === 'AI' ? isAi : sev === activeSev);
         const textOk = !q || row.textContent.toLowerCase().includes(q);
         const visible = sevOk && textOk;
         row.hidden = !visible;
@@ -3524,9 +3513,6 @@ pub(super) const NODE_REPORT_SCRIPT: &str = r#"
 
   // 4. On-demand Rescan button & Toast notifications (available when served through local Fleet proxy)
   const rescanBtn = document.getElementById('node-rescan-btn');
-  const rescanBanner = document.getElementById('node-rescan-banner');
-  const rescanSpinner = document.getElementById('node-rescan-spinner');
-  const rescanText = document.getElementById('node-rescan-text');
   const nodeToastRegion = document.getElementById('node-toast-region');
   const isHubScanned = (document.body.dataset.scanSource || '') === 'hub';
   const RESCAN_STATUS_KEY = `sentinel_node_rescan_status:${nodeHost}`;
@@ -3627,7 +3613,7 @@ pub(super) const NODE_REPORT_SCRIPT: &str = r#"
 
   function latestScanTimestamp(node) {
     if (!node) return 0;
-    let maxTs = 0;
+    let maxTs = Number(node.last_security_scan_at || 0);
     if (Array.isArray(node.top_cves)) {
       for (const c of node.top_cves) {
         const t = Number((c && c.last_seen_at) || 0);
@@ -3653,7 +3639,6 @@ pub(super) const NODE_REPORT_SCRIPT: &str = r#"
     rescanBtn.addEventListener('click', async () => {
       if (!localMeta || (!sshAlias && !isHubScanned)) return;
       rescanBtn.disabled = true;
-      if (rescanBanner) rescanBanner.hidden = true;
       const liveToast = showNodeToast(
         'info',
         isHubScanned ? `Hub rescanning ${nodeHost}...` : `Rescanning ${nodeHost}...`,
@@ -3856,9 +3841,6 @@ h1 {{ margin: 0; font-size: 1.18rem; font-weight: 700; letter-spacing: -0.015em;
 .auto-dot {{ inline-size: 7px; block-size: 7px; border-radius: 50%; background: var(--control-border); }}
 .auto-btn[aria-pressed="true"] {{ background: var(--ok-bg); color: var(--ok-fg); border-color: var(--ok-bd); }}
 .auto-btn[aria-pressed="true"] .auto-dot {{ background: #22c55e; }}
-.ctrl-output-wrap {{ margin-top: 0.5rem; border: 1px solid var(--border); border-radius: 7px; background: var(--bg); padding: 0.5rem 0.65rem; }}
-.ctrl-output-head {{ display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; margin-bottom: 0.3rem; font-size: 0.78rem; }}
-.ctrl-output-pre {{ margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.75rem; white-space: pre-wrap; max-block-size: 150px; overflow: auto; color: var(--text); }}
 .error-banner {{ display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.5rem 0.8rem; margin-bottom: 0.65rem; border-radius: 8px; border: 1px solid var(--crit-bd); background: var(--crit-bg); color: var(--crit-fg); font-size: 0.82rem; font-weight: 600; }}
 .toolbar {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.6rem; margin-bottom: 0.5rem; }}
 .search-wrap {{ display: flex; align-items: center; gap: 0.65rem; flex: 1 1 280px; }}
@@ -4084,13 +4066,6 @@ dialog.settings-modal::backdrop {{ background: rgba(0, 0, 0, 0.55); }}
     <button type="button" class="ctrl-btn" data-ctrl-action="onboard" data-ctrl-scope="onboard">Onboard</button>
   </div>
   <div id="ctrl-onboard-error" class="ctrl-error" role="alert" hidden></div>
-  <div id="ctrl-output-wrap" class="ctrl-output-wrap" hidden>
-    <div class="ctrl-output-head">
-      <strong id="ctrl-output-cmd" role="status" aria-live="polite">Command output</strong>
-      <button id="ctrl-output-clear" type="button" class="row-ctrl-btn">Clear</button>
-    </div>
-    <pre id="ctrl-output-pre" class="ctrl-output-pre" tabindex="0" role="region" aria-label="Command output"></pre>
-  </div>
 </section>
 <section class="chart-card" aria-labelledby="chart-section-heading">
   <h2 id="chart-section-heading" class="sr-only">Historical fleet metrics</h2>
@@ -4275,6 +4250,35 @@ dialog.settings-modal::backdrop {{ background: rgba(0, 0, 0, 0.55); }}
             "<td class=\"muted-cell\">0/0</td>".to_string()
         };
         let escaped_host = escape_html(&n.hostname);
+        let delayed_chip = if !has_scan_error {
+            let interval_h = n.scan_interval_hours.unwrap_or(6).max(1);
+            let grace_secs = (interval_h as i64) * 3600 + 3600;
+            if let Some(last_ts) = n.last_security_scan_at.filter(|&t| t > 0) {
+                let age = now.saturating_sub(last_ts);
+                if age > grace_secs {
+                    let hrs = age / 3600;
+                    let mins = (age % 3600) / 60;
+                    let age_lbl = if hrs >= 24 {
+                        format!("{}d {}h", hrs / 24, hrs % 24)
+                    } else if mins > 0 {
+                        format!("{hrs}h {mins}m")
+                    } else {
+                        format!("{hrs}h")
+                    };
+                    format!(
+                        "<span class=\"chip chip-warn\" title=\"Security scan is overdue: last completed {} ago (expected every {}h)\">Scan delayed</span>",
+                        escape_html(&age_lbl),
+                        interval_h
+                    )
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
         let cve_score = (n.kev_cves as u64) * 1_000_000
             + (n.critical_cves as u64) * 1_000
             + (n.high_cves as u64);
@@ -4282,7 +4286,7 @@ dialog.settings-modal::backdrop {{ background: rgba(0, 0, 0, 0.55); }}
         let status_num = if stale { 0 } else { 1 };
         let _ = writeln!(
             html,
-            "<tr data-status=\"{status_num}\" data-hostname=\"{host_attr}\" data-tags=\"{tags_attr}\" data-cpu=\"{cpu:.2}\" data-ram=\"{ram_pct:.2}\" data-disk=\"{disk:.2}\" data-uptime=\"{uptime_secs}\" data-cve=\"{cve_score}\" data-eol=\"{eol}\" data-checks=\"{checks_score}\" data-version=\"{ver_attr}\"><td class=\"status-col\"><span class=\"status-dot-only {st_cls}\" title=\"{st_lbl}\" aria-label=\"{st_lbl}\" role=\"img\"></span></td><td class=\"host-cell\"><div class=\"host-cell-inner\"><a class=\"host-link\" href=\"/report/node/{host_href}\"><code>{host}</code></a></div></td><td class=\"muted-cell\">{tags}</td><td class=\"num-col\">{cpu:.1}%</td><td class=\"num-col\">{ram}</td><td class=\"num-col\">{disk:.1}%</td><td class=\"muted-cell\">{uptime}</td>{cve_cell}{eol_cell}{checks_cell}<td class=\"muted-cell ver-cell\"><code>{ver}</code></td><td class=\"ctrl-col\" hidden></td></tr>",
+            "<tr data-status=\"{status_num}\" data-hostname=\"{host_attr}\" data-tags=\"{tags_attr}\" data-cpu=\"{cpu:.2}\" data-ram=\"{ram_pct:.2}\" data-disk=\"{disk:.2}\" data-uptime=\"{uptime_secs}\" data-cve=\"{cve_score}\" data-eol=\"{eol}\" data-checks=\"{checks_score}\" data-version=\"{ver_attr}\"><td class=\"status-col\"><span class=\"status-dot-only {st_cls}\" title=\"{st_lbl}\" aria-label=\"{st_lbl}\" role=\"img\"></span></td><td class=\"host-cell\"><div class=\"host-cell-inner\"><a class=\"host-link\" href=\"/report/node/{host_href}\"><code>{host}</code></a>{delayed_chip}</div></td><td class=\"muted-cell\">{tags}</td><td class=\"num-col\">{cpu:.1}%</td><td class=\"num-col\">{ram}</td><td class=\"num-col\">{disk:.1}%</td><td class=\"muted-cell\">{uptime}</td>{cve_cell}{eol_cell}{checks_cell}<td class=\"muted-cell ver-cell\"><code>{ver}</code></td><td class=\"ctrl-col\" hidden></td></tr>",
             status_num = status_num,
             host_attr = escaped_host,
             tags_attr = escape_html(&tags),
@@ -4296,6 +4300,7 @@ dialog.settings-modal::backdrop {{ background: rgba(0, 0, 0, 0.55); }}
             st_lbl = st_lbl,
             host_href = escape_html(&encode_url_segment(&n.hostname)),
             host = escaped_host,
+            delayed_chip = delayed_chip,
             tags = escape_html(&tags),
             cpu = n.cpu_usage_percent,
             ram = escape_html(&format_memory_pair(n.ram_used_bytes, n.ram_total_bytes)),
@@ -4461,10 +4466,26 @@ pub fn render_fleet_node_html(node: &FleetNodeReport, stale_after_secs: i64) -> 
         .filter(|e| e.checked_at > 0)
         .map(|e| e.checked_at)
         .max();
-    let last_scan_ts = [nvd_ts, osv_ts, distro_ts, kev_ts, eol_ts]
-        .into_iter()
-        .flatten()
-        .max();
+    let last_scan_ts = [
+        node.last_security_scan_at.filter(|&t| t > 0),
+        nvd_ts,
+        osv_ts,
+        distro_ts,
+        kev_ts,
+        eol_ts,
+    ]
+    .into_iter()
+    .flatten()
+    .max();
+    let scan_interval_h = node.scan_interval_hours.unwrap_or(6).max(1);
+    let scan_overdue_age: Option<i64> = last_scan_ts.and_then(|ts| {
+        let age = now.saturating_sub(ts);
+        if age > (scan_interval_h as i64) * 3600 + 3600 {
+            Some(age)
+        } else {
+            None
+        }
+    });
     let fmt_rel = |ts: i64| -> String {
         let age = now.saturating_sub(ts);
         if age < 60 {
@@ -4525,13 +4546,22 @@ pub fn render_fleet_node_html(node: &FleetNodeReport, stale_after_secs: i64) -> 
             } else {
                 ""
             };
+            let overdue_pill = if scan_overdue_age.is_some() {
+                format!(
+                    " <span class=\"badge st-outdated\" title=\"Expected every {}h\">overdue</span>",
+                    scan_interval_h
+                )
+            } else {
+                String::new()
+            };
             format!(
-                " · Last scan: <time data-iso=\"{iso}\" data-format=\"relative\" data-feeds=\"{feeds}\"{scan_via} title=\"{tip}\">{rel}</time>",
+                " · Last scan: <time data-iso=\"{iso}\" data-format=\"relative\" data-feeds=\"{feeds}\"{scan_via} title=\"{tip}\">{rel}</time>{overdue_pill}",
                 iso = escape_html(&iso),
                 feeds = escape_html(&feeds_json),
                 scan_via = scan_via_attr,
                 tip = escape_html(&fallback_tip),
                 rel = escape_html(&rel),
+                overdue_pill = overdue_pill,
             )
         }
         None => String::new(),
@@ -4624,6 +4654,9 @@ h2 {{ margin: 1.2rem 0 0.55rem; font-size: 1.05rem; }}
 .sev-low {{ background: var(--surface-alt); color: var(--text); border-color: var(--border); }}
 .st-kev {{ background: var(--kev-bg); color: var(--kev-fg); border-color: var(--kev-bd); }}
 .st-ai {{ background: var(--surface-alt); color: var(--accent); border-color: var(--border); }}
+.scan-warn {{ padding: 0.5rem 0.75rem; margin: 0.5rem 0; border: 1px solid var(--warn-bd); border-radius: 7px; background: var(--warn-bg); color: var(--warn-fg); font-size: 0.82rem; font-weight: 600; }}
+.fix-ver {{ font-size: 0.74rem; color: var(--muted); margin-top: 0.12rem; }}
+.st-ai {{ background: var(--surface-alt); color: var(--accent); border-color: var(--border); }}
 .st-unknown {{ background: var(--surface-alt); color: var(--muted); border-color: var(--border); }}
 .table-wrapper {{ overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); scroll-padding-top: 2.5rem; }}
 table {{ width: 100%; border-collapse: separate; border-spacing: 0; font-size: 0.86rem; }}
@@ -4677,7 +4710,6 @@ tbody tr:hover {{ background: var(--surface-alt); }}
 .chart-axis {{ fill: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; }}
 .chart-hover-line {{ stroke: var(--muted); stroke-width: 1; stroke-dasharray: 3 3; }}
 .chart-tooltip {{ position: absolute; inset-block-start: 4px; inset-inline-end: 8px; padding: 0.18rem 0.5rem; border-radius: 6px; background: var(--surface-alt); border: 1px solid var(--border); font-size: 0.75rem; font-variant-numeric: tabular-nums; pointer-events: none; opacity: 0; transition: opacity 0.12s ease; }}
-.rescan-banner {{ display: flex; align-items: center; gap: 0.55rem; padding: 0.5rem 0.85rem; margin-bottom: 0.75rem; border: 1px solid var(--accent); border-radius: 8px; background: var(--surface); color: var(--text); font-size: 0.83rem; font-weight: 600; }}
 .spinner {{ inline-size: 14px; block-size: 14px; border: 2px solid var(--border); border-top-color: var(--accent); border-radius: 50%; animation: spin 0.75s linear infinite; flex-shrink: 0; }}
 @keyframes spin {{ to {{ transform: rotate(360deg); }} }}
 .toast-stack {{ position: fixed; inset-block-end: 0.9rem; inset-inline-end: 0.9rem; z-index: 80; display: flex; flex-direction: column; gap: 0.5rem; max-inline-size: min(380px, 92vw); pointer-events: none; }}
@@ -4724,10 +4756,6 @@ tbody tr:hover {{ background: var(--surface-alt); }}
   </div>
 </header>
 {scan_banner}
-<div id="node-rescan-banner" class="rescan-banner" role="status" aria-live="polite" hidden>
-  <span id="node-rescan-spinner" class="spinner" aria-hidden="true"></span>
-  <span id="node-rescan-text">Scanning...</span>
-</div>
 <nav class="jump-nav" aria-label="Report sections">
   <a href="#cve-heading">Security Findings &amp; CVEs ({total_cves})</a>
   <a href="#eol-heading">OS &amp; Runtime EOL ({eol})</a>
@@ -4769,8 +4797,8 @@ tbody tr:hover {{ background: var(--surface-alt); }}
   <div class="card"><div class="kpi-label">CISA KEV / EOL Issues</div><div class="kpi-value">{kev} / {eol}</div><div class="kpi-sub">Tracked findings: {total_cves}</div></div>
   <div class="card"><div class="kpi-label">CPU Usage</div><div class="kpi-value">{cpu:.1}%</div><div class="kpi-sub">Load avg 1m: {load:.2}</div></div>
   <div class="card"><div class="kpi-label">Memory</div><div class="kpi-value">{ram_pct:.1}%</div><div class="kpi-sub">{ram_pair}</div></div>
-  <div class="card"><div class="kpi-label">Max Disk</div><div class="kpi-value">{disk:.1}%</div><div class="kpi-sub">Ports: {ports}</div></div>
-  <div class="card"><div class="kpi-label">Uptime</div><div class="kpi-value">{uptime}</div><div class="kpi-sub">EP: {ep_ok}/{ep_tot} · DB: {db_ok}/{db_tot}</div></div>
+  <div class="card"><div class="kpi-label">Max Disk</div><div class="kpi-value">{disk:.1}%</div><div class="kpi-sub">I/O: R {disk_r} · W {disk_w}</div></div>
+  <div class="card"><div class="kpi-label">Uptime &amp; Net</div><div class="kpi-value">{uptime}</div><div class="kpi-sub">RX {net_rx} · TX {net_tx} · Ports: {ports}</div></div>
 </div>
 <section aria-labelledby="cve-heading">
 <h2 id="cve-heading" class="section-head">
@@ -4792,6 +4820,7 @@ tbody tr:hover {{ background: var(--surface-alt); }}
     <button type="button" class="filter-btn" data-sev="MEDIUM" aria-pressed="false">Medium ({med})</button>
     <button type="button" class="filter-btn" data-sev="LOW" aria-pressed="false">Low ({low})</button>
     <button type="button" class="filter-btn" data-sev="KEV" aria-pressed="false">KEV ({kev})</button>
+    {ai_filter_btn}
   </div>
 </div>
 <p id="cve-filter-status" class="filter-status" role="status" aria-live="polite" aria-atomic="true">Showing {total_cves} of {total_cves} findings.</p>
@@ -4810,17 +4839,53 @@ tbody tr:hover {{ background: var(--surface-alt); }}
         st_lbl = st_lbl,
         reported_iso = escape_html(&reported_iso),
         last_scan_html = last_scan_html,
-        scan_banner = if let Some(ref err) = node.scan_error {
-            format!(
-                "<div class=\"scan-banner\" role=\"alert\">Security feed unreachable on this node ({}). Waiting for Hub-assisted scan or internet access - CVE and EOL counts below are not verified.</div>",
-                escape_html(err)
-            )
-        } else if node.scan_source.as_deref() == Some("hub") {
-            "<div class=\"scan-banner\" role=\"status\">Security advisories scanned by the Fleet Hub (offline/air-gapped or scan_via_hub enabled).</div>".to_string()
-        } else if !node.security_scan_completed && node.top_cves.is_empty() {
-            "<div class=\"scan-banner\" role=\"status\">Initial CVE &amp; EOL security scan is still running on this server. Results will appear automatically once the scan finishes.</div>".to_string()
-        } else {
-            String::new()
+        scan_banner = {
+            let mut banners = String::new();
+            if let Some(ref err) = node.scan_error {
+                let _ = write!(
+                    banners,
+                    "<div class=\"scan-banner\" role=\"alert\">Security feed unreachable on this node ({}). Waiting for Hub-assisted scan or internet access - CVE and EOL counts below are not verified.</div>",
+                    escape_html(err)
+                );
+            } else if node.scan_source.as_deref() == Some("hub") {
+                banners.push_str("<div class=\"scan-banner\" role=\"status\">Security advisories scanned by the Fleet Hub (offline/air-gapped or scan_via_hub enabled).</div>");
+            } else if !node.security_scan_completed && node.top_cves.is_empty() {
+                banners.push_str("<div class=\"scan-banner\" role=\"status\">Initial CVE &amp; EOL security scan is still running on this server. Results will appear automatically once the scan finishes.</div>");
+            }
+            if let Some(age) = scan_overdue_age {
+                if node.scan_error.is_none() {
+                    let hrs = age / 3600;
+                    let mins = (age % 3600) / 60;
+                    let age_lbl = if hrs >= 24 {
+                        format!("{}d {}h", hrs / 24, hrs % 24)
+                    } else if mins > 0 {
+                        format!("{hrs}h {mins}m")
+                    } else {
+                        format!("{hrs}h")
+                    };
+                    let _ = write!(
+                        banners,
+                        "<div class=\"scan-banner\" role=\"status\">Security scan is overdue: last completed {} ago (expected every {}h). Click Rescan or check agent logs.</div>",
+                        escape_html(&age_lbl),
+                        scan_interval_h
+                    );
+                }
+            }
+            banners
+        },
+        ai_filter_btn = {
+            let ai_cnt = node
+                .top_cves
+                .iter()
+                .filter(|f| f.ai_watchlist_match)
+                .count();
+            if ai_cnt > 0 {
+                format!(
+                    "<button type=\"button\" class=\"filter-btn\" data-sev=\"AI\" aria-pressed=\"false\">AI ({ai_cnt})</button>"
+                )
+            } else {
+                String::new()
+            }
         },
         tags = escape_html(&tags),
         ver = escape_html(&node.sentinel_version),
@@ -4852,16 +4917,12 @@ tbody tr:hover {{ background: var(--surface-alt); }}
             node.ram_total_bytes
         )),
         disk = node.disk_max_used_percent,
+        disk_r = escape_html(&format_rate_bytes_per_sec(node.disk_read_bytes_per_sec)),
+        disk_w = escape_html(&format_rate_bytes_per_sec(node.disk_write_bytes_per_sec)),
+        net_rx = escape_html(&format_rate_bytes_per_sec(node.net_rx_bytes_per_sec)),
+        net_tx = escape_html(&format_rate_bytes_per_sec(node.net_tx_bytes_per_sec)),
         ports = node.listening_ports_count,
         uptime = escape_html(&format_uptime(node.uptime_secs)),
-        ep_ok = node
-            .endpoints_total
-            .saturating_sub(node.endpoints_unhealthy),
-        ep_tot = node.endpoints_total,
-        db_ok = node
-            .databases_total
-            .saturating_sub(node.databases_unhealthy),
-        db_tot = node.databases_total,
         crit = node.critical_cves,
         high = node.high_cves,
         med = node.medium_cves,
@@ -4929,9 +4990,10 @@ tbody tr:hover {{ background: var(--surface-alt); }}
         };
         let _ = writeln!(
             html,
-            "<tr data-sev=\"{sev}\" data-kev=\"{kev_flag}\"><td class=\"nowrap\"><span class=\"badge {sev_cls}\">{sev}</span>{kev_badge}{ai_badge}</td><td class=\"nowrap\">{id_cell}</td><td><strong>{pkg}</strong></td><td class=\"nowrap\">{ver_cell}</td><td class=\"nowrap\">{eco}</td>{summary_cell}</tr>",
+            "<tr data-sev=\"{sev}\" data-kev=\"{kev_flag}\" data-ai=\"{ai_flag}\"><td class=\"nowrap\"><span class=\"badge {sev_cls}\">{sev}</span>{kev_badge}{ai_badge}</td><td class=\"nowrap\">{id_cell}</td><td><strong>{pkg}</strong></td><td class=\"nowrap\">{ver_cell}</td><td class=\"nowrap\">{eco}</td>{summary_cell}</tr>",
             sev = escape_html(&sev_upper),
             kev_flag = if f.in_kev { "1" } else { "0" },
+            ai_flag = if f.ai_watchlist_match { "1" } else { "0" },
             sev_cls = sev_cls,
             kev_badge = kev_badge,
             ai_badge = ai_badge,
@@ -4943,6 +5005,11 @@ tbody tr:hover {{ background: var(--surface-alt); }}
         );
     }
 
+    if node.top_cves.is_empty() {
+        html.push_str(
+            "<tr><td colspan=\"6\" class=\"empty-cell\">No security findings reported for this server.</td></tr>\n",
+        );
+    }
     html.push_str(
         "<tr id=\"cve-empty-row\" hidden><td colspan=\"6\" class=\"empty-cell\">No security findings match the active filter.</td></tr>\n\
          </tbody></table></div></div></section>",
@@ -5187,6 +5254,9 @@ tbody tr:last-child td {{ border-bottom: none; }}
 .sev-medium, .st-outdated {{ background: var(--warn-bg); color: var(--warn-fg); border-color: var(--warn-bd); }}
 .sev-low, .st-unknown {{ background: var(--surface-alt); color: var(--muted); border-color: var(--border); }}
 .st-kev {{ background: var(--kev-bg); color: var(--kev-fg); border-color: var(--kev-bd); }}
+.st-ai {{ background: var(--surface-alt); color: var(--accent); border-color: var(--border); }}
+.scan-warn {{ padding: 0.5rem 0.75rem; margin: 0.5rem 0; border: 1px solid var(--warn-bd); border-radius: 7px; background: var(--warn-bg); color: var(--warn-fg); font-size: 0.82rem; font-weight: 600; }}
+.fix-ver {{ font-size: 0.74rem; color: var(--muted); margin-top: 0.12rem; }}
 .node-section {{ margin-top: 1.6rem; padding-top: 1rem; border-top: 2px solid var(--border); }}
 .node-link {{ color: var(--accent); text-decoration: none; font-weight: 600; }}
 .node-link:hover {{ text-decoration: underline; }}
@@ -5251,18 +5321,33 @@ tbody tr:last-child td {{ border-bottom: none; }}
         } else {
             n.tags.join(", ")
         };
+        let has_scan_err = n.scan_error.as_deref().is_some_and(|e| !e.is_empty());
+        let cve_summary =
+            if has_scan_err && n.critical_cves == 0 && n.high_cves == 0 && n.kev_cves == 0 {
+                "<span class=\"badge st-outdated\">Feed Error</span>".to_string()
+            } else if !n.security_scan_completed
+                && !has_scan_err
+                && n.critical_cves == 0
+                && n.high_cves == 0
+                && n.kev_cves == 0
+            {
+                "<span class=\"badge st-unknown\">Scanning</span>".to_string()
+            } else {
+                format!(
+                    "C:{} / H:{} / KEV:{}",
+                    n.critical_cves, n.high_cves, n.kev_cves
+                )
+            };
         let _ = writeln!(
             html,
-            "<tr><td><span class=\"badge {st_cls}\">{st_lbl}</span></td><td><a class=\"node-link\" href=\"#node-{idx}\"><code>{host}</code></a></td><td>{tags}</td><td class=\"nowrap\">{cpu:.1}%</td><td class=\"nowrap\">{ram}</td><td class=\"nowrap\">{disk:.1}%</td><td class=\"nowrap\">{uptime}</td><td class=\"nowrap\">C:{crit} / H:{high} / KEV:{kev}</td><td>{eol}</td><td>{dbf}/{epf}</td><td><code>{ver}</code></td></tr>",
+            "<tr><td><span class=\"badge {st_cls}\">{st_lbl}</span></td><td><a class=\"node-link\" href=\"#node-{idx}\"><code>{host}</code></a></td><td>{tags}</td><td class=\"nowrap\">{cpu:.1}%</td><td class=\"nowrap\">{ram}</td><td class=\"nowrap\">{disk:.1}%</td><td class=\"nowrap\">{uptime}</td><td class=\"nowrap\">{cve_summary}</td><td>{eol}</td><td>{dbf}/{epf}</td><td><code>{ver}</code></td></tr>",
             host = escape_html(&n.hostname),
             tags = escape_html(&tags),
             cpu = n.cpu_usage_percent,
             ram = escape_html(&format_memory_pair(n.ram_used_bytes, n.ram_total_bytes)),
             disk = n.disk_max_used_percent,
             uptime = escape_html(&format_uptime(n.uptime_secs)),
-            crit = n.critical_cves,
-            high = n.high_cves,
-            kev = n.kev_cves,
+            cve_summary = cve_summary,
             eol = n.eol_issues,
             dbf = n.databases_unhealthy,
             epf = n.endpoints_unhealthy,
@@ -5294,13 +5379,28 @@ tbody tr:last-child td {{ border-bottom: none; }}
             rep = escape_html(&reported_iso),
         );
 
+        if let Some(ref err) = n.scan_error {
+            if !err.is_empty() {
+                let _ = write!(
+                    html,
+                    "<div class=\"scan-warn\">Security scan incomplete or feed unreachable: {}</div>",
+                    escape_html(err)
+                );
+            }
+        }
         let _ = write!(
             html,
             "<h3>Security Findings &amp; CVEs ({})</h3>",
             n.top_cves.len()
         );
         if n.top_cves.is_empty() {
-            html.push_str("<p class=\"meta\">No CVE findings reported.</p>");
+            if n.scan_error.as_deref().is_some_and(|e| !e.is_empty()) {
+                html.push_str(
+                    "<p class=\"meta\">CVE counts are not verified due to feed error.</p>",
+                );
+            } else {
+                html.push_str("<p class=\"meta\">No CVE findings reported.</p>");
+            }
         } else {
             let _ = write!(
                 html,
@@ -5321,13 +5421,27 @@ tbody tr:last-child td {{ border-bottom: none; }}
                 } else {
                     ""
                 };
+                let ai_badge = if f.ai_watchlist_match {
+                    " <span class=\"badge st-ai\">AI</span>"
+                } else {
+                    ""
+                };
+                let ver_cell = if let Some(ref fix) = f.fixed_version {
+                    format!(
+                        "<code>{}</code><div class=\"fix-ver\">fix: {}</div>",
+                        escape_html(&f.package_version),
+                        escape_html(fix)
+                    )
+                } else {
+                    format!("<code>{}</code>", escape_html(&f.package_version))
+                };
                 let _ = writeln!(
                     html,
-                    "<tr><td class=\"nowrap\"><span class=\"badge {sev_cls}\">{sev}</span>{kev_badge}</td><td class=\"nowrap\"><code>{id}</code></td><td><strong>{pkg}</strong></td><td class=\"nowrap\"><code>{ver}</code></td><td class=\"nowrap\">{eco}</td><td>{sum}</td></tr>",
+                    "<tr><td class=\"nowrap\"><span class=\"badge {sev_cls}\">{sev}</span>{kev_badge}{ai_badge}</td><td class=\"nowrap\"><code>{id}</code></td><td><strong>{pkg}</strong></td><td class=\"nowrap\">{ver_cell}</td><td class=\"nowrap\">{eco}</td><td>{sum}</td></tr>",
                     sev = escape_html(&sev_upper),
                     id = escape_html(&f.cve_id),
                     pkg = escape_html(&f.package_name),
-                    ver = escape_html(&f.package_version),
+                    ver_cell = ver_cell,
                     eco = escape_html(&f.ecosystem),
                     sum = escape_html(&f.summary),
                 );
