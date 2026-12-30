@@ -597,6 +597,12 @@ async fn cmd_hub(path: &Path) -> Result<()> {
         ct.clone(),
     );
 
+    let oauth_state = sentinel_monitor::mcp::oauth::OAuthState::from_config(
+        storage.clone(),
+        &cfg.fleet.oauth,
+        "Sentinel-Monitor Fleet",
+    );
+
     let mut hub_result: Result<()> = Ok(());
     tokio::select! {
         _ = shutdown_signal() => {
@@ -612,6 +618,7 @@ async fn cmd_hub(path: &Path) -> Result<()> {
             cfg.security.ignore_cves.clone(),
             stale_after,
             hub_alerts,
+            oauth_state,
             hub_ct,
         ) => {
             if let Err(err) = res {
@@ -977,12 +984,17 @@ async fn cmd_run(path: &Path) -> Result<()> {
                 let bearer = cfg.mcp.bearer_token.clone().unwrap_or_default();
                 let bind = cfg.mcp.bind_address.clone();
                 let http_ct = ct.clone();
+                let oauth_state = sentinel_monitor::mcp::oauth::OAuthState::from_config(
+                    storage.clone(),
+                    &cfg.mcp.oauth,
+                    hostname.clone(),
+                );
 
                 tokio::select! {
                     _ = shutdown_signal() => {
                         info!("received shutdown signal, stopping services cleanly");
                     }
-                    res = mcp::http::serve_http(mcp_server, &bind, bearer, http_ct) => {
+                    res = mcp::http::serve_http(mcp_server, &bind, bearer, oauth_state, http_ct) => {
                         if let Err(err) = res {
                             error!(error = %err, "MCP HTTP server failed; stopping daemon to prevent duplicate/broken instance");
                             ct.cancel();

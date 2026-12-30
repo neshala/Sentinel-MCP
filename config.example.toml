@@ -145,3 +145,12 @@ hub_bind_address = "127.0.0.1:8790"
 # hub_ingest_token = "${SENTINEL_HUB_INGEST_TOKEN}"
 # hub_hmac_secret = "${SENTINEL_HUB_HMAC_SECRET}"
 stale_after_secs = 300
+
+# Optional standard OAuth 2.1 + PKCE + Dynamic Client Registration (RFC 9728/8414/7591)
+# for remote MCP clients such as Gemini Desktop or Claude. Also available under [mcp.oauth].
+# [fleet.oauth]
+# enabled = false
+# issuer_url = "https://mcp.example.com"
+# authorize_secret = "${SENTINEL_OAUTH_SECRET}"
+# access_token_ttl_secs = 3600
+# refresh_token_ttl_secs = 2592000

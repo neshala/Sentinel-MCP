@@ -1,4 +1,5 @@
 pub mod http;
+pub mod oauth;
 
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},

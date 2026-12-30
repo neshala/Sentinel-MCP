@@ -103,11 +103,16 @@ impl HubRateLimiter {
 struct HubAuthState {
     hmac_key: [u8; 32],
     expected_digest: [u8; 32],
+    oauth: Option<crate::mcp::oauth::OAuthState>,
     rate_limiter: Arc<Mutex<HubRateLimiter>>,
 }
 
 impl HubAuthState {
     fn new(expected_token: &str) -> Self {
+        Self::with_oauth(expected_token, None)
+    }
+
+    fn with_oauth(expected_token: &str, oauth: Option<crate::mcp::oauth::OAuthState>) -> Self {
         let mut hmac_key = [0u8; 32];
         hmac_key[..16].copy_from_slice(Uuid::new_v4().as_bytes());
         hmac_key[16..].copy_from_slice(Uuid::new_v4().as_bytes());
@@ -120,13 +125,20 @@ impl HubAuthState {
         Self {
             hmac_key,
             expected_digest,
+            oauth,
             rate_limiter: Arc::new(Mutex::new(HubRateLimiter::default())),
         }
     }
 
     fn verify(&self, provided: &str) -> bool {
         let key = hmac::Key::new(hmac::HMAC_SHA256, &self.hmac_key);
-        hmac::verify(&key, provided.as_bytes(), &self.expected_digest).is_ok()
+        if hmac::verify(&key, provided.as_bytes(), &self.expected_digest).is_ok() {
+            return true;
+        }
+        if let Some(ref oauth) = self.oauth {
+            return oauth.verify_access_token(provided);
+        }
+        false
     }
 }
 
@@ -492,11 +504,13 @@ pub fn build_hub_router(
         Vec::new(),
         stale_after_secs,
         None,
+        None,
         ct,
     )
 }
 
-/// Build the Fleet Hub router with optional Hub-level outbound alerting (`[[alerts.webhooks]]` / `[alerts.telegram]`).
+/// Build the Fleet Hub router with optional Hub-level outbound alerting (`[[alerts.webhooks]]` / `[alerts.telegram]`)
+/// and optional standard OAuth 2.1 + PKCE + DCR for `/mcp`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_hub_router_with_alerts(
     storage: Storage,
@@ -507,6 +521,7 @@ pub fn build_hub_router_with_alerts(
     ignore_cves: Vec<String>,
     stale_after_secs: i64,
     alerts: Option<Arc<AlertEngine>>,
+    oauth_state: Option<crate::mcp::oauth::OAuthState>,
     ct: CancellationToken,
 ) -> Router {
     let http_config = StreamableHttpServerConfig::default().with_cancellation_token(ct);
@@ -519,6 +534,7 @@ pub fn build_hub_router_with_alerts(
         );
 
     let read_auth = HubAuthState::new(&bearer_token);
+    let mcp_auth = HubAuthState::with_oauth(&bearer_token, oauth_state.clone());
     let ingest_auth = HubAuthState::new(&ingest_token);
 
     let read_state = ReadState {
@@ -570,11 +586,18 @@ pub fn build_hub_router_with_alerts(
         .route("/report", get(handle_fleet_report))
         .route("/report/node/{hostname}", get(handle_fleet_node_report))
         .with_state(read_state)
-        .route_service("/mcp", mcp_service)
         .layer(middleware::from_fn_with_state(
             read_auth,
             hub_auth_middleware,
         ));
+
+    let mcp_routes =
+        Router::new()
+            .route_service("/mcp", mcp_service)
+            .layer(middleware::from_fn_with_state(
+                mcp_auth,
+                hub_auth_middleware,
+            ));
 
     let csp = HeaderValue::from_str(&format!(
         "default-src 'none'; style-src 'unsafe-inline'; script-src {} {} {} {}; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
@@ -585,14 +608,18 @@ pub fn build_hub_router_with_alerts(
     ))
     .expect("valid Hub CSP header value");
 
-    Router::new()
+    let mut router = Router::new()
         .route("/healthz", get(|| async { StatusCode::OK }))
         .merge(ingest_routes)
         .merge(read_routes)
-        .layer(middleware::from_fn_with_state(
-            csp,
-            security_headers_middleware,
-        ))
+        .merge(mcp_routes);
+    if let Some(oauth_st) = oauth_state {
+        router = router.merge(crate::mcp::oauth::build_oauth_router(oauth_st));
+    }
+    router.layer(middleware::from_fn_with_state(
+        csp,
+        security_headers_middleware,
+    ))
 }
 
 /// Start the central Fleet Hub HTTP + MCP server (plus optional Hub-level outbound alerting
@@ -608,6 +635,7 @@ pub async fn serve_hub(
     ignore_cves: Vec<String>,
     stale_after_secs: i64,
     alerts: Option<Arc<AlertEngine>>,
+    oauth_state: Option<crate::mcp::oauth::OAuthState>,
     ct: CancellationToken,
 ) -> anyhow::Result<()> {
     let addr: SocketAddr = bind_address.parse()?;
@@ -620,6 +648,7 @@ pub async fn serve_hub(
         ignore_cves,
         stale_after_secs,
         alerts.clone(),
+        oauth_state,
         ct.clone(),
     );
 
@@ -1839,7 +1868,14 @@ async fn hub_auth_middleware(
     State(auth): State<HubAuthState>,
     req: Request,
     next: Next,
-) -> Result<Response, StatusCode> {
+) -> Response {
+    use axum::http::Method;
+    use axum::response::IntoResponse;
+
+    if req.method() == Method::OPTIONS && auth.oauth.is_some() {
+        return crate::mcp::oauth::cors_preflight_response();
+    }
+
     let client_ip = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -1850,7 +1886,7 @@ async fn hub_auth_middleware(
     {
         let mut limiter = auth.rate_limiter.lock().expect("hub auth limiter poisoned");
         if limiter.is_throttled(client_ip, now) {
-            return Err(StatusCode::TOO_MANY_REQUESTS);
+            return StatusCode::TOO_MANY_REQUESTS.into_response();
         }
     }
 
@@ -1865,13 +1901,23 @@ async fn hub_auth_middleware(
             if let Ok(mut limiter) = auth.rate_limiter.lock() {
                 limiter.clear(client_ip);
             }
-            Ok(next.run(req).await)
+            let mut resp = next.run(req).await;
+            if auth.oauth.is_some() {
+                crate::mcp::oauth::attach_cors_headers(&mut resp);
+            }
+            resp
         }
         _ => {
             if let Ok(mut limiter) = auth.rate_limiter.lock() {
                 limiter.record_failure(client_ip, now);
             }
-            Err(StatusCode::UNAUTHORIZED)
+            let mut resp = StatusCode::UNAUTHORIZED.into_response();
+            if let Some(ref oauth) = auth.oauth {
+                resp.headers_mut()
+                    .insert(header::WWW_AUTHENTICATE, oauth.www_authenticate_header());
+                crate::mcp::oauth::attach_cors_headers(&mut resp);
+            }
+            resp
         }
     }
 }

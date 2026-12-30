@@ -2,6 +2,15 @@
 
 All notable changes to Sentinel-Monitor are documented in this file.
 
+## [0.6.27] - 2026-12-30
+
+### Added
+- **Standard OAuth 2.1 + PKCE + Dynamic Client Registration for Remote MCP (`src/mcp/oauth.rs`, `src/fleet/hub/mod.rs`, `src/mcp/http.rs`, `src/config.rs`, `src/storage/`):**
+  - Opt-in `[fleet.oauth]` (Fleet Hub) and `[mcp.oauth]` (standalone single-host HTTP MCP) support with zero new crate dependencies.
+  - Implements RFC 9728 Protected Resource Metadata (`/.well-known/oauth-protected-resource`), RFC 8414 Authorization Server Metadata (`/.well-known/oauth-authorization-server`), RFC 7591 Dynamic Client Registration (`POST /oauth/register`), browser consent with CSRF protection and constant-time passphrase verification (`GET/POST /oauth/authorize`), and `POST /oauth/token` with mandatory PKCE `S256` and rotating refresh tokens.
+  - Persists registered clients and SHA-256 hashed access/refresh tokens in SQLite (`oauth_clients`, `oauth_tokens`) so remote MCP clients such as Gemini Desktop or Claude remain signed in across restarts and upgrades.
+  - Strictly isolates OAuth 2.1 tokens to read-only `/mcp` routes (never granting access to `/api/v1/ingest`, node deletion, or admin controls) while preserving full backward compatibility with static Bearer tokens.
+
 ## [0.6.26] - 2026-12-30
 
 ### Added

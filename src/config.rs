@@ -287,6 +287,42 @@ impl Config {
             }
         }
 
+        // [mcp.oauth] & [fleet.oauth]
+        for (section, oauth) in [
+            ("mcp.oauth", &self.mcp.oauth),
+            ("fleet.oauth", &self.fleet.oauth),
+        ] {
+            if oauth.enabled {
+                let issuer = oauth.issuer_url.as_deref().unwrap_or("").trim();
+                let valid_issuer = !issuer.is_empty()
+                    && !issuer.contains("${")
+                    && (issuer.starts_with("https://")
+                        || issuer.starts_with("http://127.0.0.1")
+                        || issuer.starts_with("http://localhost"));
+                if !valid_issuer {
+                    errors.push(format!(
+                        "{section}.issuer_url must be a valid https:// URL (or http://127.0.0.1 / http://localhost for local testing) when enabled"
+                    ));
+                }
+                let secret = oauth.authorize_secret.as_deref().unwrap_or("").trim();
+                if secret.len() < 8 || secret.contains("${") {
+                    errors.push(format!(
+                        "{section}.authorize_secret must be at least 8 characters (with no unexpanded ${{...}} placeholders) when enabled"
+                    ));
+                }
+                if oauth.access_token_ttl_secs < 60 || oauth.access_token_ttl_secs > 86_400 {
+                    errors.push(format!(
+                        "{section}.access_token_ttl_secs must be between 60 and 86400"
+                    ));
+                }
+                if oauth.refresh_token_ttl_secs < 300 {
+                    errors.push(format!(
+                        "{section}.refresh_token_ttl_secs must be at least 300"
+                    ));
+                }
+            }
+        }
+
         // [fleet]
         if self.fleet.push_enabled {
             let valid_hub_url = self
@@ -441,11 +477,38 @@ pub enum McpTransport {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
+pub struct OAuthConfig {
+    pub enabled: bool,
+    /// Public HTTPS base URL of this MCP server (e.g. "https://mcp.example.com").
+    pub issuer_url: Option<String>,
+    /// Secret passphrase/PIN required to approve OAuth 2.1 authorization in the browser.
+    pub authorize_secret: Option<String>,
+    /// Access token TTL in seconds (default: 3600 = 1 hour).
+    pub access_token_ttl_secs: u64,
+    /// Refresh token TTL in seconds (default: 2592000 = 30 days).
+    pub refresh_token_ttl_secs: u64,
+}
+
+impl Default for OAuthConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            issuer_url: None,
+            authorize_secret: None,
+            access_token_ttl_secs: 3600,
+            refresh_token_ttl_secs: 2_592_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct McpConfig {
     pub enabled: bool,
     pub transport: McpTransport,
     pub bind_address: String,
     pub bearer_token: Option<String>,
+    pub oauth: OAuthConfig,
 }
 
 impl Default for McpConfig {
@@ -455,6 +518,7 @@ impl Default for McpConfig {
             transport: McpTransport::Stdio,
             bind_address: "127.0.0.1:8787".to_string(),
             bearer_token: None,
+            oauth: OAuthConfig::default(),
         }
     }
 }
@@ -587,6 +651,7 @@ pub struct FleetConfig {
     pub hub_ingest_token: Option<String>,
     pub hub_hmac_secret: Option<String>,
     pub stale_after_secs: u64,
+    pub oauth: OAuthConfig,
 }
 
 impl Default for FleetConfig {
@@ -603,6 +668,7 @@ impl Default for FleetConfig {
             hub_ingest_token: None,
             hub_hmac_secret: None,
             stale_after_secs: 300,
+            oauth: OAuthConfig::default(),
         }
     }
 }

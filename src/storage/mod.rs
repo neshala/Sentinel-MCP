@@ -357,6 +357,10 @@ impl Storage {
             "DELETE FROM fleet_seen_advisories WHERE first_seen_at < ?1",
             params![stale_seen_cutoff],
         )?;
+        let oauth_deleted = tx.execute(
+            "DELETE FROM oauth_tokens WHERE expires_at < ?1",
+            params![chrono::Utc::now().timestamp()],
+        )?;
         tx.commit()?;
         if snapshots_deleted > 0
             || endpoints_deleted > 0
@@ -365,6 +369,7 @@ impl Storage {
             || cooldowns_deleted > 0
             || events_deleted > 0
             || seen_deleted > 0
+            || oauth_deleted > 0
         {
             let _ = conn
                 .execute_batch("PRAGMA incremental_vacuum(200); PRAGMA wal_checkpoint(TRUNCATE);");
@@ -1747,6 +1752,131 @@ impl Storage {
                 .optional()?;
             Ok(raw.and_then(|v| v.parse::<i64>().ok()))
         })
+    }
+
+    /// Persist a dynamically registered OAuth 2.1 client (capped at 256 clients).
+    pub fn insert_oauth_client(
+        &self,
+        client_id: &str,
+        client_name: &str,
+        redirect_uris: &[String],
+        created_at: i64,
+    ) -> Result<(), StorageError> {
+        let uris_json = serde_json::to_string(redirect_uris)?;
+        let mut conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            r#"
+            INSERT INTO oauth_clients (client_id, client_name, redirect_uris_json, created_at)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(client_id) DO UPDATE SET
+                client_name = excluded.client_name,
+                redirect_uris_json = excluded.redirect_uris_json
+            "#,
+            params![client_id, client_name, uris_json, created_at],
+        )?;
+        tx.execute(
+            r#"
+            DELETE FROM oauth_clients
+            WHERE client_id NOT IN (
+                SELECT client_id FROM oauth_clients ORDER BY created_at DESC LIMIT 256
+            )
+            "#,
+            [],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Look up a registered OAuth 2.1 client by `client_id`.
+    pub fn get_oauth_client(
+        &self,
+        client_id: &str,
+    ) -> Result<Option<(String, Vec<String>)>, StorageError> {
+        self.with_reader(|conn| {
+            let row: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT client_name, redirect_uris_json FROM oauth_clients WHERE client_id = ?1",
+                    params![client_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            Ok(row.map(|(name, raw)| {
+                let uris = serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default();
+                (name, uris)
+            }))
+        })
+    }
+
+    /// Persist a SHA-256 hashed OAuth 2.1 access or refresh token (pruning expired rows).
+    pub fn insert_oauth_token(
+        &self,
+        token_hash: &str,
+        token_type: &str,
+        client_id: &str,
+        scope: &str,
+        expires_at: i64,
+        created_at: i64,
+    ) -> Result<(), StorageError> {
+        let mut conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM oauth_tokens WHERE expires_at <= ?1",
+            params![created_at],
+        )?;
+        tx.execute(
+            r#"
+            INSERT INTO oauth_tokens (token_hash, token_type, client_id, scope, expires_at, created_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "#,
+            params![token_hash, token_type, client_id, scope, expires_at, created_at],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Validate a SHA-256 hashed OAuth 2.1 access token (returns `true` if unexpired).
+    pub fn verify_oauth_access_token(
+        &self,
+        token_hash: &str,
+        now: i64,
+    ) -> Result<bool, StorageError> {
+        self.with_reader(|conn| {
+            let found: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM oauth_tokens WHERE token_hash = ?1 AND token_type = 'access' AND expires_at > ?2",
+                    params![token_hash, now],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(found.is_some())
+        })
+    }
+
+    /// Atomically consume a SHA-256 hashed refresh token for rotation, returning `(client_id, scope)`
+    /// if valid and unexpired.
+    pub fn consume_oauth_refresh_token(
+        &self,
+        token_hash: &str,
+        now: i64,
+    ) -> Result<Option<(String, String)>, StorageError> {
+        let mut conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT client_id, scope FROM oauth_tokens WHERE token_hash = ?1 AND token_type = 'refresh' AND expires_at > ?2",
+                params![token_hash, now],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if row.is_some() {
+            tx.execute(
+                "DELETE FROM oauth_tokens WHERE token_hash = ?1",
+                params![token_hash],
+            )?;
+        }
+        tx.commit()?;
+        Ok(row)
     }
 
     /// Persist or clear the latest security scan feed error in `app_meta` so CLI, TUI,

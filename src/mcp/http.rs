@@ -21,6 +21,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::logs::{self, LogQuery};
+use crate::mcp::oauth::{self, OAuthState};
 use crate::mcp::SentinelMcpServer;
 use crate::report::{self, ReportData};
 
@@ -32,11 +33,12 @@ const MAX_TRACKED_CLIENT_IPS: usize = 4_096;
 struct AuthState {
     hmac_key: [u8; 32],
     expected_digest: [u8; 32],
+    oauth: Option<OAuthState>,
     rate_limiter: Arc<Mutex<AuthRateLimiter>>,
 }
 
 impl AuthState {
-    fn new(expected_token: &str) -> Self {
+    fn new(expected_token: &str, oauth: Option<OAuthState>) -> Self {
         // Ephemeral 32-byte random HMAC key per router instance for fixed-length constant-time verification.
         let mut hmac_key = [0u8; 32];
         hmac_key[..16].copy_from_slice(Uuid::new_v4().as_bytes());
@@ -46,13 +48,20 @@ impl AuthState {
         Self {
             hmac_key,
             expected_digest,
+            oauth,
             rate_limiter: Arc::new(Mutex::new(AuthRateLimiter::default())),
         }
     }
 
     fn verify_token(&self, provided: &str) -> bool {
         let key = hmac::Key::new(hmac::HMAC_SHA256, &self.hmac_key);
-        hmac::verify(&key, provided.as_bytes(), &self.expected_digest).is_ok()
+        if hmac::verify(&key, provided.as_bytes(), &self.expected_digest).is_ok() {
+            return true;
+        }
+        if let Some(ref oauth) = self.oauth {
+            return oauth.verify_access_token(provided);
+        }
+        false
     }
 }
 
@@ -128,7 +137,10 @@ pub async fn security_headers_middleware(
         HeaderValue::from_static("no-referrer"),
     );
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert(HeaderName::from_static("content-security-policy"), csp);
+    let csp_name = HeaderName::from_static("content-security-policy");
+    if !headers.contains_key(&csp_name) {
+        headers.insert(csp_name, csp);
+    }
     resp
 }
 
@@ -137,6 +149,16 @@ pub async fn security_headers_middleware(
 pub fn build_http_router(
     server: SentinelMcpServer,
     bearer_token: String,
+    ct: CancellationToken,
+) -> Router {
+    build_http_router_with_oauth(server, bearer_token, None, ct)
+}
+
+/// Build the Axum router with optional standard OAuth 2.1 + PKCE + DCR support for `/mcp`.
+pub fn build_http_router_with_oauth(
+    server: SentinelMcpServer,
+    bearer_token: String,
+    oauth_state: Option<OAuthState>,
     ct: CancellationToken,
 ) -> Router {
     let http_config = StreamableHttpServerConfig::default().with_cancellation_token(ct);
@@ -148,7 +170,8 @@ pub fn build_http_router(
             http_config,
         );
 
-    let auth_state = AuthState::new(&bearer_token);
+    let mcp_auth = AuthState::new(&bearer_token, oauth_state.clone());
+    let report_auth = AuthState::new(&bearer_token, None);
     let csp = HeaderValue::from_str(&format!(
         "default-src 'none'; style-src 'unsafe-inline'; script-src {} {}; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
         report::csp_sha256_source(report::SHARED_UI_JS),
@@ -156,24 +179,35 @@ pub fn build_http_router(
     ))
     .expect("valid CSP header value");
 
-    let protected_mcp = Router::new()
-        .route_service("/mcp", mcp_service)
+    let protected_mcp =
+        Router::new()
+            .route_service("/mcp", mcp_service)
+            .layer(middleware::from_fn_with_state(
+                mcp_auth,
+                bearer_auth_middleware,
+            ));
+
+    let protected_report = Router::new()
         .route(
             "/report",
             get(move || render_live_http_report(report_server.clone())),
         )
         .layer(middleware::from_fn_with_state(
-            auth_state,
+            report_auth,
             bearer_auth_middleware,
         ));
 
-    Router::new()
+    let mut router = Router::new()
         .route("/healthz", get(|| async { StatusCode::OK }))
         .merge(protected_mcp)
-        .layer(middleware::from_fn_with_state(
-            csp,
-            security_headers_middleware,
-        ))
+        .merge(protected_report);
+    if let Some(oauth_st) = oauth_state {
+        router = router.merge(oauth::build_oauth_router(oauth_st));
+    }
+    router.layer(middleware::from_fn_with_state(
+        csp,
+        security_headers_middleware,
+    ))
 }
 
 /// Start the Streamable HTTP MCP server bound to `bind_address` until `ct` is cancelled.
@@ -181,13 +215,15 @@ pub async fn serve_http(
     server: SentinelMcpServer,
     bind_address: &str,
     bearer_token: String,
+    oauth_state: Option<OAuthState>,
     ct: CancellationToken,
 ) -> anyhow::Result<()> {
     let addr: SocketAddr = bind_address.parse()?;
-    let router = build_http_router(server, bearer_token, ct.clone());
+    let oauth_enabled = oauth_state.is_some();
+    let router = build_http_router_with_oauth(server, bearer_token, oauth_state, ct.clone());
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    info!(bind = %addr, path = "/mcp", "starting MCP Streamable HTTP server");
+    info!(bind = %addr, path = "/mcp", oauth = oauth_enabled, "starting MCP Streamable HTTP server");
 
     axum::serve(
         listener,
@@ -270,7 +306,14 @@ async fn bearer_auth_middleware(
     State(auth): State<AuthState>,
     req: Request,
     next: Next,
-) -> Result<Response, StatusCode> {
+) -> Response {
+    use axum::http::Method;
+    use axum::response::IntoResponse;
+
+    if req.method() == Method::OPTIONS && auth.oauth.is_some() {
+        return oauth::cors_preflight_response();
+    }
+
     let client_ip = extract_client_ip(&req);
     let now = Instant::now();
 
@@ -281,7 +324,7 @@ async fn bearer_auth_middleware(
             .expect("auth rate limiter poisoned");
         if limiter.is_throttled(client_ip, now) {
             warn!(ip = %client_ip, "throttling repeated failed Bearer auth attempts");
-            return Err(StatusCode::TOO_MANY_REQUESTS);
+            return StatusCode::TOO_MANY_REQUESTS.into_response();
         }
     }
 
@@ -296,13 +339,23 @@ async fn bearer_auth_middleware(
             if let Ok(mut limiter) = auth.rate_limiter.lock() {
                 limiter.clear(client_ip);
             }
-            Ok(next.run(req).await)
+            let mut resp = next.run(req).await;
+            if auth.oauth.is_some() {
+                oauth::attach_cors_headers(&mut resp);
+            }
+            resp
         }
         _ => {
             if let Ok(mut limiter) = auth.rate_limiter.lock() {
                 limiter.record_failure(client_ip, now);
             }
-            Err(StatusCode::UNAUTHORIZED)
+            let mut resp = StatusCode::UNAUTHORIZED.into_response();
+            if let Some(ref oauth) = auth.oauth {
+                resp.headers_mut()
+                    .insert(header::WWW_AUTHENTICATE, oauth.www_authenticate_header());
+                oauth::attach_cors_headers(&mut resp);
+            }
+            resp
         }
     }
 }
@@ -318,7 +371,7 @@ mod tests {
 
     #[test]
     fn hmac_token_verifier_checks_exact_match_in_constant_time() {
-        let auth = AuthState::new("secret-token");
+        let auth = AuthState::new("secret-token", None);
         assert!(auth.verify_token("secret-token"));
         assert!(!auth.verify_token("secret-tokeN"));
         assert!(!auth.verify_token("short"));

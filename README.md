@@ -341,6 +341,15 @@ Start each agent continuously (`systemd --user` via `SENTINEL_SERVICE=1`, or `no
   - `get_fleet_node_details`: Inspect full CVEs, EOL runtimes, databases, and endpoints for one host.
   - `search_fleet_cves`: Search `CRITICAL` / `CISA KEV` / package CVEs across the entire fleet.
   - `get_fleet_eol_summary`: Find every EOL or outdated OS/runtime across all servers.
+- **Standard OAuth 2.1 for Remote MCP Clients (Gemini Desktop, Claude, etc.):**
+  Enable `[fleet.oauth]` in `hub.toml` (or `[mcp.oauth]` in `config.toml` for single-host MCP) to expose RFC 9728 Protected Resource Metadata, RFC 8414 Authorization Server Metadata, RFC 7591 Dynamic Client Registration (`/oauth/register`), PKCE `S256` browser consent (`/oauth/authorize`), and rotating refresh tokens (`/oauth/token`). OAuth tokens are strictly scoped to read-only `/mcp` access and persisted as SHA-256 hashes in SQLite.
+
+  ```toml
+  [fleet.oauth]
+  enabled = true
+  issuer_url = "https://mcp.example.com"
+  authorize_secret = "${SENTINEL_OAUTH_SECRET}"
+  ```
 
 ### 5. Fleet Control Helper Script
 
