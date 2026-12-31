@@ -125,6 +125,7 @@ impl Storage {
         let top_cpu_json = serde_json::to_string(&snapshot.top_cpu_processes)?;
         let top_mem_json = serde_json::to_string(&snapshot.top_memory_processes)?;
         let ports_json = serde_json::to_string(&snapshot.listening_ports)?;
+        let top_io_json = serde_json::to_string(&snapshot.top_io_processes)?;
 
         let conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
         conn.execute(
@@ -135,8 +136,11 @@ impl Storage {
                 ram_used_bytes, ram_total_bytes,
                 swap_used_bytes, swap_total_bytes,
                 uptime_secs,
-                disks_json, top_cpu_processes_json, top_memory_processes_json, listening_ports_json
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                disks_json, top_cpu_processes_json, top_memory_processes_json, listening_ports_json,
+                net_rx_bytes_per_sec, net_tx_bytes_per_sec,
+                disk_read_bytes_per_sec, disk_write_bytes_per_sec,
+                top_io_processes_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
             "#,
             params![
                 snapshot.recorded_at,
@@ -154,6 +158,11 @@ impl Storage {
                 top_cpu_json,
                 top_mem_json,
                 ports_json,
+                snapshot.net_rx_bytes_per_sec,
+                snapshot.net_tx_bytes_per_sec,
+                snapshot.disk_read_bytes_per_sec,
+                snapshot.disk_write_bytes_per_sec,
+                top_io_json,
             ],
         )?;
         Ok(conn.last_insert_rowid())
@@ -170,7 +179,10 @@ impl Storage {
                     ram_used_bytes, ram_total_bytes,
                     swap_used_bytes, swap_total_bytes,
                     uptime_secs,
-                    disks_json, top_cpu_processes_json, top_memory_processes_json, listening_ports_json
+                    disks_json, top_cpu_processes_json, top_memory_processes_json, listening_ports_json,
+                    net_rx_bytes_per_sec, net_tx_bytes_per_sec,
+                    disk_read_bytes_per_sec, disk_write_bytes_per_sec,
+                    top_io_processes_json
                 FROM system_snapshots
                 ORDER BY recorded_at DESC, id DESC
                 LIMIT 1
@@ -180,42 +192,60 @@ impl Storage {
             Ok(stmt
                 .query_row([], |r| {
                     Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, f64>(2)?,
-                        r.get::<_, f64>(3)?,
-                        r.get::<_, f64>(4)?,
-                        r.get::<_, f64>(5)?,
-                        r.get::<_, i64>(6)?,
-                        r.get::<_, i64>(7)?,
-                        r.get::<_, i64>(8)?,
-                        r.get::<_, i64>(9)?,
-                        r.get::<_, i64>(10)?,
-                        r.get::<_, String>(11)?,
-                        r.get::<_, String>(12)?,
-                        r.get::<_, String>(13)?,
-                        r.get::<_, String>(14)?,
+                        (
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, f64>(2)?,
+                            r.get::<_, f64>(3)?,
+                            r.get::<_, f64>(4)?,
+                            r.get::<_, f64>(5)?,
+                            r.get::<_, i64>(6)?,
+                            r.get::<_, i64>(7)?,
+                            r.get::<_, i64>(8)?,
+                            r.get::<_, i64>(9)?,
+                            r.get::<_, i64>(10)?,
+                        ),
+                        (
+                            r.get::<_, String>(11)?,
+                            r.get::<_, String>(12)?,
+                            r.get::<_, String>(13)?,
+                            r.get::<_, String>(14)?,
+                            r.get::<_, f64>(15)?,
+                            r.get::<_, f64>(16)?,
+                            r.get::<_, f64>(17)?,
+                            r.get::<_, f64>(18)?,
+                            r.get::<_, String>(19)?,
+                        ),
                     ))
                 })
                 .optional()?)
         })?;
 
         let Some((
-            recorded_at,
-            hostname,
-            cpu_usage_percent,
-            load_avg_1m,
-            load_avg_5m,
-            load_avg_15m,
-            ram_used_bytes,
-            ram_total_bytes,
-            swap_used_bytes,
-            swap_total_bytes,
-            uptime_secs,
-            disks_json,
-            top_cpu_json,
-            top_mem_json,
-            ports_json,
+            (
+                recorded_at,
+                hostname,
+                cpu_usage_percent,
+                load_avg_1m,
+                load_avg_5m,
+                load_avg_15m,
+                ram_used_bytes,
+                ram_total_bytes,
+                swap_used_bytes,
+                swap_total_bytes,
+                uptime_secs,
+            ),
+            (
+                disks_json,
+                top_cpu_json,
+                top_mem_json,
+                ports_json,
+                net_rx_bytes_per_sec,
+                net_tx_bytes_per_sec,
+                disk_read_bytes_per_sec,
+                disk_write_bytes_per_sec,
+                top_io_json,
+            ),
         )) = row
         else {
             return Ok(None);
@@ -237,10 +267,11 @@ impl Storage {
             top_cpu_processes: serde_json::from_str(&top_cpu_json)?,
             top_memory_processes: serde_json::from_str(&top_mem_json)?,
             listening_ports: serde_json::from_str(&ports_json)?,
-            net_rx_bytes_per_sec: 0.0,
-            net_tx_bytes_per_sec: 0.0,
-            disk_read_bytes_per_sec: 0.0,
-            disk_write_bytes_per_sec: 0.0,
+            net_rx_bytes_per_sec,
+            net_tx_bytes_per_sec,
+            disk_read_bytes_per_sec,
+            disk_write_bytes_per_sec,
+            top_io_processes: serde_json::from_str(&top_io_json).unwrap_or_default(),
         }))
     }
 
@@ -1252,6 +1283,7 @@ impl Storage {
                     endpoints: Vec::new(),
                     databases: Vec::new(),
                     listening_ports: Vec::new(),
+                    top_io_processes: Vec::new(),
                     security_unchanged: false,
                     security_scan_completed: r.get::<_, i64>(21)? != 0,
                     scan_error: r.get::<_, Option<String>>(22)?.filter(|s| !s.is_empty()),
@@ -1781,8 +1813,11 @@ impl Storage {
             WHERE client_id NOT IN (
                 SELECT client_id FROM oauth_clients ORDER BY created_at DESC LIMIT 256
             )
+              AND client_id NOT IN (
+                SELECT DISTINCT client_id FROM oauth_tokens WHERE expires_at > ?1
+            )
             "#,
-            [],
+            params![created_at],
         )?;
         tx.commit()?;
         Ok(())
@@ -2365,6 +2400,32 @@ fn severity_rank_value(sev_upper: &str) -> i32 {
 fn apply_schema_and_migrations(conn: &Connection) -> Result<(), StorageError> {
     conn.execute_batch(schema::SCHEMA_SQL)?;
 
+    // Safe migration for pre-v0.6.29 databases lacking Net/Disk I/O columns on `system_snapshots`.
+    let snap_cols: std::collections::HashSet<String> = conn
+        .prepare("PRAGMA table_info(system_snapshots)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(Result::ok)
+        .collect();
+    for col in [
+        "net_rx_bytes_per_sec",
+        "net_tx_bytes_per_sec",
+        "disk_read_bytes_per_sec",
+        "disk_write_bytes_per_sec",
+    ] {
+        if !snap_cols.contains(col) {
+            conn.execute(
+                &format!("ALTER TABLE system_snapshots ADD COLUMN {col} REAL NOT NULL DEFAULT 0.0"),
+                [],
+            )?;
+        }
+    }
+    if !snap_cols.contains("top_io_processes_json") {
+        conn.execute(
+            "ALTER TABLE system_snapshots ADD COLUMN top_io_processes_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        )?;
+    }
+
     // Safe migration for pre-v0.4.2 databases lacking `ai_watchlist_match` on `cve_cache`.
     let has_ai_col: bool = conn
         .prepare("PRAGMA table_info(cve_cache)")?
@@ -2631,10 +2692,11 @@ mod tests {
                 pid: Some(4242),
                 process_name: Some("sentinel-monitor".to_string()),
             }],
-            net_rx_bytes_per_sec: 0.0,
-            net_tx_bytes_per_sec: 0.0,
-            disk_read_bytes_per_sec: 0.0,
-            disk_write_bytes_per_sec: 0.0,
+            net_rx_bytes_per_sec: 12_345.5,
+            net_tx_bytes_per_sec: 6_789.25,
+            disk_read_bytes_per_sec: 98_765.0,
+            disk_write_bytes_per_sec: 43_210.0,
+            top_io_processes: vec![],
         }
     }
 
@@ -2843,10 +2905,10 @@ mod tests {
             ram_used_bytes: 100,
             ram_total_bytes: 1000,
             disk_max_used_percent: 20.0,
-            net_rx_bytes_per_sec: 0.0,
-            net_tx_bytes_per_sec: 0.0,
-            disk_read_bytes_per_sec: 0.0,
-            disk_write_bytes_per_sec: 0.0,
+            net_rx_bytes_per_sec: 12_345.5,
+            net_tx_bytes_per_sec: 6_789.25,
+            disk_read_bytes_per_sec: 98_765.0,
+            disk_write_bytes_per_sec: 43_210.0,
             listening_ports_count: 2,
             endpoints_total: 0,
             endpoints_unhealthy: 0,
@@ -2863,6 +2925,7 @@ mod tests {
             endpoints: vec![],
             databases: vec![],
             listening_ports: vec![],
+            top_io_processes: vec![],
             security_unchanged: false,
             security_scan_completed: true,
             scan_error: None,

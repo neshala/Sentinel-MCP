@@ -504,6 +504,7 @@ pub fn build_hub_router(
         Vec::new(),
         stale_after_secs,
         None,
+        Vec::new(),
         None,
         ct,
     )
@@ -521,15 +522,24 @@ pub fn build_hub_router_with_alerts(
     ignore_cves: Vec<String>,
     stale_after_secs: i64,
     alerts: Option<Arc<AlertEngine>>,
+    allowed_hosts: Vec<String>,
     oauth_state: Option<crate::mcp::oauth::OAuthState>,
     ct: CancellationToken,
 ) -> Router {
     let mut http_config = StreamableHttpServerConfig::default().with_cancellation_token(ct);
     http_config.legacy_session_mode = false;
     http_config.json_response = true;
+    for host in allowed_hosts {
+        let h = host.trim();
+        if !h.is_empty() && !http_config.allowed_hosts.iter().any(|x| x == h) {
+            http_config.allowed_hosts.push(h.to_string());
+        }
+    }
     if let Some(ref oauth) = oauth_state {
         if let Some(host) = oauth.issuer_host() {
-            http_config.allowed_hosts.push(host);
+            if !http_config.allowed_hosts.iter().any(|x| x == &host) {
+                http_config.allowed_hosts.push(host);
+            }
         }
     }
     let mcp_server = FleetMcpServer::new(storage.clone(), stale_after_secs);
@@ -642,10 +652,15 @@ pub async fn serve_hub(
     ignore_cves: Vec<String>,
     stale_after_secs: i64,
     alerts: Option<Arc<AlertEngine>>,
+    mut allowed_hosts: Vec<String>,
     oauth_state: Option<crate::mcp::oauth::OAuthState>,
     ct: CancellationToken,
 ) -> anyhow::Result<()> {
     let addr: SocketAddr = bind_address.parse()?;
+    let bind_ip = addr.ip().to_string();
+    if !addr.ip().is_unspecified() && !allowed_hosts.iter().any(|h| h == &bind_ip) {
+        allowed_hosts.push(bind_ip);
+    }
     let router = build_hub_router_with_alerts(
         storage.clone(),
         bearer_token,
@@ -655,6 +670,7 @@ pub async fn serve_hub(
         ignore_cves,
         stale_after_secs,
         alerts.clone(),
+        allowed_hosts,
         oauth_state,
         ct.clone(),
     );
@@ -2044,6 +2060,7 @@ mod tests {
             endpoints: vec![],
             databases: vec![],
             listening_ports: vec![],
+            top_io_processes: vec![],
             security_unchanged: false,
             security_scan_completed: true,
             scan_error: None,

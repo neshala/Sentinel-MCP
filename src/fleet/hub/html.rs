@@ -892,14 +892,19 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     try {
       const hostsQs = historyScope === 'avg' ? '' : `&hosts=${encodeURIComponent(historyScope)}`;
       const resp = await fetch(`/api/v1/history?hours=${historyHours}${hostsQs}`, { cache: 'no-store' });
-      if (!resp.ok) return;
+      if (!resp.ok) {
+        if (chartSub) chartSub.textContent = `History unavailable (HTTP ${resp.status})`;
+        return;
+      }
       const data = await resp.json();
       historyPoints = Array.isArray(data.points) ? data.points : [];
       if (data.series && typeof data.series === 'object') {
         historySeries = data.series;
       }
       renderHistoryChart();
-    } catch (_e) {}
+    } catch (_e) {
+      if (chartSub) chartSub.textContent = 'History unavailable (network error)';
+    }
   }
 
   if (chartScopeSelect) {
@@ -1507,7 +1512,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     const grid = document.createElement('div');
     grid.className = 'gui-grid';
     const defs = [
-      ['name', 'Webhook name (e.g. grokbot)', 'text', wh.name || '', null, ''],
+      ['name', 'Webhook name (e.g. ops-alerts)', 'text', wh.name || '', null, ''],
       ['url', 'Webhook URL (https://...)', 'text', wh.url || '', null, 'https://...'],
       ['method', 'HTTP method', 'select', (wh.method || 'POST').toUpperCase(), ['POST', 'PUT', 'PATCH'], ''],
       ['min_severity', 'Min severity', 'select', wh.min_severity || 'warning', ['info', 'warning', 'high', 'critical'], ''],
@@ -1716,7 +1721,7 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     addWhBtn.addEventListener('click', () => {
       settingsDirty = true;
       renderWebhookCard({
-        name: 'grokbot',
+        name: 'ops-alerts',
         enabled: true,
         url: '',
         method: 'POST',
@@ -3669,6 +3674,17 @@ pub(super) const NODE_REPORT_SCRIPT: &str = r#"
           rescanBtn.disabled = false;
           return;
         }
+        if (isHubScanned && /"queued"\s*:\s*0\b|queued=0\b/i.test(String(data.output || ''))) {
+          if (liveToast) liveToast.remove();
+          showNodeToast(
+            'info',
+            `Hub rescan skipped: ${nodeHost}`,
+            'No offline inventory cached on Hub yet (or scan is already running/in cooldown). Try again after the next heartbeat.',
+            false
+          );
+          rescanBtn.disabled = false;
+          return;
+        }
 
         const startedMs = Date.now();
         const maxWaitMs = 150000;
@@ -4760,6 +4776,7 @@ tbody tr:hover {{ background: var(--surface-alt); }}
   <a href="#cve-heading">Security Findings &amp; CVEs ({total_cves})</a>
   <a href="#eol-heading">OS &amp; Runtime EOL ({eol})</a>
   {ports_nav}
+  {io_nav}
   {db_nav}
   {ep_nav}
 </nav>
@@ -4815,11 +4832,11 @@ tbody tr:hover {{ background: var(--surface-alt); }}
   </div>
   <div class="filter-group" role="group" aria-label="Filter by severity">
     <button type="button" class="filter-btn" data-sev="ALL" aria-pressed="true">All ({total_cves})</button>
-    <button type="button" class="filter-btn" data-sev="CRITICAL" aria-pressed="false">Critical ({crit})</button>
-    <button type="button" class="filter-btn" data-sev="HIGH" aria-pressed="false">High ({high})</button>
-    <button type="button" class="filter-btn" data-sev="MEDIUM" aria-pressed="false">Medium ({med})</button>
-    <button type="button" class="filter-btn" data-sev="LOW" aria-pressed="false">Low ({low})</button>
-    <button type="button" class="filter-btn" data-sev="KEV" aria-pressed="false">KEV ({kev})</button>
+    <button type="button" class="filter-btn" data-sev="CRITICAL" aria-pressed="false">Critical ({crit_shown})</button>
+    <button type="button" class="filter-btn" data-sev="HIGH" aria-pressed="false">High ({high_shown})</button>
+    <button type="button" class="filter-btn" data-sev="MEDIUM" aria-pressed="false">Medium ({med_shown})</button>
+    <button type="button" class="filter-btn" data-sev="LOW" aria-pressed="false">Low ({low_shown})</button>
+    <button type="button" class="filter-btn" data-sev="KEV" aria-pressed="false">KEV ({kev_shown})</button>
     {ai_filter_btn}
   </div>
 </div>
@@ -4899,6 +4916,14 @@ tbody tr:hover {{ background: var(--surface-alt); }}
                 node.listening_ports.len()
             )
         },
+        io_nav = if node.top_io_processes.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "<a href=\"#io-heading\">Disk I/O ({})</a>",
+                node.top_io_processes.len()
+            )
+        },
         db_nav = if node.databases.is_empty() {
             ""
         } else {
@@ -4928,6 +4953,27 @@ tbody tr:hover {{ background: var(--surface-alt); }}
         med = node.medium_cves,
         low = node.low_cves,
         kev = node.kev_cves,
+        crit_shown = node
+            .top_cves
+            .iter()
+            .filter(|f| f.severity.eq_ignore_ascii_case("CRITICAL"))
+            .count(),
+        high_shown = node
+            .top_cves
+            .iter()
+            .filter(|f| f.severity.eq_ignore_ascii_case("HIGH"))
+            .count(),
+        med_shown = node
+            .top_cves
+            .iter()
+            .filter(|f| f.severity.eq_ignore_ascii_case("MEDIUM"))
+            .count(),
+        low_shown = node
+            .top_cves
+            .iter()
+            .filter(|f| f.severity.eq_ignore_ascii_case("LOW"))
+            .count(),
+        kev_shown = node.top_cves.iter().filter(|f| f.in_kev).count(),
     );
 
     for f in &node.top_cves {
@@ -5159,6 +5205,36 @@ tbody tr:hover {{ background: var(--surface-alt); }}
                 port = p.local_port,
                 pid = escape_html(&pid_str),
                 proc_name = escape_html(proc_str),
+            );
+        }
+        html.push_str("</tbody></table></div></div></section>");
+    }
+
+    if !node.top_io_processes.is_empty() {
+        let _ = write!(
+            html,
+            "<section aria-labelledby=\"io-heading\">\
+             <h2 id=\"io-heading\" class=\"section-head\">\
+               <button type=\"button\" class=\"section-toggle-btn\" aria-expanded=\"true\" aria-controls=\"io-section-body\" title=\"Collapse section\">\
+                 <span>Top Disk I/O Processes ({count})</span>\
+                 <svg viewBox=\"0 0 16 16\" width=\"14\" height=\"14\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><polyline points=\"4 6 8 10 12 6\"/></svg>\
+               </button>\
+             </h2>\
+             <div id=\"io-section-body\">\
+             <div tabindex=\"0\" aria-label=\"Top disk I/O processes table\" class=\"table-wrapper\">\
+             <table><caption class=\"sr-only\">Processes with highest disk read and write activity</caption><thead><tr><th scope=\"col\">PID</th><th scope=\"col\">Process</th><th scope=\"col\">Read / s</th><th scope=\"col\">Write / s</th><th scope=\"col\">Total Read</th><th scope=\"col\">Total Write</th></tr></thead><tbody>",
+            count = node.top_io_processes.len(),
+        );
+        for p in &node.top_io_processes {
+            let _ = writeln!(
+                html,
+                "<tr><td class=\"nowrap\"><code>{pid}</code></td><td><strong>{name}</strong></td><td class=\"nowrap\">{r_rate}</td><td class=\"nowrap\">{w_rate}</td><td class=\"nowrap\">{r_tot}</td><td class=\"nowrap\">{w_tot}</td></tr>",
+                pid = p.pid,
+                name = escape_html(&p.name),
+                r_rate = escape_html(&format_rate_bytes_per_sec(p.read_bytes_per_sec)),
+                w_rate = escape_html(&format_rate_bytes_per_sec(p.write_bytes_per_sec)),
+                r_tot = escape_html(&crate::models::format_bytes_compact(p.total_read_bytes)),
+                w_tot = escape_html(&crate::models::format_bytes_compact(p.total_write_bytes)),
             );
         }
         html.push_str("</tbody></table></div></div></section>");

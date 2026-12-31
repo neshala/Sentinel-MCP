@@ -473,6 +473,7 @@ mod tests {
             endpoints: vec![],
             databases: vec![],
             listening_ports: vec![],
+            top_io_processes: vec![],
             security_unchanged: false,
             security_scan_completed: true,
             scan_error: None,

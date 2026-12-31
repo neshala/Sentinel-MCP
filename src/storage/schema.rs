@@ -26,7 +26,12 @@ CREATE TABLE IF NOT EXISTS system_snapshots (
     disks_json TEXT NOT NULL,
     top_cpu_processes_json TEXT NOT NULL,
     top_memory_processes_json TEXT NOT NULL,
-    listening_ports_json TEXT NOT NULL
+    listening_ports_json TEXT NOT NULL,
+    net_rx_bytes_per_sec REAL NOT NULL DEFAULT 0.0,
+    net_tx_bytes_per_sec REAL NOT NULL DEFAULT 0.0,
+    disk_read_bytes_per_sec REAL NOT NULL DEFAULT 0.0,
+    disk_write_bytes_per_sec REAL NOT NULL DEFAULT 0.0,
+    top_io_processes_json TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE INDEX IF NOT EXISTS idx_system_snapshots_recorded_at

@@ -475,7 +475,13 @@ async fn handle_authorize_get(State(state): State<OAuthState>, uri: Uri) -> Resp
         },
     );
 
-    render_consent_page(&state.server_label, &client_name, &csrf_token, None)
+    render_consent_page(
+        &state.server_label,
+        &client_name,
+        redirect_uri,
+        &csrf_token,
+        None,
+    )
 }
 
 async fn handle_authorize_post(
@@ -527,6 +533,7 @@ async fn handle_authorize_post(
         return render_consent_page(
             &state.server_label,
             &pending.client_name,
+            &pending.redirect_uri,
             &fresh_csrf,
             Some("Too many failed attempts. Please wait a minute and try again."),
         );
@@ -547,6 +554,7 @@ async fn handle_authorize_post(
         return render_consent_page(
             &state.server_label,
             &pending.client_name,
+            &pending.redirect_uri,
             &fresh_csrf,
             Some("Invalid authorization passphrase. Please try again."),
         );
@@ -560,6 +568,15 @@ async fn handle_authorize_post(
     if let Ok(mut codes) = state.pending_codes.lock() {
         if codes.len() >= MAX_PENDING_ENTRIES {
             codes.retain(|_, v| v.expires_at >= now);
+            if codes.len() >= MAX_PENDING_ENTRIES {
+                if let Some(oldest) = codes
+                    .iter()
+                    .min_by_key(|(_, v)| v.expires_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    codes.remove(&oldest);
+                }
+            }
         }
         codes.insert(
             code.clone(),
@@ -740,6 +757,15 @@ fn issue_csrf(state: &OAuthState, pending: PendingCsrf) -> String {
     if let Ok(mut map) = state.pending_csrf.lock() {
         if map.len() >= MAX_PENDING_ENTRIES {
             map.retain(|_, v| v.expires_at >= now);
+            if map.len() >= MAX_PENDING_ENTRIES {
+                if let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, v)| v.expires_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest);
+                }
+            }
         }
         map.insert(token.clone(), pending);
     }
@@ -749,6 +775,7 @@ fn issue_csrf(state: &OAuthState, pending: PendingCsrf) -> String {
 fn render_consent_page(
     server_label: &str,
     client_name: &str,
+    redirect_uri: &str,
     csrf_token: &str,
     error_msg: Option<&str>,
 ) -> Response {
@@ -800,6 +827,7 @@ button {{ flex: 1; padding: 0.55rem 0.9rem; border-radius: 8px; font-size: 0.88r
   <div class="scope">
     <strong>Granted scope: mcp:read</strong>
     Read-only server metrics, CVE/KEV advisories, EOL lifecycle, and logs. No write, exec, or shell permissions.
+    <div style="margin-top:0.4rem;font-size:0.76rem;color:var(--muted);word-break:break-all;">Callback: <code>{callback}</code></div>
   </div>
   {err_html}
   <form method="post" action="/oauth/authorize">
@@ -816,6 +844,7 @@ button {{ flex: 1; padding: 0.55rem 0.9rem; border-radius: 8px; font-size: 0.88r
 </html>"##,
         client = escape_html(client_name),
         server = escape_html(server_label),
+        callback = escape_html(redirect_uri),
         err_html = err_html,
         csrf = escape_html(csrf_token),
     );
@@ -837,8 +866,10 @@ fn render_authorize_error(msg: &str) -> Response {
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Authorization Error | Sentinel-Monitor</title></head>
 <body style="font-family:system-ui,sans-serif;padding:2rem;max-width:480px;margin:auto;">
-<h2>OAuth 2.1 Authorization Error</h2>
+<main>
+<h1>OAuth 2.1 Authorization Error</h1>
 <p>{}</p>
+</main>
 </body></html>"##,
         escape_html(msg)
     );
@@ -874,21 +905,42 @@ fn is_valid_redirect_uri(uri: &str) -> bool {
     {
         return false;
     }
-    if let Some(rest) = uri.strip_prefix("https://") {
-        return !rest.is_empty() && !rest.starts_with('/');
+    let (is_https, rest) = if let Some(r) = uri.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = uri.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return false;
+    };
+    let authority = rest.split(['/', '?']).next().unwrap_or("");
+    // Reject empty authority, userinfo (`user@host`), or backslashes that confuse URL parsers.
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
+        return false;
     }
-    if let Some(rest) = uri.strip_prefix("http://") {
-        return rest.starts_with("127.0.0.1:")
-            || rest.starts_with("127.0.0.1/")
-            || rest == "127.0.0.1"
-            || rest.starts_with("localhost:")
-            || rest.starts_with("localhost/")
-            || rest == "localhost"
-            || rest.starts_with("[::1]:")
-            || rest.starts_with("[::1]/")
-            || rest == "[::1]";
+    if is_https {
+        return !authority.starts_with('.') && !authority.starts_with(':');
     }
-    false
+    // Non-HTTPS redirect URIs are strictly limited to loopback hosts (RFC 8252 / OAuth 2.1).
+    let (host, port_opt) = if let Some(ipv6_rest) = authority.strip_prefix('[') {
+        let Some((h, after)) = ipv6_rest.split_once(']') else {
+            return false;
+        };
+        let port = after.strip_prefix(':');
+        if !after.is_empty() && port.is_none() {
+            return false;
+        }
+        (h, port)
+    } else if let Some((h, p)) = authority.split_once(':') {
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
+    if let Some(p) = port_opt {
+        if p.parse::<u16>().map(|n| n == 0).unwrap_or(true) {
+            return false;
+        }
+    }
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 
 fn is_valid_pkce_token(s: &str) -> bool {
@@ -1025,6 +1077,10 @@ mod tests {
         assert!(is_valid_redirect_uri("http://localhost:8080/cb"));
         assert!(is_valid_redirect_uri("http://[::1]:5555/cb"));
         assert!(!is_valid_redirect_uri("http://evil.example.com/cb"));
+        assert!(!is_valid_redirect_uri(
+            "http://127.0.0.1@evil.example.com/cb"
+        ));
+        assert!(!is_valid_redirect_uri("http://localhost:0/cb"));
         assert!(!is_valid_redirect_uri("javascript:alert(1)"));
         assert!(!is_valid_redirect_uri("https://ok.example.com/cb#frag"));
     }

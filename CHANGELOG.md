@@ -2,6 +2,17 @@
 
 All notable changes to Sentinel-Monitor are documented in this file.
 
+## [0.6.29] - 2026-12-31
+
+### Added
+- **Top Disk I/O Processes Section on Node Detail (`src/collector/system.rs`, `src/models.rs`, `src/storage/`, `src/fleet/hub/html.rs`):** Collects per-process read/write throughput and cumulative totals from Linux `/proc/<pid>/io` (zero external dependencies), persists the top 10 processes in SQLite and `FleetNodeReport`, and adds a `Disk I/O (N)` jump pill and collapsible `Top Disk I/O Processes` table right next to `Listening Ports` on each Node Detail page.
+- **Configurable `allowed_hosts` for Non-OAuth Remote MCP (`src/config.rs`, `src/mcp/http.rs`, `src/fleet/hub/mod.rs`):** Added `allowed_hosts` under `[mcp]` and `[fleet]` (plus automatic inclusion of non-unspecified bind IP addresses) so static-Bearer reverse-proxy and LAN MCP setups work without `403 Forbidden`.
+
+### Fixed & Security
+- **Net & Disk I/O SQLite Persistence (`src/storage/schema.rs`, `src/storage/mod.rs`):** Added `net_rx_bytes_per_sec`, `net_tx_bytes_per_sec`, `disk_read_bytes_per_sec`, `disk_write_bytes_per_sec`, and `top_io_processes_json` columns to `system_snapshots` with automatic `ALTER TABLE` migration so live throughput rates persist across snapshots instead of resetting to `0 B/s`.
+- **OAuth 2.1 Hardening (`src/mcp/oauth.rs`, `src/storage/mod.rs`):** Hardened `is_valid_redirect_uri` to reject `@` userinfo and invalid ports, enforced hard entry caps on `pending_csrf`/`pending_codes`, protected OAuth clients with active tokens from 256-client eviction, displayed the callback `redirect_uri` on the consent screen, and added `<main>`/`<h1>` landmarks to the error page.
+- **Fleet & Node Detail UI Polish + Ansible Fix (`src/fleet/hub/html.rs`, `deploy/ansible/playbook.yml`):** Aligned Node CVE filter button counts to rendered `top_cves` rows, added immediate info toast on 0-queued Hub rescans, surfaced `fetchHistory` errors in `#chart-sub`, replaced the sample webhook name with `ops-alerts`, and removed undefined `ansible_env.HOME` references when `gather_facts: false`.
+
 ## [0.6.28] - 2026-12-30
 
 ### Fixed

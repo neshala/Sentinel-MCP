@@ -151,22 +151,31 @@ pub fn build_http_router(
     bearer_token: String,
     ct: CancellationToken,
 ) -> Router {
-    build_http_router_with_oauth(server, bearer_token, None, ct)
+    build_http_router_with_oauth(server, bearer_token, Vec::new(), None, ct)
 }
 
 /// Build the Axum router with optional standard OAuth 2.1 + PKCE + DCR support for `/mcp`.
 pub fn build_http_router_with_oauth(
     server: SentinelMcpServer,
     bearer_token: String,
+    allowed_hosts: Vec<String>,
     oauth_state: Option<OAuthState>,
     ct: CancellationToken,
 ) -> Router {
     let mut http_config = StreamableHttpServerConfig::default().with_cancellation_token(ct);
     http_config.legacy_session_mode = false;
     http_config.json_response = true;
+    for host in allowed_hosts {
+        let h = host.trim();
+        if !h.is_empty() && !http_config.allowed_hosts.iter().any(|x| x == h) {
+            http_config.allowed_hosts.push(h.to_string());
+        }
+    }
     if let Some(ref oauth) = oauth_state {
         if let Some(host) = oauth.issuer_host() {
-            http_config.allowed_hosts.push(host);
+            if !http_config.allowed_hosts.iter().any(|x| x == &host) {
+                http_config.allowed_hosts.push(host);
+            }
         }
     }
     let report_server = server.clone();
@@ -222,12 +231,18 @@ pub async fn serve_http(
     server: SentinelMcpServer,
     bind_address: &str,
     bearer_token: String,
+    mut allowed_hosts: Vec<String>,
     oauth_state: Option<OAuthState>,
     ct: CancellationToken,
 ) -> anyhow::Result<()> {
     let addr: SocketAddr = bind_address.parse()?;
+    let bind_ip = addr.ip().to_string();
+    if !addr.ip().is_unspecified() && !allowed_hosts.iter().any(|h| h == &bind_ip) {
+        allowed_hosts.push(bind_ip);
+    }
     let oauth_enabled = oauth_state.is_some();
-    let router = build_http_router_with_oauth(server, bearer_token, oauth_state, ct.clone());
+    let router =
+        build_http_router_with_oauth(server, bearer_token, allowed_hosts, oauth_state, ct.clone());
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
     info!(bind = %addr, path = "/mcp", oauth = oauth_enabled, "starting MCP Streamable HTTP server");

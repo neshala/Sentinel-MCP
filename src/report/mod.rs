@@ -1408,6 +1408,7 @@ mod tests {
                 net_tx_bytes_per_sec: 0.0,
                 disk_read_bytes_per_sec: 0.0,
                 disk_write_bytes_per_sec: 0.0,
+                top_io_processes: vec![],
             },
             endpoints: vec![],
             databases: vec![],

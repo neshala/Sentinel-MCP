@@ -125,6 +125,7 @@ fn main() {
             net_tx_bytes_per_sec: 480_000.0,
             disk_read_bytes_per_sec: 3_150_000.0,
             disk_write_bytes_per_sec: 920_000.0,
+            top_io_processes: vec![],
         },
         endpoints: vec![
             EndpointCheckResult {

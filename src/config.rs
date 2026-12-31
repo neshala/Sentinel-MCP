@@ -508,6 +508,9 @@ pub struct McpConfig {
     pub transport: McpTransport,
     pub bind_address: String,
     pub bearer_token: Option<String>,
+    /// Additional Host header values allowed by Streamable HTTP DNS rebinding protection
+    /// (e.g. reverse-proxy domain or LAN IP when using static Bearer auth without OAuth).
+    pub allowed_hosts: Vec<String>,
     pub oauth: OAuthConfig,
 }
 
@@ -518,6 +521,7 @@ impl Default for McpConfig {
             transport: McpTransport::Stdio,
             bind_address: "127.0.0.1:8787".to_string(),
             bearer_token: None,
+            allowed_hosts: Vec::new(),
             oauth: OAuthConfig::default(),
         }
     }
@@ -651,6 +655,8 @@ pub struct FleetConfig {
     pub hub_ingest_token: Option<String>,
     pub hub_hmac_secret: Option<String>,
     pub stale_after_secs: u64,
+    /// Additional Host header values allowed on `/mcp` for static-Bearer reverse-proxy or LAN setups.
+    pub allowed_hosts: Vec<String>,
     pub oauth: OAuthConfig,
 }
 
@@ -668,6 +674,7 @@ impl Default for FleetConfig {
             hub_ingest_token: None,
             hub_hmac_secret: None,
             stale_after_secs: 300,
+            allowed_hosts: Vec::new(),
             oauth: OAuthConfig::default(),
         }
     }

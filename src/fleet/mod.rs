@@ -107,6 +107,7 @@ pub fn build_node_report_with_scan_state(
         endpoints: endpoints.to_vec(),
         databases: databases.to_vec(),
         listening_ports: snapshot.listening_ports.iter().take(100).cloned().collect(),
+        top_io_processes: snapshot.top_io_processes.iter().take(10).cloned().collect(),
         security_unchanged: false,
         security_scan_completed,
         scan_error: None,

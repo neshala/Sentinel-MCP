@@ -618,6 +618,7 @@ async fn cmd_hub(path: &Path) -> Result<()> {
             cfg.security.ignore_cves.clone(),
             stale_after,
             hub_alerts,
+            cfg.fleet.allowed_hosts.clone(),
             oauth_state,
             hub_ct,
         ) => {
@@ -994,7 +995,14 @@ async fn cmd_run(path: &Path) -> Result<()> {
                     _ = shutdown_signal() => {
                         info!("received shutdown signal, stopping services cleanly");
                     }
-                    res = mcp::http::serve_http(mcp_server, &bind, bearer, oauth_state, http_ct) => {
+                    res = mcp::http::serve_http(
+                        mcp_server,
+                        &bind,
+                        bearer,
+                        cfg.mcp.allowed_hosts.clone(),
+                        oauth_state,
+                        http_ct,
+                    ) => {
                         if let Err(err) = res {
                             error!(error = %err, "MCP HTTP server failed; stopping daemon to prevent duplicate/broken instance");
                             ct.cancel();

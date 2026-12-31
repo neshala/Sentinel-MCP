@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs;
 use std::path::Path;
@@ -11,7 +12,7 @@ use sysinfo::{
 };
 
 use crate::collector::proc_net;
-use crate::models::{DiskMetric, ProcessInfo, SystemSnapshot};
+use crate::models::{DiskMetric, ProcessInfo, ProcessIoMetric, SystemSnapshot};
 
 const STATVFS_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -29,6 +30,7 @@ struct CollectorState {
     hostname_override: Option<String>,
     top_processes_count: usize,
     prev_io: Option<IoCounters>,
+    prev_proc_io: HashMap<u32, (u64, u64)>,
 }
 
 /// Collects host metrics strictly via unprivileged OS interfaces (`/proc`, `/sys`, `statvfs`).
@@ -67,6 +69,7 @@ impl SystemCollector {
                 hostname_override,
                 top_processes_count: top_processes_count.max(1),
                 prev_io: initial_io,
+                prev_proc_io: HashMap::new(),
             })),
             primed: false,
         }
@@ -121,21 +124,26 @@ fn collect_blocking(state: &Arc<Mutex<CollectorState>>) -> SystemSnapshot {
     let (top_cpu_processes, top_memory_processes) =
         collect_top_processes(&guard.sys, guard.top_processes_count);
 
+    let now_inst = Instant::now();
+    let prev_dt = guard
+        .prev_io
+        .as_ref()
+        .map(|p| now_inst.duration_since(p.at).as_secs_f64())
+        .unwrap_or(0.0);
+
     let (
         net_rx_bytes_per_sec,
         net_tx_bytes_per_sec,
         disk_read_bytes_per_sec,
         disk_write_bytes_per_sec,
     ) = if let Some((rx, tx, dr, dw)) = read_proc_io_counters() {
-        let now_inst = Instant::now();
         let rates = if let Some(ref prev) = guard.prev_io {
-            let dt = now_inst.duration_since(prev.at).as_secs_f64();
-            if dt >= 0.05 {
+            if prev_dt >= 0.05 {
                 (
-                    rx.saturating_sub(prev.net_rx) as f64 / dt,
-                    tx.saturating_sub(prev.net_tx) as f64 / dt,
-                    dr.saturating_sub(prev.disk_read) as f64 / dt,
-                    dw.saturating_sub(prev.disk_write) as f64 / dt,
+                    rx.saturating_sub(prev.net_rx) as f64 / prev_dt,
+                    tx.saturating_sub(prev.net_tx) as f64 / prev_dt,
+                    dr.saturating_sub(prev.disk_read) as f64 / prev_dt,
+                    dw.saturating_sub(prev.disk_write) as f64 / prev_dt,
                 )
             } else {
                 (0.0, 0.0, 0.0, 0.0)
@@ -154,6 +162,15 @@ fn collect_blocking(state: &Arc<Mutex<CollectorState>>) -> SystemSnapshot {
     } else {
         (0.0, 0.0, 0.0, 0.0)
     };
+
+    let proc_names: Vec<(u32, String)> = guard
+        .sys
+        .processes()
+        .iter()
+        .map(|(pid, proc_)| (pid.as_u32(), proc_.name().to_string_lossy().into_owned()))
+        .collect();
+    let top_io_processes =
+        collect_top_io_processes(&proc_names, &mut guard.prev_proc_io, prev_dt, 10);
 
     // Release mutex before scanning /proc/net/* so other callers aren't blocked.
     drop(guard);
@@ -180,7 +197,75 @@ fn collect_blocking(state: &Arc<Mutex<CollectorState>>) -> SystemSnapshot {
         net_tx_bytes_per_sec,
         disk_read_bytes_per_sec,
         disk_write_bytes_per_sec,
+        top_io_processes,
     }
+}
+
+/// Read `/proc/<pid>/io` for readable processes and return the top `limit` disk readers/writers.
+fn collect_top_io_processes(
+    proc_names: &[(u32, String)],
+    prev_map: &mut HashMap<u32, (u64, u64)>,
+    dt_secs: f64,
+    limit: usize,
+) -> Vec<ProcessIoMetric> {
+    let mut next_map = HashMap::with_capacity(proc_names.len().min(512));
+    let mut out = Vec::new();
+    for (pid, name) in proc_names.iter().take(1024) {
+        let Ok(raw) = fs::read_to_string(format!("/proc/{pid}/io")) else {
+            continue;
+        };
+        let (r_bytes, w_bytes) = parse_proc_pid_io(&raw);
+        next_map.insert(*pid, (r_bytes, w_bytes));
+        let (r_rate, w_rate) = if dt_secs >= 0.05 {
+            if let Some(&(prev_r, prev_w)) = prev_map.get(pid) {
+                (
+                    r_bytes.saturating_sub(prev_r) as f64 / dt_secs,
+                    w_bytes.saturating_sub(prev_w) as f64 / dt_secs,
+                )
+            } else {
+                (0.0, 0.0)
+            }
+        } else {
+            (0.0, 0.0)
+        };
+        if r_bytes > 0 || w_bytes > 0 {
+            out.push(ProcessIoMetric {
+                pid: *pid,
+                name: name.clone(),
+                read_bytes_per_sec: r_rate,
+                write_bytes_per_sec: w_rate,
+                total_read_bytes: r_bytes,
+                total_write_bytes: w_bytes,
+            });
+        }
+    }
+    *prev_map = next_map;
+    out.sort_by(|a, b| {
+        let a_rate = a.read_bytes_per_sec + a.write_bytes_per_sec;
+        let b_rate = b.read_bytes_per_sec + b.write_bytes_per_sec;
+        b_rate
+            .total_cmp(&a_rate)
+            .then_with(|| {
+                (b.total_read_bytes + b.total_write_bytes)
+                    .cmp(&(a.total_read_bytes + a.total_write_bytes))
+            })
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+    out.truncate(limit);
+    out
+}
+
+fn parse_proc_pid_io(raw: &str) -> (u64, u64) {
+    let mut read_bytes = 0u64;
+    let mut write_bytes = 0u64;
+    for line in raw.lines() {
+        if let Some(v) = line.strip_prefix("read_bytes:") {
+            read_bytes = v.trim().parse::<u64>().unwrap_or(0);
+        } else if let Some(v) = line.strip_prefix("write_bytes:") {
+            write_bytes = v.trim().parse::<u64>().unwrap_or(0);
+        }
+    }
+    (read_bytes, write_bytes)
 }
 
 /// Read cumulative non-loopback network RX/TX bytes and whole-disk read/write bytes from

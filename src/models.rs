@@ -29,6 +29,8 @@ pub struct SystemSnapshot {
     pub disk_read_bytes_per_sec: f64,
     #[serde(default)]
     pub disk_write_bytes_per_sec: f64,
+    #[serde(default)]
+    pub top_io_processes: Vec<ProcessIoMetric>,
 }
 
 impl SystemSnapshot {
@@ -63,6 +65,17 @@ pub struct ProcessInfo {
     pub name: String,
     pub cpu_usage_percent: f32,
     pub memory_bytes: u64,
+}
+
+/// Per-process disk I/O throughput and cumulative totals read from `/proc/<pid>/io`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProcessIoMetric {
+    pub pid: u32,
+    pub name: String,
+    pub read_bytes_per_sec: f64,
+    pub write_bytes_per_sec: f64,
+    pub total_read_bytes: u64,
+    pub total_write_bytes: u64,
 }
 
 /// Transport protocol for a socket entry parsed from `/proc/net/*`.
@@ -314,6 +327,8 @@ pub struct FleetNodeReport {
     pub databases: Vec<DatabaseCheckResult>,
     #[serde(default)]
     pub listening_ports: Vec<ListeningPort>,
+    #[serde(default)]
+    pub top_io_processes: Vec<ProcessIoMetric>,
     /// When true, `top_cves` and `eol_findings` were omitted from this heartbeat because they
     /// are unchanged since the previous push; the Hub preserves the previously stored lists.
     #[serde(default)]
@@ -381,6 +396,26 @@ impl FleetNodeReport {
         } else {
             (self.ram_used_bytes as f64 / self.ram_total_bytes as f64) * 100.0
         }
+    }
+}
+
+/// Format a byte count concisely (e.g. `"0 B"`, `"42.1 MB"`, `"3.4 GB"`).
+pub fn format_bytes_compact(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const TIB: f64 = 1024.0 * 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= TIB {
+        format!("{:.1} TB", b / TIB)
+    } else if b >= GIB {
+        format!("{:.1} GB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KB", b / KIB)
+    } else {
+        format!("{bytes} B")
     }
 }
 
