@@ -116,8 +116,28 @@ pub enum Command {
         action: AlertCommand,
     },
 
+    /// Manage OAuth 2.1 remote MCP clients and tokens (list / revoke)
+    Oauth {
+        #[command(subcommand)]
+        action: OAuthCommand,
+    },
+
     /// Display version, author, and GitHub repository information
     About,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum OAuthCommand {
+    /// List registered OAuth 2.1 clients and active token counts
+    List,
+    /// Revoke OAuth 2.1 tokens (and client registration) for a client ID or --all
+    Revoke {
+        /// Specific client_id to revoke (from `sentinel-monitor oauth list`)
+        client_id: Option<String>,
+        /// Revoke all registered OAuth 2.1 clients and active tokens
+        #[arg(long)]
+        all: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]

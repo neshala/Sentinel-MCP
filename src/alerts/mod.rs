@@ -64,6 +64,7 @@ impl AlertEngine {
         let pending = {
             let mut evaluator = self.evaluator.lock().expect("alert evaluator poisoned");
             let mut list = evaluator.evaluate_metrics(snapshot, &self.config.thresholds);
+            list.extend(evaluator.evaluate_listening_ports(snapshot, &self.config.alerts));
             list.extend(RuleEvaluator::evaluate_endpoints(
                 &snapshot.hostname,
                 snapshot.recorded_at,

@@ -11,7 +11,7 @@
   become: false
   gather_facts: false
   vars:
-    sentinel_version: "v0.6.29"
+    sentinel_version: "v0.6.30"
     sentinel_enable_service: true
     sentinel_hub_url: ""
     sentinel_hub_token: ""
@@ -22,7 +22,7 @@
     - name: Install or upgrade Sentinel-Monitor static musl binary without root
       ansible.builtin.shell: |
         set -euo pipefail
-        REF="{{ sentinel_version if (sentinel_version | length > 0) else 'v0.6.29' }}"
+        REF="{{ sentinel_version if (sentinel_version | length > 0) else 'v0.6.30' }}"
         curl -fsSL "https://raw.githubusercontent.com/neshala/sentinel-monitor/${REF}/scripts/install.sh" | sh
       environment:
         SENTINEL_VERSION: "{{ sentinel_version }}"

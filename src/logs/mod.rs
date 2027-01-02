@@ -144,7 +144,11 @@ pub fn query_logs(
     let mut skipped_sources = Vec::new();
 
     for src in selected {
-        let Ok(tail_text) = read_tail_utf8_lossy(&src.path, MAX_TAIL_BYTES) else {
+        let Ok(tail_text) = (if src.is_journald() {
+            read_journald_tail(src.unit.as_deref(), limit)
+        } else {
+            read_tail_utf8_lossy(&src.path, MAX_TAIL_BYTES)
+        }) else {
             skipped_sources.push(src.name.clone());
             continue;
         };
@@ -215,6 +219,7 @@ pub async fn query_logs_async(
 #[derive(Debug, Default)]
 pub struct LogTracker {
     cursors: HashMap<String, FileCursor>,
+    journal_cursors: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -228,10 +233,16 @@ impl LogTracker {
         Self::default()
     }
 
-    /// Initialize cursors at the current end of each readable regular log file so historical
-    /// lines do not trigger false spikes on daemon startup.
+    /// Initialize cursors at the current end of each readable regular log file (or journald
+    /// cursor) so historical lines do not trigger false spikes on daemon startup.
     pub fn prime(&mut self, sources: &[LogSourceConfig]) {
         for src in sources {
+            if src.is_journald() {
+                if let Ok((_, Some(cursor))) = read_journald_delta(src.unit.as_deref(), None, 0) {
+                    self.journal_cursors.insert(src.name.clone(), cursor);
+                }
+                continue;
+            }
             if let Ok(file) = open_regular_log_file(&src.path) {
                 if let Ok(meta) = file.metadata() {
                     self.cursors.insert(
@@ -246,8 +257,8 @@ impl LogTracker {
         }
     }
 
-    /// Read newly appended lines across all configured log files, returning any
-    /// batches that matched the source's `error_regex` (always redacted across
+    /// Read newly appended lines across all configured log files and journald units,
+    /// returning any batches that matched the source's `error_regex` (always redacted across
     /// full multi-line buffers before splitting).
     pub fn poll_errors(&mut self, sources: &[LogSourceConfig]) -> Vec<LogErrorBatch> {
         let mut batches = Vec::new();
@@ -256,8 +267,22 @@ impl LogTracker {
             let Ok(re) = Regex::new(&src.error_regex) else {
                 continue;
             };
-            let Ok(chunk) = self.read_delta(&src.name, &src.path) else {
-                continue;
+            let chunk = if src.is_journald() {
+                let prev_cursor = self.journal_cursors.get(&src.name).map(String::as_str);
+                match read_journald_delta(src.unit.as_deref(), prev_cursor, 200) {
+                    Ok((text, next_cursor)) => {
+                        if let Some(c) = next_cursor {
+                            self.journal_cursors.insert(src.name.clone(), c);
+                        }
+                        text
+                    }
+                    Err(_) => continue,
+                }
+            } else {
+                let Ok(c) = self.read_delta(&src.name, &src.path) else {
+                    continue;
+                };
+                c
             };
             if chunk.is_empty() {
                 continue;
@@ -333,6 +358,56 @@ impl LogTracker {
     }
 }
 
+fn read_journald_tail(unit: Option<&str>, limit: usize) -> io::Result<String> {
+    let (text, _) = read_journald_delta(unit, None, limit.clamp(1, MAX_QUERY_LINES))?;
+    Ok(text)
+}
+
+/// Poll `journalctl` non-interactively with an optional opaque cursor and return
+/// `(log_lines_text, next_cursor)`. Zero shell interpolation and bounded line count.
+fn read_journald_delta(
+    unit: Option<&str>,
+    after_cursor: Option<&str>,
+    max_lines: usize,
+) -> io::Result<(String, Option<String>)> {
+    let mut cmd = std::process::Command::new("journalctl");
+    cmd.arg("--no-pager")
+        .arg("-o")
+        .arg("short-iso")
+        .arg("--show-cursor");
+    if let Some(u) = unit.map(str::trim).filter(|u| !u.is_empty()) {
+        cmd.arg("-u").arg(u);
+    }
+    if let Some(cur) = after_cursor.filter(|c| !c.is_empty()) {
+        cmd.arg(format!("--after-cursor={cur}"));
+        cmd.arg("-n").arg(max_lines.to_string());
+    } else {
+        cmd.arg("-n").arg(max_lines.to_string());
+    }
+    let output = cmd.output()?;
+    if !output.status.success() {
+        return Err(io::Error::other("journalctl exited with non-zero status"));
+    }
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let mut cursor: Option<String> = None;
+    let mut body = String::with_capacity(raw.len());
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("-- cursor: ") {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                cursor = Some(trimmed.to_string());
+            }
+            continue;
+        }
+        if line.starts_with("-- No entries --") {
+            continue;
+        }
+        body.push_str(line);
+        body.push('\n');
+    }
+    Ok((body, cursor))
+}
+
 fn read_tail_utf8_lossy(path: &Path, max_bytes: u64) -> io::Result<String> {
     let mut file = open_regular_log_file(path)?;
     let len = file.metadata()?.len();
@@ -374,6 +449,7 @@ mod tests {
         LogSourceConfig {
             name: "app".to_string(),
             path,
+            unit: None,
             error_regex: r"(?i)(error|oom|5\d\d)".to_string(),
         }
     }

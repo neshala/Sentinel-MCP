@@ -2,6 +2,18 @@
 
 All notable changes to Sentinel-Monitor are documented in this file.
 
+## [0.6.30] - 2027-01-02
+
+### Added
+- **Cursor-Polled `systemd-journald` Log Ingestion (`src/config.rs`, `src/logs/mod.rs`, `config.example.toml`):** Supports `unit = "sshd.service"` (or `path = "journald"`) in `[[logs]]` using non-interactive `journalctl --after-cursor=...` polling with zero new dependencies, no persistent child processes, strict unit-name validation, and full multi-line secret redaction.
+- **Unexpected Listening Port Alerts (`src/config.rs`, `src/alerts/rules.rs`, `src/alerts/mod.rs`, `config.example.toml`):** Added opt-in `[alerts] watch_listening_ports = true` and `allowed_ports = [...]` to emit immediate `CRITICAL` (public bind) or `WARNING` (loopback bind) alerts when an unexpected TCP/UDP listening port opens compared to the startup baseline.
+- **OAuth 2.1 CLI Management (`src/cli.rs`, `src/main.rs`, `src/storage/mod.rs`):** Added `sentinel-monitor oauth list` and `sentinel-monitor oauth revoke <client_id | --all>` to inspect registered remote MCP clients and revoke active tokens directly from the CLI.
+- **Fleet `DB/EP` Hover Tooltips (`src/fleet/hub/html.rs`, `src/fleet/hub/mod.rs`):** Added descriptive hover tooltips on the `DB/EP` column header and every cell showing exact failed vs. configured database and endpoint counts.
+
+### Improved & Fixed
+- **Non-Blocking OAuth Verification & UI Contrast (`src/fleet/hub/mod.rs`, `src/mcp/http.rs`, `src/mcp/oauth.rs`):** Offloaded SQLite OAuth access token verification to `tokio::task::spawn_blocking`, improved dark-mode contrast on the OAuth consent button, added a configuration hint for `authorize_secret`, and styled the OAuth error page for light and dark themes.
+- **Single-Query CVE Upsert & Batched `dpkg`/`apk` Ownership Checks (`src/storage/mod.rs`, `src/security/inventory.rs`):** Consolidated `upsert_cve_findings` into a single `INSERT ... ON CONFLICT DO UPDATE` statement per finding and batched `dpkg -S` / `apk info --who-owns` checks across all detected runtime binaries into one subprocess call.
+
 ## [0.6.29] - 2026-12-31
 
 ### Added

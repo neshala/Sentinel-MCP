@@ -2726,6 +2726,10 @@ pub(super) const FLEET_OVERVIEW_SCRIPT: &str = r#"
     tr.appendChild(tdEol);
 
     const tdChecks = document.createElement('td');
+    const dbt = Number(n.databases_total || 0);
+    const ept = Number(n.endpoints_total || 0);
+    const checksTip = `Databases failed: ${dbf} (of ${dbt} configured)\nEndpoints failed: ${epf} (of ${ept} configured)`;
+    tdChecks.title = checksTip;
     if (dbf > 0 || epf > 0) {
       tdChecks.appendChild(makeChip('chip-crit', `${dbf}/${epf}`));
     } else {
@@ -4136,7 +4140,7 @@ dialog.settings-modal::backdrop {{ background: rgba(0, 0, 0, 0.55); }}
 <div id="fleet-table-region" tabindex="0" aria-label="Fleet servers table" class="table-wrapper">
 <table id="fleet-table">
 <caption class="sr-only">Monitored fleet servers with status, metrics, CVEs, EOL issues, and controls</caption>
-<thead><tr><th scope="col" class="status-col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="status" title="Sort by status">St<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="ascending"><button type="button" class="sort-btn" data-sort-key="hostname">Hostname<span class="sort-ind" aria-hidden="true">↑</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="tags">Tags<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" class="num-col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="cpu">CPU<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" class="num-col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="ram">RAM<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" class="num-col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="disk">Disk<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="uptime">Uptime<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="cve">CRIT / HIGH / KEV<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="eol">EOL<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="checks">DB/EP<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="version">Ver<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th id="ctrl-col-header" scope="col" class="ctrl-col" hidden>Actions</th></tr></thead>
+<thead><tr><th scope="col" class="status-col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="status" title="Sort by status">St<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="ascending"><button type="button" class="sort-btn" data-sort-key="hostname">Hostname<span class="sort-ind" aria-hidden="true">↑</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="tags">Tags<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" class="num-col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="cpu">CPU<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" class="num-col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="ram">RAM<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" class="num-col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="disk">Disk<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="uptime">Uptime<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="cve">CRIT / HIGH / KEV<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="eol">EOL<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="checks" title="Failed Databases / Failed Endpoints (configured in [[databases]] &amp; [[endpoints]])">DB/EP<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th scope="col" aria-sort="none"><button type="button" class="sort-btn" data-sort-key="version">Ver<span class="sort-ind" aria-hidden="true">⇅</span></button></th><th id="ctrl-col-header" scope="col" class="ctrl-col" hidden>Actions</th></tr></thead>
 <tbody>
 "##,
         favicon = SHIELD_FAVICON_DATA_URI,
@@ -4257,13 +4261,22 @@ dialog.settings-modal::backdrop {{ background: rgba(0, 0, 0, 0.55); }}
         } else {
             "<td class=\"muted-cell\">0</td>".to_string()
         };
+        let checks_tip = format!(
+            "Databases failed: {} (of {} configured)\nEndpoints failed: {} (of {} configured)",
+            n.databases_unhealthy, n.databases_total, n.endpoints_unhealthy, n.endpoints_total
+        );
         let checks_cell = if n.databases_unhealthy > 0 || n.endpoints_unhealthy > 0 {
             format!(
-                "<td><span class=\"chip chip-crit\">{}/{}</span></td>",
-                n.databases_unhealthy, n.endpoints_unhealthy
+                "<td title=\"{}\"><span class=\"chip chip-crit\">{}/{}</span></td>",
+                escape_html(&checks_tip),
+                n.databases_unhealthy,
+                n.endpoints_unhealthy
             )
         } else {
-            "<td class=\"muted-cell\">0/0</td>".to_string()
+            format!(
+                "<td class=\"muted-cell\" title=\"{}\">0/0</td>",
+                escape_html(&checks_tip)
+            )
         };
         let escaped_host = escape_html(&n.hostname);
         let delayed_chip = if !has_scan_error {

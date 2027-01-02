@@ -814,28 +814,43 @@ impl Storage {
         let mut newly_discovered = Vec::new();
 
         {
-            let mut insert_ignore_stmt = tx.prepare_cached(
+            let mut existing_keys: std::collections::HashSet<(String, String, String, String)> = {
+                let mut existing_stmt = tx.prepare_cached(
+                    "SELECT cve_id, package_name, package_version, ecosystem FROM cve_cache",
+                )?;
+                let rows = existing_stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?;
+                rows.filter_map(Result::ok).collect()
+            };
+
+            let mut upsert_stmt = tx.prepare_cached(
                 r#"
-                INSERT OR IGNORE INTO cve_cache (
+                INSERT INTO cve_cache (
                     cve_id, package_name, package_version, fixed_version, ecosystem,
                     severity, severity_rank, in_kev, ai_watchlist_match, summary,
                     published_at, first_seen_at, last_seen_at, raw_json
                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, '{}')
-                "#,
-            )?;
-            let mut update_stmt = tx.prepare_cached(
-                r#"
-                UPDATE cve_cache
-                SET severity = ?1, severity_rank = ?2, in_kev = ?3, ai_watchlist_match = ?4,
-                    summary = ?5, fixed_version = ?6, published_at = COALESCE(?7, published_at),
-                    last_seen_at = ?8
-                WHERE cve_id = ?9 AND package_name = ?10 AND package_version = ?11 AND ecosystem = ?12
+                ON CONFLICT(cve_id, package_name, package_version, ecosystem) DO UPDATE SET
+                    severity = excluded.severity,
+                    severity_rank = excluded.severity_rank,
+                    in_kev = excluded.in_kev,
+                    ai_watchlist_match = excluded.ai_watchlist_match,
+                    summary = excluded.summary,
+                    fixed_version = excluded.fixed_version,
+                    published_at = COALESCE(excluded.published_at, cve_cache.published_at),
+                    last_seen_at = excluded.last_seen_at
                 "#,
             )?;
 
             for item in prepared {
                 let sev_rank = severity_rank_value(&item.severity);
-                let inserted = insert_ignore_stmt.execute(params![
+                upsert_stmt.execute(params![
                     item.cve_id,
                     item.package_name,
                     item.package_version,
@@ -851,23 +866,14 @@ impl Storage {
                     item.last_seen_at,
                 ])?;
 
-                if inserted > 0 {
+                let key = (
+                    item.cve_id.clone(),
+                    item.package_name.clone(),
+                    item.package_version.clone(),
+                    item.ecosystem.clone(),
+                );
+                if existing_keys.insert(key) {
                     newly_discovered.push(item);
-                } else {
-                    update_stmt.execute(params![
-                        item.severity,
-                        sev_rank,
-                        i32::from(item.in_kev),
-                        i32::from(item.ai_watchlist_match),
-                        item.summary,
-                        item.fixed_version,
-                        item.published_at,
-                        now_secs,
-                        item.cve_id,
-                        item.package_name,
-                        item.package_version,
-                        item.ecosystem,
-                    ])?;
                 }
             }
         }
@@ -1912,6 +1918,73 @@ impl Storage {
         }
         tx.commit()?;
         Ok(row)
+    }
+
+    /// List registered OAuth 2.1 clients with active access/refresh token counts.
+    #[allow(clippy::type_complexity)]
+    pub fn list_oauth_clients(
+        &self,
+        now: i64,
+    ) -> Result<Vec<(String, String, i64, usize, usize)>, StorageError> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(
+                r#"
+                SELECT
+                    c.client_id,
+                    c.client_name,
+                    c.created_at,
+                    COALESCE(SUM(CASE WHEN t.token_type = 'access' AND t.expires_at > ?1 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN t.token_type = 'refresh' AND t.expires_at > ?1 THEN 1 ELSE 0 END), 0)
+                FROM oauth_clients c
+                LEFT JOIN oauth_tokens t ON t.client_id = c.client_id
+                GROUP BY c.client_id, c.client_name, c.created_at
+                ORDER BY c.created_at DESC
+                "#,
+            )?;
+            let rows = stmt.query_map(params![now], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?.max(0) as usize,
+                    r.get::<_, i64>(4)?.max(0) as usize,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Revoke OAuth 2.1 tokens and client registrations (for a specific `client_id` or all clients).
+    pub fn revoke_oauth_clients(
+        &self,
+        client_id: Option<&str>,
+    ) -> Result<(usize, usize), StorageError> {
+        let mut conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let (tokens_del, clients_del) = match client_id {
+            Some(cid) => {
+                let t = tx.execute(
+                    "DELETE FROM oauth_tokens WHERE client_id = ?1",
+                    params![cid],
+                )?;
+                let c = tx.execute(
+                    "DELETE FROM oauth_clients WHERE client_id = ?1",
+                    params![cid],
+                )?;
+                (t, c)
+            }
+            None => {
+                let t = tx.execute("DELETE FROM oauth_tokens", [])?;
+                let c = tx.execute("DELETE FROM oauth_clients", [])?;
+                (t, c)
+            }
+        };
+        tx.commit()?;
+        Ok((tokens_del, clients_del))
     }
 
     /// Persist or clear the latest security scan feed error in `app_meta` so CLI, TUI,

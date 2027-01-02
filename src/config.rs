@@ -217,9 +217,23 @@ impl Config {
                 errors.push(format!("duplicate log source name '{}'", log.name));
             }
 
-            if log.path.as_os_str().is_empty() {
+            if let Some(ref unit) = log.unit {
+                let u = unit.trim();
+                let valid_unit = !u.is_empty()
+                    && u.len() <= 128
+                    && !u.starts_with('-')
+                    && u.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'@' | b':')
+                    });
+                if !valid_unit {
+                    errors.push(format!(
+                        "logs[{}] ('{}').unit '{}' contains invalid systemd unit characters",
+                        idx, log.name, unit
+                    ));
+                }
+            } else if log.path.as_os_str().is_empty() {
                 errors.push(format!(
-                    "logs[{}] ('{}').path cannot be empty",
+                    "logs[{}] ('{}').path cannot be empty (or set unit = \"<systemd-unit>\" for journald)",
                     idx, log.name
                 ));
             }
@@ -575,9 +589,21 @@ fn default_tls_expiry_warn_days() -> u64 {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LogSourceConfig {
     pub name: String,
+    #[serde(default)]
     pub path: PathBuf,
+    /// Optional systemd unit name (e.g. `"sshd.service"`). When set (or when `path = "journald"`),
+    /// `sentinel-monitor` polls `journalctl` with opaque cursors instead of reading a flat file.
+    #[serde(default)]
+    pub unit: Option<String>,
     #[serde(default = "default_error_regex")]
     pub error_regex: String,
+}
+
+impl LogSourceConfig {
+    pub fn is_journald(&self) -> bool {
+        self.unit.as_deref().is_some_and(|u| !u.trim().is_empty())
+            || self.path == Path::new("journald")
+    }
 }
 
 fn default_error_regex() -> String {
@@ -841,6 +867,11 @@ pub fn validate_readonly_sql(query: &str) -> Result<(), String> {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AlertsConfig {
+    /// When true, alert immediately when a new unexpected TCP/UDP listening port opens
+    /// compared to the startup baseline and `allowed_ports`.
+    pub watch_listening_ports: bool,
+    /// Optional list of expected listening port numbers ignored by `watch_listening_ports`.
+    pub allowed_ports: Vec<u16>,
     pub telegram: Option<TelegramAlertConfig>,
     pub webhooks: Vec<WebhookAlertConfig>,
 }

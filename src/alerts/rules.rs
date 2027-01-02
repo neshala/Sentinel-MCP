@@ -1,14 +1,16 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::config::{AlertSeverity, DatabaseConfig, EndpointConfig, ThresholdsConfig};
+use crate::config::{
+    AlertSeverity, AlertsConfig, DatabaseConfig, EndpointConfig, ThresholdsConfig,
+};
 use crate::logs::{redact_text, LogErrorBatch};
 use crate::models::{
     AlertCategory, AlertPayload, CveFinding, DatabaseCheckResult, EndpointCheckResult,
-    EolCheckResult, EolStatus, SystemSnapshot,
+    EolCheckResult, EolStatus, SocketProtocol, SystemSnapshot,
 };
 
 /// An alert ready to be evaluated against cooldowns and dispatched to channels.
@@ -25,11 +27,83 @@ pub struct RuleEvaluator {
     ram_breach_since: Option<i64>,
     disk_breach_since: HashMap<String, i64>,
     prev_slow_queries: HashMap<String, u64>,
+    known_ports: Option<HashSet<(SocketProtocol, u16)>>,
 }
 
 impl RuleEvaluator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Detect newly opened unexpected listening TCP/UDP ports compared to the startup
+    /// baseline and `alerts.allowed_ports`. Only active when `alerts.watch_listening_ports = true`.
+    pub fn evaluate_listening_ports(
+        &mut self,
+        snapshot: &SystemSnapshot,
+        alerts_cfg: &AlertsConfig,
+    ) -> Vec<PendingAlert> {
+        if !alerts_cfg.watch_listening_ports {
+            return Vec::new();
+        }
+        let current_set: HashSet<(SocketProtocol, u16)> = snapshot
+            .listening_ports
+            .iter()
+            .map(|p| (p.protocol, p.local_port))
+            .collect();
+        let Some(ref mut known) = self.known_ports else {
+            self.known_ports = Some(current_set);
+            return Vec::new();
+        };
+
+        let mut alerts = Vec::new();
+        for p in &snapshot.listening_ports {
+            let key = (p.protocol, p.local_port);
+            if known.contains(&key) {
+                continue;
+            }
+            known.insert(key);
+            if alerts_cfg.allowed_ports.contains(&p.local_port) {
+                continue;
+            }
+            let is_public = p.local_addr.is_unspecified()
+                || (!p.local_addr.is_loopback() && !p.local_addr.to_string().starts_with("127."));
+            let severity = if is_public {
+                AlertSeverity::Critical
+            } else {
+                AlertSeverity::Warning
+            };
+            let proc_label = p.process_name.as_deref().unwrap_or("unknown");
+            alerts.push(PendingAlert {
+                rule_key: format!("port:new:{}:{}", p.protocol.as_str(), p.local_port),
+                payload: build_payload(
+                    &snapshot.hostname,
+                    snapshot.recorded_at,
+                    AlertCategory::Endpoint,
+                    severity,
+                    format!(
+                        "Unexpected listening port opened: {}/{}",
+                        p.protocol.as_str(),
+                        p.local_port
+                    ),
+                    format!(
+                        "New {} listener on {}:{} (process: {}, pid: {:?})",
+                        p.protocol.as_str(),
+                        p.local_addr,
+                        p.local_port,
+                        proc_label,
+                        p.pid
+                    ),
+                    json!({
+                        "protocol": p.protocol.as_str(),
+                        "local_addr": p.local_addr.to_string(),
+                        "local_port": p.local_port,
+                        "pid": p.pid,
+                        "process_name": proc_label,
+                    }),
+                ),
+            });
+        }
+        alerts
     }
 
     /// Evaluate CPU, RAM, and disk thresholds against a new snapshot.
@@ -735,5 +809,63 @@ mod tests {
         assert_eq!(alerts.len(), 1);
         assert_eq!(alerts[0].payload.severity, AlertSeverity::Critical);
         assert_eq!(alerts[0].payload.details["cve_id"], "CVE-2026-0001");
+    }
+
+    #[test]
+    fn detects_unexpected_newly_opened_listening_ports() {
+        use crate::models::ListeningPort;
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let mut eval = RuleEvaluator::new();
+        let cfg = AlertsConfig {
+            watch_listening_ports: true,
+            allowed_ports: vec![8080],
+            ..Default::default()
+        };
+
+        let mut snap1 = snapshot_at(1000, 10.0, 20.0, 30.0);
+        snap1.listening_ports.push(ListeningPort {
+            protocol: SocketProtocol::Tcp,
+            local_addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            local_port: 22,
+            state: "LISTEN".to_string(),
+            uid: 0,
+            inode: 1,
+            pid: Some(100),
+            process_name: Some("sshd".to_string()),
+        });
+        // First tick establishes baseline -> no alerts.
+        assert!(eval.evaluate_listening_ports(&snap1, &cfg).is_empty());
+
+        let mut snap2 = snap1.clone();
+        snap2.recorded_at = 1030;
+        // Allowed port 8080 -> ignored.
+        snap2.listening_ports.push(ListeningPort {
+            protocol: SocketProtocol::Tcp,
+            local_addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            local_port: 8080,
+            state: "LISTEN".to_string(),
+            uid: 1000,
+            inode: 2,
+            pid: Some(200),
+            process_name: Some("node".to_string()),
+        });
+        // Unexpected public port 4444 -> Critical alert!
+        snap2.listening_ports.push(ListeningPort {
+            protocol: SocketProtocol::Tcp,
+            local_addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            local_port: 4444,
+            state: "LISTEN".to_string(),
+            uid: 1000,
+            inode: 3,
+            pid: Some(999),
+            process_name: Some("nc".to_string()),
+        });
+        let alerts = eval.evaluate_listening_ports(&snap2, &cfg);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].payload.severity, AlertSeverity::Critical);
+        assert!(alerts[0].payload.title.contains("4444"));
+        // Repeat tick does not re-fire for same known port.
+        assert!(eval.evaluate_listening_ports(&snap2, &cfg).is_empty());
     }
 }

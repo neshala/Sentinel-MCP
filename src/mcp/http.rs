@@ -55,11 +55,19 @@ impl AuthState {
 
     fn verify_token(&self, provided: &str) -> bool {
         let key = hmac::Key::new(hmac::HMAC_SHA256, &self.hmac_key);
-        if hmac::verify(&key, provided.as_bytes(), &self.expected_digest).is_ok() {
+        hmac::verify(&key, provided.as_bytes(), &self.expected_digest).is_ok()
+    }
+
+    async fn verify_token_async(&self, provided: &str) -> bool {
+        if self.verify_token(provided) {
             return true;
         }
         if let Some(ref oauth) = self.oauth {
-            return oauth.verify_access_token(provided);
+            let oauth_cl = oauth.clone();
+            let tok = provided.to_string();
+            return tokio::task::spawn_blocking(move || oauth_cl.verify_access_token(&tok))
+                .await
+                .unwrap_or(false);
         }
         false
     }
@@ -356,43 +364,45 @@ async fn bearer_auth_middleware(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "));
 
-    match provided {
-        Some(token) if auth.verify_token(token) => {
-            if let Ok(mut limiter) = auth.rate_limiter.lock() {
-                limiter.clear(client_ip);
-            }
-            if req.uri().path() == "/mcp" && req.method() == Method::POST {
-                let accept_ok = req
-                    .headers()
-                    .get(header::ACCEPT)
-                    .and_then(|v| v.to_str().ok())
-                    .map(|s| s.contains("application/json") && s.contains("text/event-stream"))
-                    .unwrap_or(false);
-                if !accept_ok {
-                    req.headers_mut().insert(
-                        header::ACCEPT,
-                        HeaderValue::from_static("application/json, text/event-stream"),
-                    );
-                }
-            }
-            let mut resp = next.run(req).await;
-            if auth.oauth.is_some() {
-                oauth::attach_cors_headers(&mut resp);
-            }
-            resp
+    let authed = match provided {
+        Some(token) => auth.verify_token_async(token).await,
+        None => false,
+    };
+
+    if authed {
+        if let Ok(mut limiter) = auth.rate_limiter.lock() {
+            limiter.clear(client_ip);
         }
-        _ => {
-            if let Ok(mut limiter) = auth.rate_limiter.lock() {
-                limiter.record_failure(client_ip, now);
+        if req.uri().path() == "/mcp" && req.method() == Method::POST {
+            let accept_ok = req
+                .headers()
+                .get(header::ACCEPT)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.contains("application/json") && s.contains("text/event-stream"))
+                .unwrap_or(false);
+            if !accept_ok {
+                req.headers_mut().insert(
+                    header::ACCEPT,
+                    HeaderValue::from_static("application/json, text/event-stream"),
+                );
             }
-            let mut resp = StatusCode::UNAUTHORIZED.into_response();
-            if let Some(ref oauth) = auth.oauth {
-                resp.headers_mut()
-                    .insert(header::WWW_AUTHENTICATE, oauth.www_authenticate_header());
-                oauth::attach_cors_headers(&mut resp);
-            }
-            resp
         }
+        let mut resp = next.run(req).await;
+        if auth.oauth.is_some() {
+            oauth::attach_cors_headers(&mut resp);
+        }
+        resp
+    } else {
+        if let Ok(mut limiter) = auth.rate_limiter.lock() {
+            limiter.record_failure(client_ip, now);
+        }
+        let mut resp = StatusCode::UNAUTHORIZED.into_response();
+        if let Some(ref oauth) = auth.oauth {
+            resp.headers_mut()
+                .insert(header::WWW_AUTHENTICATE, oauth.www_authenticate_header());
+            oauth::attach_cors_headers(&mut resp);
+        }
+        resp
     }
 }
 

@@ -11,7 +11,7 @@ use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 use sentinel_monitor::alerts::AlertEngine;
-use sentinel_monitor::cli::{AlertCommand, Cli, Command};
+use sentinel_monitor::cli::{AlertCommand, Cli, Command, OAuthCommand};
 use sentinel_monitor::collector::Collector;
 use sentinel_monitor::config::{Config, McpTransport};
 use sentinel_monitor::fleet;
@@ -68,6 +68,7 @@ async fn main() -> Result<()> {
                 cmd_alert_test(&config_path, explicit_config, channel.as_deref()).await
             }
         },
+        Command::Oauth { action } => cmd_oauth(&config_path, explicit_config, action),
         Command::About => {
             println!("Sentinel-Monitor v{}", env!("CARGO_PKG_VERSION"));
             println!("Lightweight, non-root Linux server monitor, CVE/KEV/EOL watcher & read-only MCP server");
@@ -76,6 +77,49 @@ async fn main() -> Result<()> {
             println!("GitHub:     https://github.com/neshala");
             println!("Repository: https://github.com/neshala/sentinel-monitor");
             println!("License:    MIT");
+            Ok(())
+        }
+    }
+}
+
+fn cmd_oauth(path: &Path, explicit: bool, action: OAuthCommand) -> Result<()> {
+    let cfg = load_config_or_default(path, explicit)?;
+    let storage = Storage::open(&cfg.server.sqlite_path).with_context(|| {
+        format!(
+            "failed to open SQLite database at '{}'",
+            cfg.server.sqlite_path.display()
+        )
+    })?;
+    match action {
+        OAuthCommand::List => {
+            let now = Utc::now().timestamp();
+            let clients = storage.list_oauth_clients(now)?;
+            if clients.is_empty() {
+                println!(
+                    "No OAuth 2.1 clients registered in {}.",
+                    cfg.server.sqlite_path.display()
+                );
+            } else {
+                println!(
+                    "{:<36}  {:<20}  {:>6}  {:>7}",
+                    "CLIENT ID", "NAME", "ACCESS", "REFRESH"
+                );
+                println!("{}", "-".repeat(76));
+                for (cid, name, _created, access, refresh) in clients {
+                    println!("{cid:<36}  {name:<20}  {access:>6}  {refresh:>7}");
+                }
+            }
+            Ok(())
+        }
+        OAuthCommand::Revoke { client_id, all } => {
+            if !all && client_id.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                anyhow::bail!(
+                    "specify a <client_id> or pass --all to revoke all OAuth 2.1 clients"
+                );
+            }
+            let target = if all { None } else { client_id.as_deref() };
+            let (tokens, clients) = storage.revoke_oauth_clients(target)?;
+            println!("Revoked {tokens} OAuth token(s) and {clients} client registration(s).");
             Ok(())
         }
     }

@@ -145,6 +145,8 @@ pub async fn collect_inventory(cfg: &SecurityConfig) -> Vec<InventoryPackage> {
         }
     }
 
+    tag_distro_managed_runtimes(&mut items).await;
+
     items
 }
 
@@ -613,17 +615,12 @@ async fn inspect_runtime_command(cmd_line: &str) -> Option<InventoryPackage> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let (name, version) = parse_runtime_output(bin_base, &stdout, &stderr)?;
-    let source = if is_distro_managed_binary(binary).await {
-        format!("distro-runtime:{cmd_line}")
-    } else {
-        format!("runtime:{cmd_line}")
-    };
 
     Some(InventoryPackage {
         name,
         version,
         ecosystem: "Runtime".to_string(),
-        source,
+        source: format!("runtime:{cmd_line}"),
     })
 }
 
@@ -642,49 +639,96 @@ fn resolve_binary_path(binary: &str) -> Option<PathBuf> {
     None
 }
 
-/// Check without root privileges whether `binary` is owned by the host OS package manager
-/// (`dpkg -S`, `rpm -qf`, or `apk info --who-owns`). Used so raw upstream NVD CPE scans
-/// skip distro-managed binaries whose security fixes are backported by the distro.
-async fn is_distro_managed_binary(binary: &str) -> bool {
-    let Some(resolved) = resolve_binary_path(binary) else {
-        return false;
-    };
-    let canonical = fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
-    let paths: Vec<PathBuf> = if canonical != resolved {
-        vec![resolved, canonical]
-    } else {
-        vec![resolved]
-    };
+/// Batch-check without root privileges which detected `Runtime` binaries are owned by the
+/// host OS package manager (`dpkg -S` or `apk info --who-owns`) in a single subprocess call.
+async fn tag_distro_managed_runtimes(items: &mut [InventoryPackage]) {
+    let is_dpkg = Path::new("/var/lib/dpkg/status").exists();
+    let is_apk = !is_dpkg && Path::new("/lib/apk/db/installed").exists();
+    if !is_dpkg && !is_apk {
+        return;
+    }
 
-    if Path::new("/var/lib/dpkg/status").exists() {
+    // Collect (item_idx, [resolved, canonical]) for all Runtime items.
+    let mut item_paths: Vec<(usize, Vec<String>)> = Vec::new();
+    let mut all_paths: Vec<String> = Vec::new();
+    let mut seen_paths: HashSet<String> = HashSet::new();
+
+    for (idx, item) in items.iter().enumerate() {
+        if item.ecosystem != "Runtime" {
+            continue;
+        }
+        let Some(cmd_line) = item.source.strip_prefix("runtime:") else {
+            continue;
+        };
+        let Some(binary) = cmd_line.split_whitespace().next() else {
+            continue;
+        };
+        let Some(resolved) = resolve_binary_path(binary) else {
+            continue;
+        };
+        let canonical = fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
+        let mut candidates = Vec::new();
+        for p in [resolved, canonical] {
+            let s = p.to_string_lossy().into_owned();
+            if !candidates.contains(&s) {
+                candidates.push(s.clone());
+            }
+            if seen_paths.insert(s.clone()) {
+                all_paths.push(s);
+            }
+        }
+        if !candidates.is_empty() {
+            item_paths.push((idx, candidates));
+        }
+    }
+
+    if all_paths.is_empty() {
+        return;
+    }
+
+    let mut owned_paths: HashSet<String> = HashSet::new();
+    if is_dpkg {
         if let Ok(Ok(out)) = timeout(
-            Duration::from_secs(2),
-            Command::new("dpkg").arg("-S").args(&paths).output(),
+            Duration::from_secs(3),
+            Command::new("dpkg").arg("-S").args(&all_paths).output(),
         )
         .await
         {
-            if out.status.success() || !out.stdout.is_empty() {
-                return true;
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            for line in stdout.lines() {
+                // Format: "pkg-name: /usr/bin/curl" or "diversion by ...: /path"
+                if let Some((_, path_part)) = line.rsplit_once(": ") {
+                    owned_paths.insert(path_part.trim().to_string());
+                }
             }
         }
-    } else if Path::new("/lib/apk/db/installed").exists() {
-        for p in &paths {
-            if let Ok(Ok(out)) = timeout(
-                Duration::from_secs(2),
-                Command::new("apk")
-                    .args(["info", "--who-owns"])
-                    .arg(p)
-                    .output(),
-            )
-            .await
-            {
-                if out.status.success() {
-                    return true;
+    } else if is_apk {
+        if let Ok(Ok(out)) = timeout(
+            Duration::from_secs(3),
+            Command::new("apk")
+                .args(["info", "--who-owns"])
+                .args(&all_paths)
+                .output(),
+        )
+        .await
+        {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            for line in stdout.lines() {
+                // Format: "/usr/bin/curl is owned by curl-8.12.1-r0"
+                if let Some((path_part, _)) = line.split_once(" is owned by ") {
+                    owned_paths.insert(path_part.trim().to_string());
                 }
             }
         }
     }
-    false
+
+    for (idx, candidates) in item_paths {
+        if candidates.iter().any(|c| owned_paths.contains(c)) {
+            if let Some(cmd_line) = items[idx].source.strip_prefix("runtime:") {
+                items[idx].source = format!("distro-runtime:{cmd_line}");
+            }
+        }
+    }
 }
 
 /// Extract normalized `(runtime_name, version)` from a runtime command's stdout/stderr.

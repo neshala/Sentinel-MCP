@@ -132,11 +132,19 @@ impl HubAuthState {
 
     fn verify(&self, provided: &str) -> bool {
         let key = hmac::Key::new(hmac::HMAC_SHA256, &self.hmac_key);
-        if hmac::verify(&key, provided.as_bytes(), &self.expected_digest).is_ok() {
+        hmac::verify(&key, provided.as_bytes(), &self.expected_digest).is_ok()
+    }
+
+    async fn verify_async(&self, provided: &str) -> bool {
+        if self.verify(provided) {
             return true;
         }
         if let Some(ref oauth) = self.oauth {
-            return oauth.verify_access_token(provided);
+            let oauth_cl = oauth.clone();
+            let tok = provided.to_string();
+            return tokio::task::spawn_blocking(move || oauth_cl.verify_access_token(&tok))
+                .await
+                .unwrap_or(false);
         }
         false
     }
@@ -1611,7 +1619,9 @@ async fn handle_list_nodes(State(state): State<ReadState>) -> Json<serde_json::V
                 "high_cves": n.high_cves,
                 "kev_cves": n.kev_cves,
                 "eol_issues": n.eol_issues,
+                "endpoints_total": n.endpoints_total,
                 "endpoints_unhealthy": n.endpoints_unhealthy,
+                "databases_total": n.databases_total,
                 "databases_unhealthy": n.databases_unhealthy,
                 "security_scan_completed": n.security_scan_completed,
                 "scan_error": n.scan_error,
@@ -1919,54 +1929,56 @@ async fn hub_auth_middleware(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "));
 
-    match provided {
-        Some(token) if auth.verify(token) => {
-            if let Ok(mut limiter) = auth.rate_limiter.lock() {
-                limiter.clear(client_ip);
-            }
-            let is_mcp = auth.oauth.is_some() || req.uri().path() == "/mcp";
-            let method = req.method().clone();
-            if is_mcp && method == Method::POST {
-                // Ensure remote MCP clients sending `Accept: application/json` or `*/*`
-                // are not rejected with 406 by rmcp's strict dual-media-type check.
-                let accept_ok = req
-                    .headers()
-                    .get(header::ACCEPT)
-                    .and_then(|v| v.to_str().ok())
-                    .map(|s| s.contains("application/json") && s.contains("text/event-stream"))
-                    .unwrap_or(false);
-                if !accept_ok {
-                    req.headers_mut().insert(
-                        header::ACCEPT,
-                        HeaderValue::from_static("application/json, text/event-stream"),
-                    );
-                }
-            }
-            let mut resp = next.run(req).await;
-            if is_mcp {
-                info!(
-                    method = %method,
-                    status = resp.status().as_u16(),
-                    "handled Fleet MCP HTTP request"
+    let authed = match provided {
+        Some(token) => auth.verify_async(token).await,
+        None => false,
+    };
+
+    if authed {
+        if let Ok(mut limiter) = auth.rate_limiter.lock() {
+            limiter.clear(client_ip);
+        }
+        let is_mcp = auth.oauth.is_some() || req.uri().path() == "/mcp";
+        let method = req.method().clone();
+        if is_mcp && method == Method::POST {
+            // Ensure remote MCP clients sending `Accept: application/json` or `*/*`
+            // are not rejected with 406 by rmcp's strict dual-media-type check.
+            let accept_ok = req
+                .headers()
+                .get(header::ACCEPT)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.contains("application/json") && s.contains("text/event-stream"))
+                .unwrap_or(false);
+            if !accept_ok {
+                req.headers_mut().insert(
+                    header::ACCEPT,
+                    HeaderValue::from_static("application/json, text/event-stream"),
                 );
             }
-            if auth.oauth.is_some() {
-                crate::mcp::oauth::attach_cors_headers(&mut resp);
-            }
-            resp
         }
-        _ => {
-            if let Ok(mut limiter) = auth.rate_limiter.lock() {
-                limiter.record_failure(client_ip, now);
-            }
-            let mut resp = StatusCode::UNAUTHORIZED.into_response();
-            if let Some(ref oauth) = auth.oauth {
-                resp.headers_mut()
-                    .insert(header::WWW_AUTHENTICATE, oauth.www_authenticate_header());
-                crate::mcp::oauth::attach_cors_headers(&mut resp);
-            }
-            resp
+        let mut resp = next.run(req).await;
+        if is_mcp {
+            info!(
+                method = %method,
+                status = resp.status().as_u16(),
+                "handled Fleet MCP HTTP request"
+            );
         }
+        if auth.oauth.is_some() {
+            crate::mcp::oauth::attach_cors_headers(&mut resp);
+        }
+        resp
+    } else {
+        if let Ok(mut limiter) = auth.rate_limiter.lock() {
+            limiter.record_failure(client_ip, now);
+        }
+        let mut resp = StatusCode::UNAUTHORIZED.into_response();
+        if let Some(ref oauth) = auth.oauth {
+            resp.headers_mut()
+                .insert(header::WWW_AUTHENTICATE, oauth.www_authenticate_header());
+            crate::mcp::oauth::attach_cors_headers(&mut resp);
+        }
+        resp
     }
 }
 

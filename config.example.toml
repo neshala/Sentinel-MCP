@@ -111,6 +111,11 @@ watchlist_keywords = [
   "prompt injection",
 ]
 
+[alerts]
+# Set watch_listening_ports = true to alert immediately when an unexpected TCP/UDP port opens.
+watch_listening_ports = false
+# allowed_ports = [22, 80, 443, 8787]
+
 [alerts.telegram]
 enabled = false
 bot_token = "123456789:REPLACE_WITH_TELEGRAM_BOT_TOKEN"

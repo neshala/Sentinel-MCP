@@ -816,8 +816,9 @@ label {{ display: block; font-size: 0.82rem; font-weight: 600; margin-bottom: 0.
 input[type="password"] {{ inline-size: 100%; padding: 0.55rem 0.75rem; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); color: var(--text); font-size: 0.92rem; margin-bottom: 1rem; }}
 .actions {{ display: flex; gap: 0.6rem; }}
 button {{ flex: 1; padding: 0.55rem 0.9rem; border-radius: 8px; font-size: 0.88rem; font-weight: 600; cursor: pointer; border: 1px solid var(--border); }}
-.btn-primary {{ background: var(--accent); color: #ffffff; border-color: transparent; }}
-.btn-secondary {{ background: transparent; color: var(--muted); }}
+.btn-primary {{ background: var(--accent); color: light-dark(#ffffff, #090c12); border-color: transparent; }}
+.btn-secondary {{ background: transparent; color: var(--text); border-color: light-dark(#64748b, #6b7280); }}
+.hint {{ font-size: 0.76rem; color: var(--muted); margin: -0.65rem 0 0.9rem; }}
 </style>
 </head>
 <body>
@@ -834,6 +835,7 @@ button {{ flex: 1; padding: 0.55rem 0.9rem; border-radius: 8px; font-size: 0.88r
     <input type="hidden" name="csrf_token" value="{csrf}">
     <label for="secret">Authorization passphrase</label>
     <input id="secret" name="secret" type="password" autocomplete="current-password" autofocus required>
+    <div class="hint">Set via <code>authorize_secret</code> in <code>hub.toml</code> or <code>config.toml</code>.</div>
     <div class="actions">
       <button type="submit" name="action" value="deny" class="btn-secondary" formnovalidate>Deny</button>
       <button type="submit" name="action" value="approve" class="btn-primary">Approve Access</button>
@@ -864,11 +866,24 @@ fn render_authorize_error(msg: &str) -> Response {
     let html = format!(
         r##"<!DOCTYPE html>
 <html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Authorization Error | Sentinel-Monitor</title></head>
-<body style="font-family:system-ui,sans-serif;padding:2rem;max-width:480px;margin:auto;">
-<main>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Authorization Error | Sentinel-Monitor</title>
+<style>
+:root {{ color-scheme: light dark; --bg: light-dark(#f8fafc, #090c12); --surface: light-dark(#ffffff, #11161f); --border: light-dark(#e2e8f0, #222b3a); --text: light-dark(#0f172a, #e6edf3); --muted: light-dark(#475569, #8b98ab); font-family: system-ui, -apple-system, sans-serif; }}
+body {{ margin: 0; min-block-size: 100vh; display: grid; place-items: center; background: var(--bg); color: var(--text); padding: 1rem; }}
+.card {{ inline-size: min(440px, 100%); background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 1.5rem; }}
+h1 {{ margin: 0 0 0.5rem; font-size: 1.15rem; }}
+p {{ margin: 0 0 0.75rem; font-size: 0.88rem; color: var(--muted); line-height: 1.45; }}
+</style>
+</head>
+<body>
+<main class="card">
 <h1>OAuth 2.1 Authorization Error</h1>
 <p>{}</p>
+<p>Close this tab and restart the connection from your MCP client.</p>
 </main>
 </body></html>"##,
         escape_html(msg)
